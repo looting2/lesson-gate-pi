@@ -1,0 +1,283 @@
+Ë
+    ¡
+kGG  ã            
+       ód  — d dl Z d dlZd dlZd dlZd dlZd dlZd dlZd dl mZ d dl	m
+Z
+m	Z	m
+Z
+ d dlm
+Z
+mZmZmZmZmZ d dlmZmZmZ d dlmZ d d lmZ  ee«      j8                  Z eedz
+  «       ed	z
+  Zed
+z
+  Zed
+z
+  Z ejC                  dd¬
+«        e
+«       Z"e"jG                  e e jH                  dd«      ¬«       d„ Z%dId„Z&d„ Z'd„ Z(d„ Z)e"jU                  d«      d„ «       Z+d„ Z,dZ-dJd„Z.e"j_                  de¬«      d„ «       Z0e"jc                  d«      d e2d!efd"„«       Z3e"jc                  d#«       ed$«      fd%efd&„«       Z4d'„ Z5e"j_                  d(e¬«      d)efd*„«       Ze"jc                  d+«       ed«       ed«      fd)ed,e2d-e2fd.„«       Z6e"jc                  d/«      d)efd0„«       Z7e"j_                  d1«      d)ed2e2fd3„«       Z8e"jc                  d4«       ed$«       ed«      fd)ed5e9d6e2d7e2fd8„«       Z:e"jc                  d9«       ed$«       ed$«       ed$«      fd)ed:e2d;e9d<e9fd=„«       Z;e"j_                  d>«      d)efd?„«       Z<e"jc                  d@«      dA„ «       Z=e"jc                  dB«       ed$«       ed$«       ed«      fd)edCe2dDe2d%edz   fdE„«       Z>e"jc                  dF«      d)edGe9fdH„«       Z?y)Ké    N)ÚPath)ÚdateÚdatetimeÚ	timedelta)Ú FastAPIÚ RequestÚFormÚ
+UploadFileÚFileÚ
+HTTPException)ÚHTMLResponseÚRedirectResponseÚFileResponse)ÚSessionMiddleware)Ú
+load_dotenvz.envÚdataÚ uploadszlesson_gate.dbT)Ú parentsÚexist_okÚ
+SECRET_KEYz
+change-this)Ú
+secret_keyc                  ób   — t        j                  t        «      } t         j                  | _        | S ©N)Ú sqlite3Ú connectÚDBÚRowÚ
+row_factory)Úcs    ú/mnt/data/lesson_gate_pi/app.pyÚdbr!   
+   s   € ŒGO‰OœBÓˆ!¬w¯{©{ ¤À1¸Hó    Ú c                 óŠ   — t        «       }|j                  d| f«      j                  «       }|j                   «        |r|d   S |S )Nz&select value from settings where key=?r   )r!   Ú executeÚfetchoneÚclose)ÚkÚdr   Úrs       r    Ú settingr+   
+   sE   € Üƒ4€ˆ19‰9Ð=¸q¸dÓ
+C×
+LÑ
+LÓ
+NˆÐPQ×PWÑPWÔPYÑjkÐbcÐdeÑbfÐ[rÐqrÐ[rr"   c                   óÌ   — t        «       } | j                  dt        t         j                  «       «      f«      D cg c]
+  }t
+        |«      ‘Œ }}| j
+                  «        |S c c}w )Nz.select * from missions where day=? order by id) r!   r%   Ústrr   ÚtodayÚdictr'   )r   Úxr*   s      r    Úmissionsr1   
+   s^   € Üƒ4€˜QŸY™YÐ'WÔY\Ô]a×]gÑ]gÓ]iÓYjÐXlÔmÓ
+nÑm˜ŒDGÐmˆÐ
+nÐpq×pwÑpwÔpyð  CDð  |DùÒ
+ns   »A!c                  ó6   — t        d„ t        «       D «       «      S )Nc              3   ó,   K  — | ]  }|d    dk(  –— Œ y­w©ÚstatusÚcompleteN© ©Ú.0r0   s     r    Ú	<genexpr>zcomplete.<locals>.<genexpr>   s   è ø€ ÐG¹J°q˜1˜X™;¨
+Õ2¹Jùó   ‚)Úallr1   r7   r"   r    r6   r6      s   € ”sÑG¼H¼JÓGÓGÐGr"   c                  ó¤  — t        «       } | j                  d«       | j                  d«       | j                  d«       | j                  d«       | j                  d«       t        j                  dd «      dt        j                  d	d
+«      d
+œj	                  «       D ]  \  }}| j                  d||f«       Œ | j                  d
+t
+        t
+        j                  «       «      f«      j                  «       d   s:dD ]5  \  }}| j                  dt
+        t
+        j                  «       «      ||f«       Œ7 | j                  «        | j                  «        y )NzDcreate table if not exists settings(key text primary key,value text)zŒcreate table if not exists missions(id integer primary key,day text,kind text,title text,status text default 'pending',score real default 0)z§create table if not exists submissions(id integer primary key,mission_id integer,file_name text,status text default 'pending',feedback text default '',created_at text)zXcreate table if not exists activity(id integer primary key,message text,created_at text)zcreate table if not exists ai_drafts(id integer primary key,subject text,topic text,content text,status text default 'draft',created_at text)Ú
+CHILD_NAMEÚBuddyÚ90Ú
+VM_MINUTESÚ60©Ú
+child_nameÚtyping_accuracyÚ
+vm_minutesz*insert or ignore into settings values(?,?)z)select count(*) from missions where day=?r   ))ÚmathzMath Mission)ÚtypingzTyping Mission)ÚspellingzSpelling Mission)Ú
+handwritingzHandwriting Missionz2insert into missions(day,kind,title) values(?,?,?))
+r!   r%   ÚosÚgetenvÚitemsr-   r   r.   r&   Úcommitr'   )r   r(   ÚvÚts       r    ÚinitrQ      sÁ  € Üƒ4€ˆ‰ÐYÔ	ZÐ\]×\eÑ\eð  guô  ]vð  xy÷  xAñ  xAð  Bkô  xlð  no÷  nwñ  nwð  xRô  nSð  UV÷  U^ñ  U^ð  _n
+ô  Uo
+ÜŸ)™) L°Ó9ÈDÔ^`×^gÑ^gÐhtÐuyÓ^zÑ{÷  
+Bñ  
+Bö  
+DS€Q€qð  FG÷  FOñ  FOð  P|ð  ~ð  @Að  }Bõ  FCð  
+DØ		‰	Ð=¼sÄ4Ç:Á:Ã<Ó?PÐ>RÓS×\Ñ\Ó^Ð_`Òaó Ic€aˆð  KL÷  KTñ  KTð  UIô  KNô  OS÷  OYñ  OYó  O[ó  K\ð  ]^ð  _`ð  Jaõ  Kbð  IØ‡„ˆQW‰WYr"   Ú startupc                  ó   — t        «        y r   )rQ   r7   r"   r    ÚstartrT      s    € Ü
+Vr"   c                  óÄ   — t        «       }|j                  d| t        j                  «       j	                  d¬«      f«       |j
+                  «        |j
+                  «        y )Nz4insert into activity(message,created_at) values(?,?)Ú seconds©Útimespec) r!   r%   r   ÚnowÚ	isoformatrN   r'   )Úmsgr   s     r    Úlogr\      si   € Üƒ4€ˆ‰ÐIÈ3ÌxÏ|É|Ë~×OgÑOgÐqzÐOgÓO{ÐJ|Ô	}ð  @A÷  @Hñ  @Hô  @Jð  LM÷  LSñ  LSõ  LUr"   a}  <style>*{box-sizing:border-box}body{margin:0;background:#f1f5f9;color:#172554;font-family:system-ui}header{display:flex;justify-content:space-between;padding:18px 4%;align-items:center}.card{background:white;border:1px solid #dbe3ee;border-radius:18px;padding:20px;box-shadow:0 8px 24px #17255412}.grid{display:grid;grid-template-columns:270px 1fr;gap:18px;padding:0 4% 30px}.nav button{display:block;width:100%;margin:8px 0;text-align:left}.pane[hidden],.tab[hidden]{display:none}button{border:0;border-radius:10px;padding:11px 15px;background:#2563eb;color:white;font-weight:700;cursor:pointer}input,textarea{width:100%;padding:12px;border:2px solid #cbd5e1;border-radius:10px;margin:6px 0 14px}input[type=checkbox]{width:auto}.done{background:#16a34a!important}.problem{font-size:48px;text-align:center;font-weight:900}blockquote{background:#eff6ff;padding:15px;border-left:5px solid #60a5fa}.tabs{display:flex;gap:8px;padding:0 4% 15px;overflow:auto}.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}.review{display:grid;grid-template-columns:1fr 1fr;gap:15px;margin:15px 0}.review img{width:100%;max-height:450px;object-fit:contain}.good{color:#166534;background:#dcfce7;padding:10px}.try{color:#92400e;background:#fef3c7;padding:10px}.login{max-width:420px;margin:10vh auto}@media(max-width:700px){.grid,.review{grid-template-columns:1fr}.stats{grid-template-columns:1fr 1fr}}</style>c                 ó2   — d|z   dz   t         z   dz   | z   dz   S )Nzc<!doctype html><html><head><meta name=viewport content="width=device-width,initial-scale=1"><title>z</title>z
+</head><body>z</body></html>)ÚSTYLE)ÚbodyÚtitles     r    Úpagera      s\   € ð  ,Qð  RWñ  ,Wð  Xbñ  ,bô  chñ  ,hð  ixñ  ,xð  y}ñ  ,}ð  ~Nñ  ,Nð  %Nr"   Ú/)Úresponse_classc            
+      ój  — t        «       } t        dd«      }t        dd«      }t        dd«      }d j                  d„ | D «       «      }d	t        d
+«      › d
+|› dt         j                  |«      › d
+t         j                  |«      › dt         j                  |«      › dt
+        «       rdnd› d
+}t
+        |«      S )NÚ
+math_promptz
+38 + 25 = ?Úspelling_promptzA place where you learnÚ
+typing_promptú+The little green frog jumped over the rock.r#   c              3   ój   K  — | ]+  }d j                  |d   dk(  rdnd|d   |d   |d   «      –— Œ- y ­w)z7<button class="{}" onclick="show('{}')">{}: {}</button>r5   r6   Údoner#   Úkindr`   N)Úformat©r9   Úms     r    r:   zchild.<locals>.<genexpr>   s®   è ø€ ð  nJñ  GIð  BCð  oj÷  oqñ  oqð  |}ð  ~Fñ  |Gð  ISò  |Sñ  rxð  Y[ð  \]ð  ^dñ  \eð  fgð  hoñ  fpð  qrð  s{ñ  q|÷  o}ñ  GIùs   ‚13z<header><div><h1>Hi, rD   u   !</h1><p>Finish todayâ€™s missions to unlock your computer.</p></div><a href=/parent>Parent</a></header><main class=grid><nav class="nav card">z<button onclick="show('finish')">My Computer</button></nav><section class=card><div class=pane id=math><h2>Math Mission</h2><div class=problem>z³</div><input id=ma type=number><button onclick="answer('math','ma')">Check</button><p class=feedback></p></div><div class=pane id=typing hidden><h2>Typing Mission</h2><blockquote>zº</blockquote><textarea id=ta></textarea><button onclick="answer('typing','ta')">Finish</button><p class=feedback></p></div><div class=pane id=spelling hidden><h2>Spelling Mission</h2><p>as  </p><input id=sa><button onclick="answer('spelling','sa')">Check</button><p class=feedback></p></div><div class=pane id=handwriting hidden><h2>Handwriting Mission</h2><blockquote>The dog played in the yard.<br>I like to read funny books.<br>We went to the park after lunch.</blockquote><form action=/handwriting method=post enctype=multipart/form-data><input type=file name=file accept="image/jpeg,image/png" required><label><input type=checkbox required> I checked lines, spacing, capitals, and punctuation</label><button>Submit for parent review</button></form></div><div class=pane id=finish hidden><h2>Computer Time</h2><p>zReady to connect!zComplete every mission first.aÕ  </p><button onclick=connectVM()>Connect to my computer</button><p class=feedback></p></div></section></main><script>function show(id){document.querySelectorAll('.pane').forEach(x=>x.hidden=x.id!==id)}async function answer(k,id){let r=await fetch('/answer/'+k,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({answer:document.getElementById(id).value})}),d=await r.json(),p=document.querySelector('#'+k+' .feedback');p.textContent=d.message;p.className='feedback '+(d.ok?'good':'try');if(d.ok)setTimeout(()=>location.reload(),600)}async function connectVM(){let r=await fetch('/connect',{method:'POST'}),d=await r.json();document.querySelector('#finish .feedback').textContent=d.message}</script>) r1   r+   ÚjoinÚhtmlÚescaper6   ra   )Úmsre   rf   rg   Ú buttonsr_   s         r    Úchildrt      s|  € äƒJ€œG M°-Ó@
+ÔRYÐZkð  mFó  SGÀ/ô  W^ð  _nð  o\ó  W]ð  IVð  gi÷  gnñ  gnñ  nJñ  GIó  nJó  gJð  _fØ
+¤ ¨Ó 5Ð6ð  7Fð  GNð  FOð  O^ô  _c÷  _jñ  _jð  kvó  _wð  ^xð  xkô  lp÷  lwñ  lwð  xE	ó  lF	ð  kG	ð  G	Aô  BF÷  BMñ  BMð  N]ó  B^ð  A_ð  _Rô  jrô  jtñ  Sfð  zYð  RZð  Z}"ð   @#€ÜˆT‹
+Ðr"   z/answer/{kind}rk   Úreqc           	   ƒ   óì  ‡K  — |j                  «       ƒ d {  –—† }t        |j                  dd«      «      }d}d}| dk(  rN|j                   «       j	                  «       t
+        dd «      j                   «       j	                  «       k(  }|rdnd}nÓ| d	k(  rN|j                   «       j	                  «       t
+        d
+d
+«      j                   «       j	                  «       k(  }|rdnd}n€| dk(  rpt
+        d
+d«      Št
+        ˆfd„t        |«      D «       «      }t        |t        t        ‰«      t        |«      d«      z
+  dz  «      }|t        t
+        dd«      «      k\  }n
+t        d«      ‚|rht        «       } | j                  d|t        t        j                   «       «      | f«       | j#                  «        | j%                  «        t'        | dz   «       ||rdnd| dk(  rdt        |«      z   dz   z   dœS dz   dœS 7 ŒÚ­w)NÚanswerr#   Fr   rG   Ú
+math_answerÚ63éd   rI   Úspelling_answerÚschoolrH   rg   rh   c              3   óT   •K  — | ]  \  }}|t        ‰«      k  xr |‰|   k(  –— Œ! y ­wr   )Úlen)r9   ÚiÚchÚtargets      €r    r:   zanswer.<locals>.<genexpr>'   sQ   øè ø€ ð  ZTñ  GSñ  CÐ~ð  ACÐZ[Ô\_Ð`fÓ\gÑZgÒZyÐlnÐpvÐwxÑpyÑlyÓZyñ  GSùs   ƒ%(é   rE   r@   é”  zDupdate missions set status='complete',score=? where day=? and kind=?z
+ completedz
+Great job! z
+Try again. z	Accuracy Ú%)ÚokÚ message)Újsonr-   ÚgetÚstripÚlowerr+   ÚsumÚ	enumerateÚroundÚmaxr~   Úintr   r!   r%   r   r.   rN   r'   r\   )	rk   ru   r)   Úar…   ÚscoreÚgoodr   r   s	           @r    rw   rw   !   s}  øè ø€ à	‰‹×€”s˜1Ÿ5™5 ¨"Ó-Ó.Q°5°À¸%Øˆ&‚LQ—W‘W“Y—_‘_Ó&¬ °
+¸dÓ(C×(IÑ(IÓ(K×(QÑ(QÓ(SÑS"ÑbdÑ[^ÐjkÑUZØ
+ˆJÒ˜1Ÿ7™7›9Ÿ?™?Ó,¬gÐ6GÈÓ.Q×.WÑ.WÓ.Y×._Ñ._Ó.aÑa˜ÑprÑilÐxyÑchØ
+ˆH‚nÜ	Ð!NÓ	O€&ÔVYó  ZTô  GPð  QRô  GSó  ZTó  WTÐQUô  \að  bfô  gjô  knð  ouó  kvô  wzð  {|ó  w}ð  ~ó  g@ñ  b@ð  ADñ  bDó  \Eð  V[ð  JOô  QTô  U\ð  ]nð  osó  Utó  Quñ  Juñ  GIÜ
+˜3Ó
+Ð ÙÜƒD€!ˆ!)‰)ÐZÐ\aÔbeÔfj×fpÑfpÓfrÓbsÐtxÐ[yÔ
+zÐ|}÷  }Eñ  }Eô  }Gð  IJ÷  IPñ  IPô  IRô  TWð  X\ð  ]iñ  Xiô  TjØ©R™M°]ÐcgÐiqÒcqÀ[ÔQTÐUZÓQ[ÑE[Ð\_ÑE_ÑzÑ{Ð{ÐwyÑzÑ{Ð{ð ûs   ƒG4—G1˜GG4z/handwriting.Úfilec               ƒ   ó¾  K  — | j                  «       ƒ d {  –—† }| j                  dvst        |«      dkD  rt         dd«      ‚t	        j
+                  «       j
+                  d«      | j                  dk(  rd ndz   }t        |z
+  j                  |«       t        «       }|j                  d	t        t        j                  «       «      f«      j                  «       d
+   }|j                  d
+||t	        j
+                  «       j                  «       f«       |j                  d|f«       |j!                  «        |j#                  «        t%        d
+«       t'        dd«      S 7 ŒD­w)N©z
+image/jpegú	image/pngé z é  úUse JPG/PNG under 8 MBz%Y%m%d%H%M%S%fr–   z.pngz.jpgz:select id from missions where day=? and kind='handwriting'r   zFinsert into submissions(mission_id,file_name,created_at) values(?,?,?)z.update missions set status='review' where id=?zHandwriting submittedrb   é/  )ÚreadÚcontent_typer~   r   r   rY   ÚstrftimeÚUPÚ
+write_bytesr!   r%   r-   r   r.   r&   rZ   rN   r'   r\   r   )r“   ÚrawÚnamer   rn   s        r    rJ   rJ   ,   s(  è ø€ à
+9‰9‹;×€Ø×ÑÐ7Ñ7¼3¸s»8ÀGÒ;KÔS`ÐadÐe}ÓS~ÐM~Ü‡llƒn×ÑÐ.Ó/¸4×;LÑ;LÈkÒ;Y±Ð_eÑf€ÔikÐlpÑip×h}Ñh}ð  Bô  iCô  GIó  GKð  EFð  OP÷  OXñ  OXð  YUô  WZô  [_÷  [eñ  [eó  [gó  Whð  Vjó  Ok÷  Otñ  Otó  Ovð  wxñ  Oyð  MNð  {|÷  {Dñ  {Dð  EMð  OPð  QUô  V^÷  Vbñ  Vbó  Vd÷  Vnñ  Vnó  Vpð  Nqô  {rð  tu÷  t}ñ  t}ð  ~nð  pqð  osô  ttð  vw÷  v~ñ  v~ô  v@ ð  B C ÷  B I ñ  B I ô  B K ô  M P ð  Q h ô  M i ô  r Bð  CFð  GJó  r Kð  k Kð ûs   ‚E–E—EEc                 ó8   — | j                   j                  d«      S )NÚparent)Ú sessionrˆ   ©r*   s    r    Úauthr¦   1   s   € A—I‘I—M‘M (Ó+Ð
++r"   ú /parentr*   c                 óÊ  — t        | «      st        dd«      S t        «       }|j                   d«      D cg c]
+  }t	        |«      ‘Œ }}|j                   d«      D cg c]
+  }t	        |«      ‘Œ }}|j                   d«      D cg c]
+  }t	        |«      ‘Œ }}|j
+                  «        dj
+                  d „ t        «       D «       «      }dj
+                  d„ |D «       «      xs d	} dj
+                  d
+„ |D «       «      xs d
+}dj
+                  d„ |D «       «      }	d
+|› d|	› d| › d|› dt        d«      › dt        d«      › dt        d«      › d}
+t        |
+d«      S c c}w c c}w c c}w )Nzé<main class="login card"><h1>Parent access</h1><form action=/login method=post><label>Password<input type=password name=password></label><label>or PIN<input type=password name=pin></label><button>Open dashboard</button></form></main>zParent Loginz]select s.*,m.title from submissions s join missions m on m.id=s.mission_id order by s.id descz(select * from ai_drafts order by id descz0select * from activity order by id desc limit 20r#   c              3   óH   K  — | ]  }d |d   › d|d   › d|d   d›d  –— Œ y­w)	z<article class=card><small>rk   z</small><h3>r5   z</h3><p>r‘   z.0fz%</p></article>Nr7   rm   s     r    r:   zparent.<locals>.<genexpr>5   s    è ø€ ð  NM ñ  B L ð  }~ð  Qlð  mnð  ouñ  mvð  lwð  wCð  DEð  FNñ  DOð  CPð  PXð  YZð  [bñ  Ycð  dgð  Xhð  hwô  Oxñ  B L ùs   ‚ "c              3   ó^   K  — | ]%  }d |d   › d|d   › d|d   › d|d    › d|d	   › d
+
+–— Œ' y
+­w)z.<article class="card review"><img src=/upload/Ú	file_namez><form action=/review/Úidz method=post><h3>r`   ú</h3><p>Status: r5   z3</p><textarea name=feedback placeholder="Feedback">Úfeedbackz</textarea><button name=action value=approve>Approve</button> <button name=action value=correction>Request correction</button></form></article>Nr7   )r9   Úss     r    r:   zparent.<locals>.<genexpr>5   sß   è ø€ ð  ^ Y
+ñ  T
+X
+ð  O
+P
+ð  a Oð  PQð  R]ñ  P^ð  O_ð  _uð  vwð  x|ñ  v}ð  u~ð  ~O	ð  P	Q	ð  R	Y	ñ  P	Z	ð  O	[	ð  [	k	ð  l	m	ð  n	v	ñ  l	w	ð  k	x	ð  x	k
+ð  l
+m
+ð  n
+x
+ñ  l
+y
+ð  k
+z
+ð  z
+I
+ô  _ J
+ñ  T
+X
+ùs   ‚+-z<p>No submissions.</p>c              3   óú   K  — | ]s  }d t        j                  |d   xs |d   «      z   dz   t        j                  |d   «      z   dz   t        j                  |d   «      z   d z   t        |d   «      z   d	z   –— Œu y
+­w)
+z<article class=card><h3>ÚtopicÚ subjectr­   r5   z	</p><pre>Ú contentz</pre><form action=/ai/approve/r¬   zB method=post><button>Approve and publish</button></form></article>N)rp   rq   r-   )r9   r)   s     r    r:   zparent.<locals>.<genexpr>5   sO  è ø€ ð  Jdñ  ]cð  XYð  Keô  fj÷  fqñ  fqð  rsð  t{ñ  r|ò  rLð  @Að  BKñ  @Ló  fMñ  KMð  N`ñ  K`ô  ae÷  alñ  alð  mnð  owñ  mxó  ayñ  Kyð  zEñ  KEô  FJ÷  FQñ  FQð  RSð  T]ñ  R^ó  F_ñ  K_ð  `Añ  KAô  BEð  FGð  HLñ  FMó  BNñ  KNð  OSõ  KSñ  ]cùs   ‚A9A;z<p>No AI drafts yet.</p>c              3   ó:   K  — | ]  }d |d   › d|d   › d–— Œ y­w)z<p>r†   z <small>Ú
+created_atz</small></p>Nr7   )r9   r   s     r    r:   zparent.<locals>.<genexpr>5   sv   è ø€ ð  T]ñ  X\ð  STð  WZð  [\ð  ]fñ  [gð  Zhð  hpð  qrð  sñ  q@ð  pAð  AMô  UNñ  X\ùs   ‚aÏ  <header><h1>Parent Control Center</h1><form action=/logout method=post><button>Child screen</button></form></header><nav class=tabs><button onclick="tab('today')">Today</button><button onclick="tab('reviews')">Reviews</button><button onclick="tab('ai')">Claude Questions</button><button onclick="tab('settings')">Settings</button><button onclick="tab('reports')">Weekly Report</button></nav><main style="padding:0 4%"><section class=tab id=today><div class=stats>z+</div><article class=card><h2>Activity</h2>zU</article></section><section class=tab id=reviews hidden><h2>Handwriting reviews</h2>a­  </section><section class=tab id=ai hidden><article class=card><h2>Generate questions with Claude</h2><p>Create a parent-reviewed draft. Nothing appears for the child until you approve it.</p><form action=/ai/generate method=post enctype=multipart/form-data><label>Subject<select name=subject><option value=math>Math</option><option value=spelling>Spelling</option><option value=typing>Typing</option></select></label><label>What is he learning?<textarea name=topic required placeholder="Two-digit addition with regrouping"></textarea></label><label>Optional homework photo<input type=file name=file accept="image/jpeg,image/png"></label><button>Generate draft</button></form></article>z§</section><section class=tab id=settings hidden><article class=card><h2>Settings</h2><form action=/settings method=post><label>Child name<input name=child_name value="rD   z]"></label><label>Typing accuracy<input type=number min=1 max=100 name=typing_accuracy value="rE   zS"></label><label>VM minutes<input type=number min=1 max=240 name=vm_minutes value="rF   aˆ  "></label><button>Save</button></form></article></section><section class=tab id=reports hidden><h2>Weekly Progress</h2><div id=report class=stats></div><button onclick=print()>Print</button></section></main><script>function tab(id){document.querySelectorAll('.tab').forEach(x=>x.hidden=x.id!==id);location.hash=id}tab(location.hash.slice(1)||'today');fetch('/report').then(x=>x.json()).then(d=>report.innerHTML=`<article class=card><h3>${d.completed}/${d.assigned}</h3><p>Completed</p></article><article class=card><h3>${d.average}%</h3><p>Average score</p></article><article class=card><h3>${d.period}</h3><p>Report period</p></article>`)</script>zParent Dashboard)	r¦   ra   r!   r%   r/   r'   ro   r1   r+   )
+r*   r   r0   ÚsubsÚdraftsÚactsÚcardsÚ reviewsÚ
+draft_cardsÚactivityr_   s
+              r    r£   r£   2   sG  € äˆQŒ œð  Ið  JXó  Yð  YÜƒ4€ §	¡	ð  +Jô  !Kó  Lñ  !K˜1ŒtAwð  !Kˆð  Lð  gh÷  gpñ  gpð  q[ô  g\ó  U]ñ  g\ð  bcô  VZð  [\õ  V]ð  g\ð  NTð  U]ð  vw÷  vñ  vð  @rô  vsó  dtñ  vsð  qrô  eið  jkõ  elð  vsð  _cð  dtð  vw÷  v}ñ  v}ô  vð  GI÷  GNñ  GNñ  NM ô  B J ô  B L ó  NM ó  GM ð  AFð  W Y ÷  W ^ ñ  W ^ ñ  ^ Y
+ñ  T
+X
+ó  ^ Y
+ó  W Y
+ò  W u
+ð  ]
+u
+ð  O V ð  CE÷  CJñ  CJñ  Jdñ  ]có  Jdó  Cdò  CBð  hBð  w
+Bð  MO÷  MTñ  MTñ  T]ñ  X\ó  T]ó  M]ð  DLð 
+Z ð  [ ` ð  Z a ð  a Lð  MUð  LVð  Vk	ð  l	s	ð  k	t	ð  t	að  bmð  anð  nUô  V]ð  ^jó  Vkð  Ulð  lIô  JQð  Rcó  Jdð  Ieð  exô  y@ð  AMó  yNð  xOð  Oa%ð   d%€ô  m%q%ð  r%v%ð  w%I&ó  m%J&ð  f%J&ùò Lùò  U]ùò  dts   µEÁEÂE z/loginÚpasswordÚpinc                 ó´   — |t        j                  dd«      k(  s|t        j                  dd«      k(  rd| j                  d<   t         d d«      S t	        d	d
+«      ‚)
+NÚPARENT_PASSWORDz
+change-me-nowÚ
+PARENT_PINÚ2468Tr£   r§   rš   i‘  zIncorrect login)rK   rL   r¤   r   r   )r*   r½   r¾   s      r    ÚloginrÃ   7   sl   € àŒbi‰iÐ)¨/Ó:Ò:¸cÄ2Ç9Á9È\ÐZ`ÓCaÒ>aÐw{Ðcd×clÑclÐmuÑcvô  EUð  V_ð  `có  Edð  ~dÜ SÐ*Ó +Ð+r"   z /logoutc                 óN   — | j                   j                  «        t        dd«      S )Nrb   rš   )r¤   Úclearr   r¥   s    r    ÚlogoutrÆ   ;   s   € Ø—y‘y—‘Ô(Ô1AÀ#ÀcÓ1JÐ*Jr"   z/upload/{name}r¡   c                 ó²   — t        | «      s
+t        d«      ‚t        t         |«      j                  z
+  }|j
+                  «       s
+t        d«      ‚t
+        |«      S )Né“  rƒ   ) r¦   r   rž   r   r¡   Úexistsr   )r*   r¡   Úps      r    ÚuploadrË   =   sB   € äˆQŒ ”} SÓ)Ð)Ü„dˆ4ƒj‡ooÑ€Ø	‰Œ
+œ-¨Ó,Ð,ÜQ‹Ðr"   z
+/review/{sid}ÚsidÚactionr®   c                 óp  — t        | «      s
+t        d«      ‚t        «       }|j                   d|f«      j	                  «       }|dk(  rdnd}|j                   d|||f«       |j                   d |dk(  rdnd	|d
+   f«       |j
+                  «        |j
+                  «        t        d
+|z   «       t        dd
+«      S )NrÈ   z$select * from submissions where id=?Ú approveÚapprovedÚ
+correctionz5update submissions set status=?,feedback=? where id=?z'update missions set status=? where id=?r6   Ú pendingÚ
+mission_idzHandwriting z/parent#reviewsrš   )	r¦   r   r!   r%   r&   rN   r'   r\   r   ) r*   rÌ   rÍ   r®   r   r¯   r5   s           r    ÚreviewrÔ   C   sj  € äˆQŒ ”} SÓ)Ð)Üƒ4€ˆ19‰9Ð;¸S¸FÓ
+C×
+LÑ
+LÓ
+NˆÐekÐmvÒevÑWað  }IÐPVð  KL÷  KTñ  KTð  ULð  NTð  U]ð  ^að  Mbô  Kcð  ef÷  enñ  enð  oXð  hnð  pyò  hyñ  Zdð  Hð  IJð  KWñ  IXð  YYô  eZð  \]÷  \dñ  \dô  \fð  hi÷  hoñ  hoô  hqô  svð  wEð  FLñ  wLô  sMô  Vfð  gxð  y|ó  V}ð  O}r"   z	/settingsrD   rE   rF   c           
+      ót  — t        | «      s
+t        d«      ‚t        «       }|d d t         t	        dt
+        d|«      «      «      t         t	        dt
+        d|«      «      «      dœj
+                  «       D ]  \  }}|j                  d ||f«       Œ |j                  «        |j                  «        t        dd	«      S )
+NrÈ   é(   r‚   rz   éð   rC   ú+insert or replace into settings values(?,?)z/parent#settingsrš   )
+r¦   r   r!   r-   rŽ   ÚminrM   r%   rN   r'   r   ) r*   rD   rE   rF   r   r(   rO   s           r    ÚsettingsrÚ   G   sÞ   € äˆQŒ ”} SÓ)Ð)Üƒ4€Ø$ S b˜/¼CÄÀAÄcÈ#ÈoÓF^Ó@_Ó<`ÔnqÔruÐvwÔx{Ð|ð  AKó  yLó  sMó  oNñ  
+O÷  
+Uñ  
+Uö  
+WS€Q€qð  YZ÷  Ybñ  Ybð  cPð  RSð  TUð  QVõ  YWð  
+WØ‡„ˆQW‰WŒYÔ/Ð0BÀ3ÓGÐGr"   z /reportc           	      ó  — t        | «      s
+t        d«      ‚t        t         j                  «       t
+        d¬«      z
+  «      }t
+        «       }|j                  d|f«      j                  «       }|j                  «        |D cg c]  }|d   dkD  sŒ|d   ‘Œ }}|d z   t        t         j                  «       «      z   t        d„ |D «       «      t        |«      |r#t        t        |«      t        |«      z
+  d	«      d
+œS dd
+œS c c}w )
+NrÈ   é   )Údaysz#select * from missions where day>=?r‘   r   z to c              3   ó,   K  — | ]  }|d    dk(  –— Œ y­wr4   r7   r8   s     r    r:   zreport.<locals>.<genexpr>P   sE   è ø€ ð  }dñ  _cð  Z[ð  ~ð  @Hñ  ~Ið  KUõ  ~Uñ  _cùr;   r‚   )ÚperiodÚ	completedÚassignedÚ average)
+r¦   r   r-   r   r.   r   r!   r%   Úfetchallr'   r‹   r~   r   )r*   rT   r   Úrowsr0   Úscoress         r    Úreportræ   M   sË  € äˆQŒ ”} SÓ)Ð)Ü 
+Œ4:‰:‹<œ	 qÔ)Ñ
+)Ó *€¬b«d¨A¸¿¹ÐChÐjoÐiqÓ9r×9{Ñ9{Ó9}°Dð  @A÷  @Gñ  @Gô  @Iñ  gkó  R|ñ  gkð  bcð  opð  qxñ  oyð  z{ó  o{ð  STð  U\ó  S]ð  gkð  KQð  R|ð  OTð  U[ñ  O[ô  \_ô  `d÷  `jñ  `jó  `ló  \mñ  Omô  z}ñ  }dñ  _có  }dó  zdô  psð  txó  pyñ  hnô  DIô  JMð  NTó  JUô  VYð  Z`ó  Vañ  Jað  bcó  Ddñ  Evð  ~vð  tuñ  Evð  ~vùò  R|s   Â 
+C=Â C=z/connectc                  ó$  — t        «       st        dd«      ‚t        j                  dd«      j	                  «       dk7  rdd iS t        j                  dd	«      } t        j                  d
+d
+«      }t        j                  dd
+«      }t
+        j                  | «      r|r|st        d
+d«      ‚t        j                  | d|z   dz   t        j                  dd«      z   d|z   dddgt        j                  t        j                  ¬«       t        d«       ddiS )NrÈ   zMissions incompleteÚALLOW_RDP_LAUNCHÚfalseÚtruer†   zCSafe test mode. Set ALLOW_RDP_LAUNCH=true after configuring the VM.Ú
+RDP_BINARYÚ	xfreerdp3Ú VM_HOSTr#   Ú
+VM_USERNAMEiô  zCheck RDP settingsz/v:Ú:Ú VM_PORTÚ3389z/u:z/fz
+/cert:tofuz
+-clipboard)ÚstdoutÚstderrz
+VM launchedzConnecting to the VM...)
+r6   r   rK   rL   rŠ   ÚshutilÚwhichÚ
+subprocessÚPopenÚ DEVNULLr\   )ÚbinaryÚhostÚusers      r    r   r   Q   s/  € äŒ
+œ-¨Ð,AÓBÐBÜ‡IIÐ  Ó)×/Ñ/Ó1°6Ò9À9ð  NSð  CTð  <TÜ
+	‰	,˜{Ó+€´"·)±)¸IÀbÓ2I¨TÔPR×PYÑPYÐZgÐhjÓPkÈ4Ü‰VÔ¡D±¼MÈ#ÐNbÓ<cÐ6cÜ
+×Ñ6˜% ™* S™.¬¯©°9¸VÓ)DÑDÀUÈ4ÁZÐPTÐUaÐbnÐoô  xB÷  xJñ  xJô  R\÷  Rdñ  Rdõ  eô  gjð  kxô  gyð  CLð  Mfð  Bgð  {gr"   z/ai/generater²   r±   c           	   ƒ   óH  K  — t        | «      s
+t        d«      ‚|dvrt        dd«      ‚t        j                  dd«      }|st        dd «      ‚dd	lm} d
+d
+g d¢dœd
+d
+id
+d
+id
+d
+id
+d
+id
+d
+idœg d¢ddœ}g } |r|j                  rƒ|j                  «       ƒ d {  –—† }|j                  dvst        |«      dkD  rt        dd«      ‚| j                  dd|j                  t        j                  |«      j                  «       dœdœ«       | j                  dd|› d|› ddœ«        ||¬«      }	|	j                  j                  t        j                  dd«      d d!d"|d#œid$| d%œg¬&«      }
+t!        j"                  |
+j$                  d   j&                  «      }
+t)        «       }|j+                  d'||t!        j,                  |
+d¬(«      t/        j0                  «       j3                  d)¬*«      f«       |j5                  «        |j7                  «        t9        d+«       t;        d,d-«      S 7 ŒŠ­w).NrÈ   )rG   rI   rH   r˜   zUnsupported subjectÚANTHROPIC_API_KEYr#   zAdd ANTHROPIC_API_KEY to .envr   )Ú	AnthropicÚobjectÚstring)ÚtypeÚenumr  )r²   r±   Úpromptrw   ÚhintÚ
+explanationF)r  Ú
+propertiesÚrequiredÚadditionalPropertiesr•   r—   r™   ÚimageÚbase64)r  Ú
+media_typer   )r  ÚsourceÚtextz%Create one original, age-appropriate z+ practice item for an 8-year-old studying: z¨. Do not copy a photographed worksheet. For typing, prompt and answer must be the same sentence. Provide a short hint and explanation. Return only the requested schema.)r  r
+  )Ú api_keyÚCLAUDE_MODELzclaude-sonnet-5-5i°  rl   Ú
+json_schema)r  Úschemarû   )Úroler³   )ÚmodelÚ
+max_tokensÚ
+output_configÚmessageszGinsert into ai_drafts(subject,topic,content,created_at) values(?,?,?,?))Úensure_asciirV   rW   zClaude question draft generatedú
+/parent#airš   )r¦   r   rK   rL   Ú	anthropicrþ   Úfilenamer›   rœ   r~   Úappendr
+  Ú	b64encodeÚdecoder  Úcreater‡   Úloadsr³   r
+  r!   r%   Údumpsr   rY   rZ   rN   r'   r\   r   )
+r*   r²   r±   r“   Úkeyrþ   r  r³   r    Úclientr[   Úresultr   s
+                r    Ú
+ai_generater$  Y   s  è ø€ äˆQŒ ”} SÓ)Ð)Ø
+Ð/Ñ/´}ÀSÐI^Ó7_Ð1_Ü ‡YYÐ" 2Ó&€Ù
+”= Ð%DÓEÐ
+EÝ Ø¸ÒIeÑ1fÐpvÐwð  pAð  LRð  S[ð  K\ð  gmð  nvð  fwð  @Fð  GOð  Pð  `fð  goð  _pñ  'qò  }wð  OTñ  	U€Ø	
+€ÙˆT]Š]ØI‰I‹K×€#Ø	×ÑÐ8Ñ8¼CÀ»HÀWÒ<LÔTaÐbeÐf~ÓTÐNØ	‡..˜°(È×HYÑHYÔag×aqÑaqÐruÓav×a}Ña}Óañ  +Añ  Bô  CØ‡˜Ð(MÈgÈYð  WBð  CHð  BIð  Iqð  'rñ  sô  tÙ˜#Ô€Ø
+‡__×Ñ¤"§)¡)¨NÐ;NÓ"OÐ[_Ðowð  ANð  X^ñ  y_ð  o`ð  syð  DKñ  kLð  jMÐó  N€Ü
+‰
+3—;‘;˜q‘>×&Ñ&Ó'€Üƒ4€ˆ‰Ð\Ð^eÐfkÔlp×lvÑlvÐw}ð  LQô  mRô  S[÷  S_ñ  S_ó  Sa÷  Skñ  Skð  u~ð  Skó  Sð  ^@ô  
+Að  CD÷  CKñ  CKô  CMð  OP÷  OVñ  OVô  OXô  Z]ð  ^ô  Z@ô  IYð  Zfð  gjó  Ikð  Bkð  ûs   ‚BH"ÂHÂF
+H"z/ai/approve/{did}Údidc                  óf  — t        | «      s
+t        d«      ‚t        «       }|j                   d|f«      j	                  «       }|s|j
+                  «        t        d«      ‚t
+        j                  |d   «      }|d   }|d   }|d    } |j                   d|d	z   |f«       |j                   d|d
+z   | f«       |j                   d
+|f«       |j                   dt        t        j                  «       «      |f«       |j                  «        |j
+                  «        t        d
+|z   dz   «       t        dd«      S )NrÈ   z"select * from ai_drafts where id=?rƒ   r³   r²   r  rw   rØ   Ú _promptÚ _answerz1update ai_drafts set status='approved' where id=?zCupdate missions set status='pending',score=0 where day=? and kind=?z Claude z  question approved and publishedr  rš   )r¦   r   r!   r%   r&   r'   r‡   r  r-   r   r.   rN   r\   r   )r*   r%  r   Úrowr)   r²   r  rw   s           r    Ú
+ai_approver*  k   sâ  € äˆQŒ ”} SÓ)Ð)Üƒ4€ˆQY‰YÐ;¸S¸FÓ
+C×
+LÑ
+LÓ
+NˆÙ
+ˆQW‰WŒYœm¨CÓ0Ð0Ü ‡::ˆc)‰nÓ€ q¨¡|˜w¸A¸h¹K°VÐPQÐRZÑP[ÈØ‡Ð
+8¸'À)Ñ:KÈFÐ9SÔTÐVW×V_ÑV_ð  aNð  PWð  Xañ  Pað  bhð  Oiô  Wjð  lm÷  luñ  luð  við  knð  jpô  lqð  st÷  s|ñ  s|ð  }Bô  DGô  HL÷  HRñ  HRó  HTó  DUð  V]ð  C^ô  s_ð  ab÷  aiñ  aiô  akð  mn÷  mtñ  mtô  mvô  x{ð  |Eð  FMñ  |Mð  Npñ  |pô  xqô  zJ ð  K W ð  X [ ó  z\ ð  s\ r"   )r#   )z
+Lesson Gate)@rK   r   rö   rô   r‡   r
+  rp   Ú pathlibr   r   r   r   Ú fastapir    r   r	   r
+   r
+   r   Úfastapi.responsesr
+   r   r   Ústarlette.middleware.sessionsr   Údotenvr   Ú__file__r£   ÚROOTÚDATArž   r   ÚmkdirÚappÚadd_middlewarerL   r!   r+   r1   r6   rQ   Úon_eventrT   r\   r^   ra   rˆ   rt   Úpostr-   rw   rJ   r¦   rÃ   rÆ   rË   r   rÔ   rÚ   ræ   r   r$  r*  r7   r"   r    Ú<module>r8     s–  ðß :× :× :Ó :Ý ß .Ñ .ß K× Kß JÑ JÝ ;Ý Ù	ˆ(ƒ^×Ñ€™K¨¨V©
+Ô4¸4À¹;°dÈ4ÐPYÉ>ÈÐ^bÐcsÑ^sÐ[]Ðuw×u}Ñu}ð  GKð  UYÐu}ô  vZÙ
+ƒI€ˆs×!Ñ!Ð"3¸y¸r¿y¹yÈÐVcÓ?dÐ!ÔeÚ DósòDâ Gòð ‡ˆiÓÙ ó Ø òUð  J€ó NØ‡ˆ˜L€Ó)ñó *ðð ‡Ð
+Óð	|cð 	|˜gò 	|ó ð	|ð ‡ˆ.ÓÙ&*¨3£iñ K˜:ò Kó ðKò ,Ø‡ˆ ,€Ó/ðJ&ˆWò J&ó 0ðJ&ð ‡ˆ(ÓÙ!% b£±$°r³(ñ ,ˆGð ,˜Sð ,¨cò ,ó ð,ð ‡ˆ)ÓØ JˆWÒ Jó Ø JØ‡Ð	ÓðˆWð ˜#ò ó ðð
+ ‡ˆ/ÓÙ(,¨S«	¹tÀB»xñ }ˆWð }˜ð } Cð }¸3ò }ó ð}ð ‡ˆ+ÓÙ&*¨3£iÁDÈÃIÑ]aÐbeÓ]fñ Hˆwð H #ð HÀð HÐY\ò Hó ðHð
+ ‡ˆÓðvˆWò vó ðvð ‡ˆ*Óñgó ðgð ‡ˆ.ÓÙ-1°#«YÁ$ÀsÃ)ÑbfÐgkÓblñ k˜ ð k¨ð k¸cð kÐR\Ð]aÑRaò kó ðkð" ‡Ð
+Óð\ ð \ ˜Sò \ ó ñ\ r"   
