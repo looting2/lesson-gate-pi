@@ -12,7 +12,7 @@ After=network-online.target
 User=$USER_NAME
 WorkingDirectory=$DIR
 EnvironmentFile=$DIR/.env
-ExecStart=$DIR/.venv/bin/uvicorn app:app --host 127.0.0.1 --port 8000
+ExecStart=$DIR/.venv/bin/uvicorn app:app --host 0.0.0.0 --port 8000
 Restart=always
 [Install]
 WantedBy=multi-user.target
@@ -21,7 +21,7 @@ mkdir -p "$HOME/.config/autostart"
 printf '[Desktop Entry]
 Type=Application
 Name=Lesson Gate
-Exec=chromium --kiosk --no-first-run http://127.0.0.1:8000
+Exec=$DIR/kiosk_loop.sh
 ' > "$HOME/.config/autostart/lesson-gate.desktop"
 sudo systemctl daemon-reload && sudo systemctl enable --now lesson-gate
 echo 'Installed. Edit .env, restart the service, and reboot.'

@@ -20,3 +20,6 @@ Add `ANTHROPIC_API_KEY` and a supported `CLAUDE_MODEL` to `.env`. Open Parent > 
 
 ## GitHub updates
 This version includes `.gitignore`, a GitHub Actions syntax check, `check_update.sh`, `update.sh`, and `GITHUB_SETUP.md`. The update script preserves local secrets and family data, backs up the SQLite database, pulls only fast-forward changes from `main`, refreshes dependencies, and restarts the service.
+
+## LAN access and kiosk relaunch
+The server binds to `0.0.0.0:8000`. From another device on the same network open `http://PI-IP:8000/parent`. Chromium runs in a relaunch loop, so Alt+F4 closes the current window but the learning screen reopens. Handwriting missions and review screens are removed.
