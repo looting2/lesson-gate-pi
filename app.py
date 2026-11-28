@@ -23,13 +23,445 @@ def init():
 def start(): init()
 def log(msg):
  c=db(); c.execute('insert into activity(message,created_at) values(?,?)',(msg,datetime.now().isoformat(timespec='seconds'))); c.commit(); c.close()
-STYLE='''<style>*{box-sizing:border-box}body{margin:0;background:#f1f5f9;color:#172554;font-family:system-ui}header{display:flex;justify-content:space-between;padding:18px 4%;align-items:center}.card{background:white;border:1px solid #dbe3ee;border-radius:18px;padding:20px;box-shadow:0 8px 24px #17255412}.grid{display:grid;grid-template-columns:270px 1fr;gap:18px;padding:0 4% 30px}.nav button{display:block;width:100%;margin:8px 0;text-align:left}.pane[hidden],.tab[hidden]{display:none}button{border:0;border-radius:10px;padding:11px 15px;background:#2563eb;color:white;font-weight:700;cursor:pointer}input,textarea{width:100%;padding:12px;border:2px solid #cbd5e1;border-radius:10px;margin:6px 0 14px}input[type=checkbox]{width:auto}.done{background:#16a34a!important}.problem{font-size:48px;text-align:center;font-weight:900}blockquote{background:#eff6ff;padding:15px;border-left:5px solid #60a5fa}.tabs{display:flex;gap:8px;padding:0 4% 15px;overflow:auto}.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}.review{display:grid;grid-template-columns:1fr 1fr;gap:15px;margin:15px 0}.review img{width:100%;max-height:450px;object-fit:contain}.good{color:#166534;background:#dcfce7;padding:10px}.try{color:#92400e;background:#fef3c7;padding:10px}.login{max-width:420px;margin:10vh auto}@media(max-width:700px){.grid,.review{grid-template-columns:1fr}.stats{grid-template-columns:1fr 1fr}}</style>'''
+STYLE='''<style>*{box-sizing:border-box}body{margin:0;background:#f1f5f9;color:#172554;font-family:system-ui}header{display:flex;justify-content:space-between;padding:18px 4%;align-items:center}.card{background:white;border:1px solid #dbe3ee;border-radius:18px;padding:20px;box-shadow:0 8px 24px #17255412}.grid{display:grid;grid-template-columns:270px 1fr;gap:18px;padding:0 4% 30px}.nav button{display:block;width:100%;margin:8px 0;text-align:left}.pane[hidden],.tab[hidden]{display:none}button{border:0;border-radius:10px;padding:11px 15px;background:#2563eb;color:white;font-weight:700;cursor:pointer}input,textarea{width:100%;padding:12px;border:2px solid #cbd5e1;border-radius:10px;margin:6px 0 14px}input[type=checkbox]{width:auto}.done{background:#16a34a!important}.problem{font-size:48px;text-align:center;font-weight:900}blockquote{background:#eff6ff;padding:15px;border-left:5px solid #60a5fa}.tabs{display:flex;gap:8px;padding:0 4% 15px;overflow:auto}.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}.review{display:grid;grid-template-columns:1fr 1fr;gap:15px;margin:15px 0}.review img{width:100%;max-height:450px;object-fit:contain}.good{color:#166534;background:#dcfce7;padding:10px}.try{color:#92400e;background:#fef3c7;padding:10px}.youtube-kids{
+display:inline-block;
+border-radius:10px;
+padding:11px 15px;
+background:#dc2626;
+color:white;
+font-weight:700;
+text-decoration:none
+}
+.choice{
+display:flex;
+justify-content:center;
+gap:12px;
+flex-wrap:wrap
+}
+.reward-choices{
+display:grid;
+grid-template-columns:repeat(2,minmax(180px,260px));
+justify-content:center;
+gap:24px;
+margin:30px auto
+}
+
+.reward-icon{
+min-height:220px;
+display:flex;
+flex-direction:column;
+align-items:center;
+justify-content:center;
+gap:14px;
+border:0;
+border-radius:24px;
+padding:28px 20px;
+color:white;
+text-align:center;
+text-decoration:none;
+font:inherit;
+font-weight:800;
+cursor:pointer;
+box-shadow:0 12px 25px rgba(15,23,42,.18);
+transition:transform .15s ease,box-shadow .15s ease
+}
+
+.reward-icon:hover,
+.reward-icon:focus-visible{
+transform:translateY(-4px);
+box-shadow:0 16px 30px rgba(15,23,42,.24)
+}
+
+.reward-icon:focus-visible{
+outline:5px solid #fbbf24;
+outline-offset:4px
+}
+
+.reward-symbol{
+display:block;
+font-size:82px;
+line-height:1
+}
+
+.reward-name{
+display:block;
+font-size:24px
+}
+
+.computer-choice{
+background:linear-gradient(145deg,#2563eb,#1d4ed8)
+}
+
+.youtube-choice{
+background:linear-gradient(145deg,#ef4444,#b91c1c)
+}
+
+@media(max-width:600px){
+.reward-choices{
+grid-template-columns:1fr;
+max-width:300px
+}
+
+.reward-icon{
+min-height:175px
+}
+
+.reward-symbol{
+font-size:66px
+}
+}
+
+.login{max-width:420px;margin:10vh auto}@media(max-width:700px){.grid,.review{grid-template-columns:1fr}.stats{grid-template-columns:1fr 1fr}}
+@media(max-width:700px){
+
+.reward-only{
+min-height:100vh;
+display:grid;
+grid-template-columns:repeat(2,minmax(250px,360px));
+align-content:center;
+justify-content:center;
+gap:38px;
+padding:30px;
+background:linear-gradient(145deg,#dbeafe,#f0fdf4)
+}
+
+.reward-only .feedback{
+grid-column:1/-1;
+text-align:center
+}
+
+.reward-icon{
+min-height:320px;
+display:flex;
+flex-direction:column;
+align-items:center;
+justify-content:center;
+gap:25px;
+border:0;
+border-radius:34px;
+padding:42px 25px;
+color:white;
+text-align:center;
+text-decoration:none;
+font:inherit;
+font-weight:900;
+cursor:pointer;
+box-shadow:0 18px 38px rgba(15,23,42,.24)
+}
+
+.reward-icon:hover,
+.reward-icon:focus-visible{
+transform:translateY(-6px);
+box-shadow:0 24px 44px rgba(15,23,42,.32)
+}
+
+.reward-icon:focus-visible{
+outline:6px solid #fbbf24;
+outline-offset:6px
+}
+
+.reward-svg{
+display:block;
+width:150px;
+height:125px
+}
+
+.reward-name{
+display:block;
+font-size:32px
+}
+
+.computer-choice{
+background:linear-gradient(145deg,#2563eb,#1d4ed8)
+}
+
+.youtube-choice{
+background:linear-gradient(145deg,#ef4444,#b91c1c)
+}
+
+.single-mission{
+min-height:100vh;
+display:grid;
+place-items:center;
+padding:25px;
+background:linear-gradient(145deg,#dbeafe,#f0fdf4)
+}
+
+.mission-card{
+width:min(720px,100%);
+text-align:center;
+padding:38px
+}
+
+.submit-mission{
+font-size:18px;
+padding:14px 24px
+}
+
+@media(max-width:700px){
+.reward-only{
+grid-template-columns:1fr;
+align-content:start;
+padding-top:30px
+}
+
+.reward-icon{
+min-height:225px
+}
+
+.reward-svg{
+width:110px;
+height:95px
+}
+
+.reward-name{
+font-size:26px
+}
+}
+</style>'''
 def page(body,title='Lesson Gate'): return '<!doctype html><html><head><meta name=viewport content="width=device-width,initial-scale=1"><title>'+title+'</title>'+STYLE+'</head><body>'+body+'</body></html>'
 @app.get('/',response_class=HTMLResponse)
 def child():
- ms=missions(); math_prompt=setting('math_prompt','38 + 25 = ?'); spelling_prompt=setting('spelling_prompt','A place where you learn'); typing_prompt=setting('typing_prompt','The little green frog jumped over the rock.'); buttons=''.join('<button class="{}" onclick="show(\'{}\')">{}: {}</button>'.format('done' if m['status']=='complete' else '',m['kind'],m['title'],m['status']) for m in ms)
- body=f'''<header><div><h1>Hi, {setting('child_name')}!</h1><p>Finish today’s missions to unlock your computer.</p></div><a href=/parent>Parent</a></header><main class=grid><nav class="nav card">{buttons}<button onclick="show('finish')">My Computer</button></nav><section class=card><div class=pane id=math><h2>Math Mission</h2><div class=problem>{html.escape(math_prompt)}</div><input id=ma type=number><button onclick="answer('math','ma')">Check</button><p class=feedback></p></div><div class=pane id=typing hidden><h2>Typing Mission</h2><blockquote>{html.escape(typing_prompt)}</blockquote><textarea id=ta></textarea><button onclick="answer('typing','ta')">Finish</button><p class=feedback></p></div><div class=pane id=spelling hidden><h2>Spelling Mission</h2><p>{html.escape(spelling_prompt)}</p><input id=sa><button onclick="answer('spelling','sa')">Check</button><p class=feedback></p></div><div class=pane id=finish hidden><h2>Computer Time</h2><p>{'Ready to connect!' if complete() else 'Complete every mission first.'}</p><button onclick=connectVM()>Connect to my computer</button><p class=feedback></p></div></section></main><script>function show(id){{document.querySelectorAll('.pane').forEach(x=>x.hidden=x.id!==id)}}async function answer(k,id){{let r=await fetch('/answer/'+k,{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{answer:document.getElementById(id).value}})}}),d=await r.json(),p=document.querySelector('#'+k+' .feedback');p.textContent=d.message;p.className='feedback '+(d.ok?'good':'try');if(d.ok)setTimeout(()=>location.reload(),600)}}async function connectVM(){{let r=await fetch('/connect',{{method:'POST'}}),d=await r.json();document.querySelector('#finish .feedback').textContent=d.message}}</script>'''
+ ms = missions()
+
+ if complete():
+  body = """
+  <main class="reward-only">
+
+   <a
+      class="reward-icon youtube-choice"
+      href="/youtube-kids"
+      aria-label="Open YouTube Kids">
+
+      <svg
+         class="reward-svg"
+         viewBox="0 0 120 84"
+         role="img"
+         aria-label="YouTube Kids">
+
+         <rect
+            x="2"
+            y="2"
+            width="116"
+            height="80"
+            rx="22"
+            fill="white"/>
+
+         <polygon
+            points="49,24 49,60 80,42"
+            fill="#dc2626"/>
+      </svg>
+
+      <span class="reward-name">YouTube Kids</span>
+   </a>
+
+   <button
+      type="button"
+      class="reward-icon computer-choice"
+      onclick="connectVM()"
+      aria-label="Open my computer">
+
+      <svg
+         class="reward-svg"
+         viewBox="0 0 120 100"
+         role="img"
+         aria-label="Computer">
+
+         <rect
+            x="9"
+            y="8"
+            width="102"
+            height="68"
+            rx="8"
+            fill="white"/>
+
+         <rect
+            x="18"
+            y="17"
+            width="84"
+            height="50"
+            rx="3"
+            fill="#bfdbfe"/>
+
+         <rect
+            x="51"
+            y="76"
+            width="18"
+            height="12"
+            fill="white"/>
+
+         <rect
+            x="34"
+            y="87"
+            width="52"
+            height="7"
+            rx="3"
+            fill="white"/>
+      </svg>
+
+      <span class="reward-name">My Computer</span>
+   </button>
+
+   <p id="reward-feedback" class="feedback"></p>
+
+  </main>
+
+  <script>
+  async function connectVM() {
+      const feedback =
+          document.getElementById('reward-feedback');
+
+      try {
+          const response = await fetch('/connect', {
+              method: 'POST'
+          });
+
+          const data = await response.json();
+
+          feedback.textContent =
+              data.message || 'Connecting...';
+
+          feedback.className = 'feedback good';
+      }
+      catch (error) {
+          feedback.textContent =
+              'The computer could not be opened. Ask a parent for help.';
+
+          feedback.className = 'feedback try';
+      }
+  }
+  </script>
+  """
+
+  return page(body)
+
+ pending = next(
+     (mission for mission in ms if mission['status'] != 'complete'),
+     None
+ )
+
+ if not pending:
+  return page("""
+  <main class="single-mission">
+   <section class="card mission-card">
+    <h1>No mission assigned</h1>
+    <p>Ask a parent to create today's mission.</p>
+   </section>
+  </main>
+  """)
+
+ kind = pending['kind']
+
+ if kind == 'math':
+  content = f"""
+   <h1>Math Mission</h1>
+   <div class="problem">
+    {html.escape(setting('math_prompt', '38 + 25 = ?'))}
+   </div>
+   <input
+      id="mission-answer"
+      type="number"
+      aria-label="Math answer">
+  """
+
+ elif kind == 'typing':
+  content = f"""
+   <h1>Typing Mission</h1>
+   <p>Copy the sentence carefully.</p>
+   <blockquote>
+    {html.escape(
+        setting(
+            'typing_prompt',
+            'The little green frog jumped over the rock.'
+        )
+    )}
+   </blockquote>
+   <textarea
+      id="mission-answer"
+      aria-label="Typing answer"></textarea>
+  """
+
+ elif kind == 'spelling':
+  content = f"""
+   <h1>Spelling Mission</h1>
+   <p>
+    {html.escape(
+        setting(
+            'spelling_prompt',
+            'A place where you learn'
+        )
+    )}
+   </p>
+   <input
+      id="mission-answer"
+      type="text"
+      autocomplete="off"
+      aria-label="Spelling answer">
+  """
+
+ else:
+  content = """
+   <h1>Mission unavailable</h1>
+   <p>Ask a parent to choose another mission.</p>
+  """
+
+ body = f"""
+ <main class="single-mission">
+
+  <section class="card mission-card">
+
+   {content}
+
+   <button
+      type="button"
+      class="submit-mission"
+      onclick="submitMission('{kind}')">
+      Check My Work
+   </button>
+
+   <p
+      class="feedback"
+      id="mission-feedback"></p>
+
+  </section>
+
+ </main>
+
+ <script>
+ async function submitMission(kind) {{
+     const answer =
+         document.getElementById('mission-answer').value;
+
+     const response = await fetch('/answer/' + kind, {{
+         method: 'POST',
+         headers: {{
+             'Content-Type': 'application/json'
+         }},
+         body: JSON.stringify({{
+             answer: answer
+         }})
+     }});
+
+     const data = await response.json();
+
+     const feedback =
+         document.getElementById('mission-feedback');
+
+     feedback.textContent = data.message;
+     feedback.className =
+         'feedback ' + (data.ok ? 'good' : 'try');
+
+     if (data.ok) {{
+         setTimeout(() => {{
+             window.location.replace('/');
+         }}, 700);
+     }}
+ }}
+ </script>
+ """
+
  return page(body)
+
 @app.post('/answer/{kind}')
 async def answer(kind:str,req:Request):
  d=await req.json(); a=str(d.get('answer','')); ok=False; score=0
@@ -111,3 +543,63 @@ def ai_approve(r:Request,did:int):
  if not row: c.close(); raise HTTPException(404)
  d=json.loads(row['content']); subject=d['subject']; prompt=d['prompt']; answer=d['answer']
  c.execute('insert or replace into settings values(?,?)',(subject+'_prompt',prompt)); c.execute('insert or replace into settings values(?,?)',(subject+'_answer',answer)); c.execute("update ai_drafts set status='approved' where id=?",(did,)); c.execute("update missions set status='pending',score=0 where day=? and kind=?",(str(date.today()),subject)); c.commit(); c.close(); log('Claude '+subject+' question approved and published'); return RedirectResponse('/parent#ai',303)
+
+
+@app.get('/youtube-kids')
+def youtube_kids():
+    if not complete():
+        raise HTTPException(
+            status_code=403,
+            detail='Complete all learning missions first'
+        )
+
+    log('YouTube Kids opened')
+    return RedirectResponse(
+        'https://families.youtube.com/',
+        status_code=302
+    )
+
+@app.get('/youtube-kids')
+def youtube_kids():
+    if not complete():
+        raise HTTPException(
+            status_code=403,
+            detail='Complete all learning missions first'
+        )
+
+    log('YouTube Kids opened')
+
+    return RedirectResponse(
+        'https://families.youtube.com/',
+        status_code=302
+    )
+
+@app.get('/youtube-kids')
+def youtube_kids():
+    if not complete():
+        raise HTTPException(
+            status_code=403,
+            detail='Complete the assigned mission first'
+        )
+
+    log('YouTube Kids opened')
+
+    return RedirectResponse(
+        'https://families.youtube.com/',
+        status_code=302
+    )
+
+@app.get('/youtube-kids')
+def youtube_kids():
+    if not complete():
+        raise HTTPException(
+            status_code=403,
+            detail='Complete the assigned mission first'
+        )
+
+    log('YouTube Kids opened')
+
+    return RedirectResponse(
+        'https://families.youtube.com/',
+        status_code=302
+    )
