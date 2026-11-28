@@ -117,10 +117,10 @@ font-size:66px
 .reward-only{
 min-height:100vh;
 display:grid;
-grid-template-columns:repeat(2,minmax(250px,360px));
+grid-template-columns:repeat(2,220px);
 align-content:center;
 justify-content:center;
-gap:38px;
+gap:24px;
 padding:30px;
 background:linear-gradient(145deg,#dbeafe,#f0fdf4)
 }
@@ -131,15 +131,15 @@ text-align:center
 }
 
 .reward-icon{
-min-height:320px;
+min-height:190px;
 display:flex;
 flex-direction:column;
 align-items:center;
 justify-content:center;
 gap:25px;
 border:0;
-border-radius:34px;
-padding:42px 25px;
+border-radius:22px;
+padding:22px 18px;
 color:white;
 text-align:center;
 text-decoration:none;
@@ -162,13 +162,13 @@ outline-offset:6px
 
 .reward-svg{
 display:block;
-width:150px;
-height:125px
+width:88px;
+height:74px
 }
 
 .reward-name{
 display:block;
-font-size:32px
+font-size:21px
 }
 
 .computer-choice{
@@ -218,6 +218,490 @@ height:95px
 font-size:26px
 }
 }
+
+/* FINAL REWARD TILE SIZE OVERRIDE */
+.reward-only {
+    width: 100%;
+    min-height: 100vh;
+    display: flex !important;
+    flex-direction: row !important;
+    align-items: center !important;
+    justify-content: center !important;
+    flex-wrap: wrap !important;
+    gap: 30px !important;
+    padding: 30px !important;
+    background: linear-gradient(145deg, #dbeafe, #f0fdf4);
+}
+
+.reward-only .reward-icon {
+    width: 260px !important;
+    height: 230px !important;
+    min-width: 260px !important;
+    max-width: 260px !important;
+    min-height: 230px !important;
+    max-height: 230px !important;
+    flex: 0 0 260px !important;
+    display: flex !important;
+    flex-direction: column !important;
+    align-items: center !important;
+    justify-content: center !important;
+    gap: 16px !important;
+    margin: 0 !important;
+    padding: 24px !important;
+    border-radius: 24px !important;
+    overflow: hidden !important;
+}
+
+.reward-only .reward-svg {
+    display: block !important;
+    width: 105px !important;
+    height: 90px !important;
+    max-width: 105px !important;
+    max-height: 90px !important;
+    flex: none !important;
+}
+
+.reward-only .reward-name {
+    display: block !important;
+    font-size: 22px !important;
+    line-height: 1.2 !important;
+    white-space: nowrap !important;
+}
+
+.reward-only .feedback {
+    flex-basis: 100% !important;
+    width: 100% !important;
+    text-align: center !important;
+}
+
+@media (max-width: 620px) {
+    .reward-only {
+        flex-direction: column !important;
+    }
+
+    .reward-only .reward-icon {
+        width: 230px !important;
+        min-width: 230px !important;
+        max-width: 230px !important;
+        flex-basis: 230px !important;
+        height: 190px !important;
+        min-height: 190px !important;
+        max-height: 190px !important;
+    }
+
+    .reward-only .reward-svg {
+        width: 85px !important;
+        height: 72px !important;
+    }
+}
+
+
+/* FIXED REWARD SCREEN - NO SVG */
+.reward-only {
+    width: 100% !important;
+    min-height: 100vh !important;
+    margin: 0 !important;
+    padding: 24px !important;
+    display: flex !important;
+    flex-direction: row !important;
+    align-items: center !important;
+    justify-content: center !important;
+    flex-wrap: wrap !important;
+    gap: 28px !important;
+    overflow: hidden !important;
+    background: linear-gradient(145deg, #dbeafe, #f0fdf4) !important;
+}
+
+.reward-only .reward-icon {
+    box-sizing: border-box !important;
+    width: 250px !important;
+    height: 210px !important;
+    min-width: 250px !important;
+    max-width: 250px !important;
+    min-height: 210px !important;
+    max-height: 210px !important;
+    flex: 0 0 250px !important;
+    margin: 0 !important;
+    padding: 24px !important;
+    display: flex !important;
+    flex-direction: column !important;
+    align-items: center !important;
+    justify-content: center !important;
+    gap: 18px !important;
+    border: 0 !important;
+    border-radius: 24px !important;
+    overflow: hidden !important;
+    color: #ffffff !important;
+    text-align: center !important;
+    text-decoration: none !important;
+    font: inherit !important;
+    font-weight: 800 !important;
+    cursor: pointer !important;
+    box-shadow: 0 12px 26px rgba(15, 23, 42, .20) !important;
+}
+
+.reward-only .youtube-choice {
+    background: linear-gradient(145deg, #ef4444, #b91c1c) !important;
+}
+
+.reward-only .computer-choice {
+    background: linear-gradient(145deg, #2563eb, #1d4ed8) !important;
+}
+
+.reward-only .reward-name {
+    display: block !important;
+    margin: 0 !important;
+    font-size: 22px !important;
+    line-height: 1.2 !important;
+    white-space: nowrap !important;
+}
+
+/* YouTube icon */
+.css-youtube-icon {
+    position: relative !important;
+    display: block !important;
+    flex: none !important;
+    width: 105px !important;
+    height: 72px !important;
+    min-width: 105px !important;
+    max-width: 105px !important;
+    min-height: 72px !important;
+    max-height: 72px !important;
+    border-radius: 18px !important;
+    background: #ffffff !important;
+}
+
+.css-play-triangle {
+    position: absolute !important;
+    top: 19px !important;
+    left: 43px !important;
+    width: 0 !important;
+    height: 0 !important;
+    border-top: 17px solid transparent !important;
+    border-bottom: 17px solid transparent !important;
+    border-left: 27px solid #dc2626 !important;
+}
+
+/* Computer icon */
+.css-computer-icon {
+    position: relative !important;
+    display: block !important;
+    flex: none !important;
+    width: 110px !important;
+    height: 86px !important;
+    min-width: 110px !important;
+    max-width: 110px !important;
+    min-height: 86px !important;
+    max-height: 86px !important;
+}
+
+.css-computer-screen {
+    position: absolute !important;
+    top: 0 !important;
+    left: 5px !important;
+    display: block !important;
+    width: 100px !important;
+    height: 65px !important;
+    border: 7px solid #ffffff !important;
+    border-radius: 8px !important;
+    background: #bfdbfe !important;
+}
+
+.css-computer-stand {
+    position: absolute !important;
+    bottom: 0 !important;
+    left: 28px !important;
+    display: block !important;
+    width: 54px !important;
+    height: 9px !important;
+    border-radius: 5px !important;
+    background: #ffffff !important;
+}
+
+.css-computer-stand::before {
+    content: "" !important;
+    position: absolute !important;
+    bottom: 8px !important;
+    left: 22px !important;
+    width: 10px !important;
+    height: 12px !important;
+    background: #ffffff !important;
+}
+
+.reward-only .feedback {
+    flex: 0 0 100% !important;
+    width: 100% !important;
+    text-align: center !important;
+}
+
+@media (max-width: 600px) {
+    .reward-only {
+        flex-direction: column !important;
+    }
+
+    .reward-only .reward-icon {
+        width: 225px !important;
+        min-width: 225px !important;
+        max-width: 225px !important;
+        flex-basis: 225px !important;
+        height: 180px !important;
+        min-height: 180px !important;
+        max-height: 180px !important;
+    }
+}
+
+
+/* CLEAN REWARD SCREEN VERSION 2 */
+
+#reward-screen-v2 {
+    box-sizing: border-box !important;
+    width: 100% !important;
+    min-height: 100vh !important;
+    margin: 0 !important;
+    padding: 32px !important;
+
+    display: grid !important;
+    grid-template-columns: 260px 260px !important;
+    grid-template-rows: 220px auto !important;
+    align-content: center !important;
+    justify-content: center !important;
+    align-items: stretch !important;
+    gap: 30px !important;
+
+    background:
+        linear-gradient(
+            145deg,
+            #dbeafe 0%,
+            #eff6ff 50%,
+            #dcfce7 100%
+        ) !important;
+
+    overflow: hidden !important;
+}
+
+#reward-screen-v2 .reward-tile-v2 {
+    box-sizing: border-box !important;
+
+    width: 260px !important;
+    height: 220px !important;
+    min-width: 260px !important;
+    max-width: 260px !important;
+    min-height: 220px !important;
+    max-height: 220px !important;
+
+    margin: 0 !important;
+    padding: 24px !important;
+
+    display: flex !important;
+    flex-direction: column !important;
+    align-items: center !important;
+    justify-content: center !important;
+    gap: 18px !important;
+
+    position: relative !important;
+
+    border: 0 !important;
+    border-radius: 24px !important;
+
+    color: #ffffff !important;
+    text-align: center !important;
+    text-decoration: none !important;
+    font-family: system-ui, sans-serif !important;
+    font-weight: 800 !important;
+
+    cursor: pointer !important;
+    overflow: hidden !important;
+
+    box-shadow:
+        0 14px 28px rgba(15, 23, 42, .22) !important;
+}
+
+#youtube-tile-v2 {
+    background:
+        linear-gradient(
+            145deg,
+            #ef4444,
+            #b91c1c
+        ) !important;
+}
+
+#computer-tile-v2 {
+    background:
+        linear-gradient(
+            145deg,
+            #3b82f6,
+            #1d4ed8
+        ) !important;
+}
+
+#reward-screen-v2 .reward-label-v2 {
+    display: block !important;
+    width: auto !important;
+    height: auto !important;
+
+    margin: 0 !important;
+    padding: 0 !important;
+
+    color: #ffffff !important;
+    font-size: 23px !important;
+    line-height: 1.2 !important;
+    font-weight: 800 !important;
+    white-space: nowrap !important;
+}
+
+/* Fixed YouTube icon */
+
+#reward-screen-v2 .youtube-logo-v2 {
+    box-sizing: border-box !important;
+    position: relative !important;
+
+    display: block !important;
+    flex: none !important;
+
+    width: 110px !important;
+    height: 76px !important;
+    min-width: 110px !important;
+    max-width: 110px !important;
+    min-height: 76px !important;
+    max-height: 76px !important;
+
+    border-radius: 20px !important;
+    background: #ffffff !important;
+}
+
+#reward-screen-v2 .youtube-play-v2 {
+    position: absolute !important;
+
+    display: block !important;
+
+    top: 20px !important;
+    left: 44px !important;
+
+    width: 0 !important;
+    height: 0 !important;
+
+    border-top:
+        18px solid transparent !important;
+
+    border-bottom:
+        18px solid transparent !important;
+
+    border-left:
+        30px solid #dc2626 !important;
+}
+
+/* Fixed computer icon */
+
+#reward-screen-v2 .computer-logo-v2 {
+    box-sizing: border-box !important;
+    position: relative !important;
+
+    display: block !important;
+    flex: none !important;
+
+    width: 116px !important;
+    height: 92px !important;
+    min-width: 116px !important;
+    max-width: 116px !important;
+    min-height: 92px !important;
+    max-height: 92px !important;
+}
+
+#reward-screen-v2 .computer-screen-v2 {
+    box-sizing: border-box !important;
+    position: absolute !important;
+
+    display: block !important;
+
+    top: 0 !important;
+    left: 5px !important;
+
+    width: 106px !important;
+    height: 68px !important;
+
+    border: 7px solid #ffffff !important;
+    border-radius: 9px !important;
+
+    background: #bfdbfe !important;
+}
+
+#reward-screen-v2 .computer-neck-v2 {
+    position: absolute !important;
+
+    display: block !important;
+
+    left: 51px !important;
+    top: 67px !important;
+
+    width: 14px !important;
+    height: 14px !important;
+
+    background: #ffffff !important;
+}
+
+#reward-screen-v2 .computer-base-v2 {
+    position: absolute !important;
+
+    display: block !important;
+
+    left: 30px !important;
+    bottom: 0 !important;
+
+    width: 56px !important;
+    height: 10px !important;
+
+    border-radius: 5px !important;
+    background: #ffffff !important;
+}
+
+#reward-feedback-v2 {
+    grid-column: 1 / -1 !important;
+
+    min-height: 28px !important;
+    margin: 0 !important;
+    padding: 0 !important;
+
+    color: #172554 !important;
+    text-align: center !important;
+    font-size: 16px !important;
+    font-weight: 700 !important;
+}
+
+#reward-screen-v2 .reward-tile-v2:hover,
+#reward-screen-v2 .reward-tile-v2:focus-visible {
+    transform: translateY(-4px) !important;
+
+    box-shadow:
+        0 18px 34px rgba(15, 23, 42, .30) !important;
+}
+
+#reward-screen-v2 .reward-tile-v2:focus-visible {
+    outline: 5px solid #fbbf24 !important;
+    outline-offset: 5px !important;
+}
+
+@media (max-width: 620px) {
+    #reward-screen-v2 {
+        grid-template-columns: 230px !important;
+        grid-template-rows:
+            190px
+            190px
+            auto !important;
+
+        align-content: start !important;
+        padding-top: 30px !important;
+    }
+
+    #reward-screen-v2 .reward-tile-v2 {
+        width: 230px !important;
+        height: 190px !important;
+        min-width: 230px !important;
+        max-width: 230px !important;
+        min-height: 190px !important;
+        max-height: 190px !important;
+    }
+}
+
 </style>'''
 def page(body,title='Lesson Gate'): return '<!doctype html><html><head><meta name=viewport content="width=device-width,initial-scale=1"><title>'+title+'</title>'+STYLE+'</head><body>'+body+'</body></html>'
 @app.get('/',response_class=HTMLResponse)
@@ -226,90 +710,51 @@ def child():
 
  if complete():
   body = """
-  <main class="reward-only">
+  <main id="reward-screen-v2">
 
    <a
-      class="reward-icon youtube-choice"
+      id="youtube-tile-v2"
+      class="reward-tile-v2"
       href="/youtube-kids"
       aria-label="Open YouTube Kids">
 
-      <svg
-         class="reward-svg"
-         viewBox="0 0 120 84"
-         role="img"
-         aria-label="YouTube Kids">
+      <span class="youtube-logo-v2" aria-hidden="true">
+       <span class="youtube-play-v2"></span>
+      </span>
 
-         <rect
-            x="2"
-            y="2"
-            width="116"
-            height="80"
-            rx="22"
-            fill="white"/>
-
-         <polygon
-            points="49,24 49,60 80,42"
-            fill="#dc2626"/>
-      </svg>
-
-      <span class="reward-name">YouTube Kids</span>
+      <span class="reward-label-v2">
+       YouTube Kids
+      </span>
    </a>
 
    <button
+      id="computer-tile-v2"
+      class="reward-tile-v2"
       type="button"
-      class="reward-icon computer-choice"
       onclick="connectVM()"
       aria-label="Open my computer">
 
-      <svg
-         class="reward-svg"
-         viewBox="0 0 120 100"
-         role="img"
-         aria-label="Computer">
+      <span class="computer-logo-v2" aria-hidden="true">
+       <span class="computer-screen-v2"></span>
+       <span class="computer-neck-v2"></span>
+       <span class="computer-base-v2"></span>
+      </span>
 
-         <rect
-            x="9"
-            y="8"
-            width="102"
-            height="68"
-            rx="8"
-            fill="white"/>
-
-         <rect
-            x="18"
-            y="17"
-            width="84"
-            height="50"
-            rx="3"
-            fill="#bfdbfe"/>
-
-         <rect
-            x="51"
-            y="76"
-            width="18"
-            height="12"
-            fill="white"/>
-
-         <rect
-            x="34"
-            y="87"
-            width="52"
-            height="7"
-            rx="3"
-            fill="white"/>
-      </svg>
-
-      <span class="reward-name">My Computer</span>
+      <span class="reward-label-v2">
+       My Computer
+      </span>
    </button>
 
-   <p id="reward-feedback" class="feedback"></p>
+   <p id="reward-feedback-v2"></p>
 
   </main>
 
   <script>
   async function connectVM() {
       const feedback =
-          document.getElementById('reward-feedback');
+          document.getElementById('reward-feedback-v2');
+
+      feedback.textContent = 'Connecting...';
 
       try {
           const response = await fetch('/connect', {
@@ -320,14 +765,10 @@ def child():
 
           feedback.textContent =
               data.message || 'Connecting...';
-
-          feedback.className = 'feedback good';
       }
       catch (error) {
           feedback.textContent =
-              'The computer could not be opened. Ask a parent for help.';
-
-          feedback.className = 'feedback try';
+              'Unable to open the computer. Ask a parent for help.';
       }
   }
   </script>
