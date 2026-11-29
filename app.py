@@ -2861,8 +2861,15 @@ TTS_CACHE_FILES = 400
 
 
 def piper_binary():
-    path = data_dir() / "piper" / "piper" / "piper"
-    return path if path.is_file() and os.access(path, os.X_OK) else None
+    """The current Piper (pip package, in Lesson Gate's venv) reads newer voices such as Amy and Ryan;
+    the older standalone release in data/piper only reads older-format voices."""
+    candidates = [os.getenv("LESSON_GATE_PIPER", ""), str(ROOT / ".venv" / "bin" / "piper"),
+                  str(data_dir() / "piper" / "piper" / "piper")]
+    for candidate in candidates:
+        path = Path(candidate) if candidate else None
+        if path and path.is_file() and os.access(path, os.X_OK):
+            return path
+    return None
 
 
 def voice_model(name: str) -> Path:
@@ -2952,6 +2959,8 @@ def synthesize(text: str, slow: bool = False, voice: str = None, speed: str = No
                                    capture_output=True, timeout=60, check=True).stdout
         except (subprocess.SubprocessError, OSError):
             raise ValueError("speech failed")
+        if engine == "piper":
+            return audio  # a fall-back: never cache robot audio under a natural voice's name
     cached.write_bytes(audio)
     old = sorted(cache_dir.glob("*.wav"), key=lambda p: p.stat().st_mtime)
     for path in old[:-TTS_CACHE_FILES]:

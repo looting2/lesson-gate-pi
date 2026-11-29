@@ -2044,3 +2044,26 @@ def test_sample_plays_the_selected_voice_before_saving(parent, data_dir):
     assert parent.get("/parent/voice/sample.wav?voice=robot").status_code == 400
     with lesson_app.database() as c:
         assert lesson_app.voice_settings(c)["voice"] == "en_US-lessac-medium"  # nothing was saved
+
+
+def test_current_piper_preferred_over_old_release(data_dir, monkeypatch, tmp_path):
+    old_log = install_fake_piper(data_dir)
+    new = tmp_path / "venv-piper"
+    new.write_text('#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = "--output_file" ] && out="$2"; shift; done\n'
+                   'cat > /dev/null; printf "RIFFnew" > "$out"\n')
+    new.chmod(0o755)
+    monkeypatch.setenv("LESSON_GATE_PIPER", str(new))
+    assert lesson_app.piper_binary() == new
+    assert lesson_app.synthesize("newer voice please") == b"RIFFnew"
+    assert not old_log.exists()  # the old release was not used
+
+
+def test_fallback_audio_is_not_cached_as_the_natural_voice(parent, data_dir, monkeypatch):
+    install_fake_piper(data_dir, fail=True)
+    monkeypatch.setattr(lesson_app.shutil, "which", lambda name: "/usr/bin/espeak-ng" if name == "espeak-ng" else None)
+    real_run = lesson_app.subprocess.run
+    monkeypatch.setattr(lesson_app.subprocess, "run",
+                        lambda cmd, **k: NS(stdout=b"RIFFrobot") if cmd[0] == "/usr/bin/espeak-ng" else real_run(cmd, **k))
+    assert lesson_app.synthesize("cache me not") == b"RIFFrobot"
+    install_fake_piper(data_dir)  # Piper fixed
+    assert lesson_app.synthesize("cache me not") == b"RIFFpiper"

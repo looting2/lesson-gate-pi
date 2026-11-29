@@ -27,7 +27,7 @@ main() {
   .venv/bin/pip install --upgrade pip
   .venv/bin/pip install -r requirements.txt
   .venv/bin/python -c "import app; app.init_db()"   # create or migrate the schema
-  if [ ! -x data/piper/piper/piper ]; then   # one-time natural voice download (optional)
+  if [ ! -x .venv/bin/piper ]; then   # natural voice (optional): install or move to the current Piper
     ./scripts/install_piper.sh || echo "Natural voice not installed; the robot voice is used. Try ./scripts/install_piper.sh later."
   fi
 

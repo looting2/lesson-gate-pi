@@ -16,14 +16,21 @@ esac
 VOICES="${*:-en_US-lessac-medium en_US-amy-medium en_US-ryan-medium}"
 mkdir -p "$DEST/voices"
 
-if [ ! -x "$DEST/piper/piper" ]; then
-  echo "Downloading the Piper voice engine ($ARCH)..."
+# Preferred: the current Piper (pip package "piper-tts") in Lesson Gate's own Python environment.
+# It reads both older and newer voices. The older standalone release below is only a fallback.
+PIPER=""
+if [ -x "$DIR/.venv/bin/pip" ] && "$DIR/.venv/bin/pip" install --upgrade "piper-tts>=1.8,<2"; then
+  PIPER="$DIR/.venv/bin/piper"
+elif [ ! -x "$DEST/piper/piper" ]; then
+  echo "Downloading the older Piper release ($ARCH)..."
   curl -fL --retry 3 -o "$DEST/piper.tar.gz" \
     "https://github.com/rhasspy/piper/releases/download/$RELEASE/piper_linux_$ARCH.tar.gz"
   echo "$SHA  $DEST/piper.tar.gz" | sha256sum -c - || { rm -f "$DEST/piper.tar.gz"; echo "Checksum mismatch; not installing."; exit 1; }
   tar -xzf "$DEST/piper.tar.gz" -C "$DEST"
   rm -f "$DEST/piper.tar.gz"
 fi
+[ -n "$PIPER" ] || PIPER="$DEST/piper/piper"
+echo "Using Piper at $PIPER"
 
 FAILED=""
 for v in $VOICES; do
@@ -49,7 +56,7 @@ done
 echo
 for v in $VOICES; do
   if [ -s "$DEST/voices/$v.onnx" ] && [ -s "$DEST/voices/$v.onnx.json" ]; then
-    if echo "Hello! This is the $v voice." | "$DEST/piper/piper" --model "$DEST/voices/$v.onnx" \
+    if echo "Hello! This is the $v voice." | "$PIPER" --model "$DEST/voices/$v.onnx" \
          --output_file "$DEST/test.wav" >/dev/null 2>&1; then
       echo "  OK      $v"
     else
