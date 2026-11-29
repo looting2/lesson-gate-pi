@@ -38,3 +38,4 @@ th,td{text-align:left;padding:8px;border-bottom:1px solid #e2e8f0}
 .switch:focus-visible{outline:3px solid #fbbf24;outline-offset:3px}
 .switch-row{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}
 hr{border:0;border-top:1px solid #e2e8f0;margin:14px 0}
+.passage-preview{white-space:pre-wrap;background:#f8fafc;border-radius:10px;padding:12px;margin:8px 0;max-height:260px;overflow:auto}

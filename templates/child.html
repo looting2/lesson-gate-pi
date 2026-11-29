@@ -82,6 +82,12 @@
         <h2>{{ selected.title }}</h2>
         <div id="round" data-kind="{{ selected.kind }}">
           <div class="dots" id="dots" aria-label="Your progress"></div>
+          <section class="passage" id="passage" hidden>
+            <h3 id="passage-title"></h3>
+            <div id="passage-body"></div>
+            <p class="credit" id="passage-credit"></p>
+            <button type="button" class="secondary" id="read-to-me" hidden>Read to me</button>
+          </section>
           <p class="lead" id="q-prompt">Loading...</p>
           <div id="q-body"></div>
         </div>

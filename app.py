@@ -30,6 +30,7 @@ from fastapi.templating import Jinja2Templates
 from starlette.middleware.sessions import SessionMiddleware
 
 import questions as qlib
+import sources
 
 ROOT = Path(__file__).resolve().parent
 load_dotenv(ROOT / ".env")
@@ -115,6 +116,10 @@ def init_schema(c: sqlite3.Connection) -> None:
             payload text not null, hint text default '', explanation text default '',
             status text default 'draft', source text default 'parent', batch_id integer,
             last_used_day text, created_at text);
+        create table if not exists passages(
+            id integer primary key, subject text not null, title text, body text not null,
+            kind text not null, source_title text default '', source_url text default '',
+            status text default 'draft', batch_id integer, last_used_day text, created_at text);
         create table if not exists question_stats(
             question_id integer primary key, box integer default 0, due_day text,
             seen integer default 0, right_first integer default 0, misses integer default 0,
@@ -134,6 +139,10 @@ def init_schema(c: sqlite3.Connection) -> None:
     )
     add_column(c, "questions", "list_tag", "text")
     add_column(c, "games", "pause_key", "text default ''")
+    add_column(c, "questions", "passage_id", "integer")
+    add_column(c, "questions", "evidence", "text default ''")
+    add_column(c, "questions", "source_url", "text default ''")
+    add_column(c, "rounds", "passage_id", "integer")
     add_column(c, "websites", "scope", "text default 'domain'")
     # Retire the removed handwriting mission type.
     c.execute("delete from missions where kind='handwriting'")
@@ -265,15 +274,16 @@ def gate(c) -> dict:
     }
 
 
-def add_question(c, subject, raw, status, source="parent", batch_id=None, list_tag=None) -> int:
+def add_question(c, subject, raw, status, source="parent", batch_id=None, list_tag=None,
+                 passage_id=None, evidence="", source_url="") -> int:
     """Validate and store one question. Raises ValueError for unusable input."""
     qtype, payload, prompt, hint, explanation = qlib.normalize(subject, raw)
     cursor = c.execute(
         """insert into questions(subject, qtype, prompt, payload, hint, explanation, status, source,
-                                 batch_id, list_tag, created_at)
-           values(?,?,?,?,?,?,?,?,?,?,?)""",
+                                 batch_id, list_tag, passage_id, evidence, source_url, created_at)
+           values(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (subject, qtype, prompt, json.dumps(payload), hint, explanation, status, source, batch_id, list_tag,
-         datetime.now().isoformat(timespec="seconds")),
+         passage_id, evidence, source_url, datetime.now().isoformat(timespec="seconds")),
     )
     return cursor.lastrowid
 
@@ -590,6 +600,7 @@ def sync_url_policy(c) -> None:
     set_setting(c, "policy_hash", digest)
 
 
+# (passage read-aloud route is defined with the round routes below)
 # --------------------------------------------------------------------------
 # Child routes
 # --------------------------------------------------------------------------
@@ -651,20 +662,36 @@ def get_round(c, mission_id: int, kind: str):
         marks = ",".join("?" * len(ids))
         live = {r["id"] for r in c.execute(
             f"select id from questions where status='approved' and subject=? and id in ({marks})", (kind, *ids))}
-        if ids and live == set(ids):
+        passage_ok = not row["passage_id"] or c.execute(
+            "select 1 from passages where id=? and status='approved'", (row["passage_id"],)).fetchone()
+        if ids and live == set(ids) and passage_ok:
             return row
-        c.execute("delete from rounds where mission_id=?", (mission_id,))  # a question was retired mid-round
+        c.execute("delete from rounds where mission_id=?", (mission_id,))  # something was retired mid-round
     size = int(get_setting(c, "round_size", "5"))
+    if kind in PASSAGE_KINDS:
+        passage = pick_passage(c, kind)
+        if passage:
+            picked = [r["id"] for r in c.execute(
+                """select q.id from questions q left join question_stats s on s.question_id = q.id
+                   where q.passage_id=? and q.status='approved'
+                   order by coalesce(s.due_day, '') <= ? desc, random() limit ?""",
+                (passage["id"], today(), size))]
+            c.execute("update passages set last_used_day=? where id=?", (today(), passage["id"]))
+            for qid in picked:
+                c.execute("update questions set last_used_day=? where id=?", (today(), qid))
+            c.execute("insert into rounds(mission_id, question_ids, passage_id) values(?,?,?)",
+                      (mission_id, json.dumps(picked), passage["id"]))
+            return c.execute("select * from rounds where mission_id=?", (mission_id,)).fetchone()
     # Up to two questions that are due for review (missed before, or due again), then the rest:
     # least recently used first, mastered questions last.
     due = [r["id"] for r in c.execute(
         """select q.id from questions q join question_stats s on s.question_id = q.id
-           where q.subject=? and q.status='approved' and s.due_day <= ?
+           where q.subject=? and q.status='approved' and q.passage_id is null and s.due_day <= ?
            order by s.due_day, random() limit ?""", (kind, today(), min(REVIEW_PER_ROUND, size)))]
     marks = ",".join("?" * len(due)) or "-1"  # "not in (null)" would match nothing
     rest = [r["id"] for r in c.execute(
         f"""select q.id from questions q left join question_stats s on s.question_id = q.id
-            where q.subject=? and q.status='approved' and q.id not in ({marks})
+            where q.subject=? and q.status='approved' and q.passage_id is null and q.id not in ({marks})
             order by coalesce(s.box, 0) >= ?, coalesce(q.last_used_day, ''), random() limit ?""",
         (kind, *due, MASTERED_BOX, size - len(due)))]
     picked = due + rest
@@ -700,6 +727,18 @@ def record_result(c, question_id: int, result: str) -> None:
                last_result=excluded.last_result, last_day=excluded.last_day""",
         (question_id, box, due, int(result == "first"), int(result != "first"), result, today()),
     )
+
+
+def pick_passage(c, kind: str):
+    """An approved passage with approved questions: one with a question due for review first,
+    otherwise the least recently used."""
+    return c.execute(
+        """select p.* from passages p
+           where p.subject=? and p.status='approved'
+             and exists(select 1 from questions q where q.passage_id=p.id and q.status='approved')
+           order by exists(select 1 from questions q join question_stats s on s.question_id=q.id
+                           where q.passage_id=p.id and q.status='approved' and s.due_day <= ?) desc,
+                    coalesce(p.last_used_day, ''), random() limit 1""", (kind, today())).fetchone()
 
 
 def pass_mark(c, total: int) -> int:
@@ -739,7 +778,12 @@ def round_current(kind: str):
                     "can_speak": q["qtype"] == "letters" and bool(shutil.which("espeak-ng")),
                     "strict": kind == "typing" and get_setting(c, "typing_strict") == "1",
                     **qlib.client_view(q["qtype"], payload)}
-        return {"state": "question", **round_progress(rnd), "question": question}
+        reply = {"state": "question", **round_progress(rnd), "question": question}
+        if rnd["passage_id"]:
+            p = c.execute("select * from passages where id=?", (rnd["passage_id"],)).fetchone()
+            reply["passage"] = {"title": p["title"] or "", "body": p["body"], "credit": p["source_title"] or "",
+                                "can_speak": bool(shutil.which("espeak-ng"))}
+        return reply
 
 
 @app.post("/round/{kind}/answer")
@@ -822,6 +866,28 @@ async def round_answer(kind: str, request: Request):
                 reply.update(round_failed=True, message=f"You got {right} of {total}. Let's try a fresh set!")
         reply.update({"position": position, "total": total, "results": results})
         return reply
+
+
+@app.get("/round/{kind}/speak-passage")
+def round_speak_passage(kind: str):
+    """Read the current passage aloud on the Pi."""
+    if kind not in PASSAGE_KINDS:
+        raise HTTPException(404)
+    binary = shutil.which("espeak-ng")
+    with database() as c:
+        mission = active_mission(c, kind)
+        rnd = get_round(c, mission["id"], kind) if mission and mission["status"] != "complete" else None
+        passage = c.execute("select body from passages where id=?", (rnd["passage_id"],)).fetchone() \
+            if rnd and rnd["passage_id"] else None
+        if not (binary and passage):
+            raise HTTPException(404)
+        text = passage["body"][:4000]
+    try:
+        audio = subprocess.run([binary, "-s", "135", "--stdout", "--", text],
+                               capture_output=True, timeout=60, check=True).stdout
+    except (subprocess.SubprocessError, OSError):
+        raise HTTPException(503, "Speech is not available")
+    return Response(audio, media_type="audio/wav", headers={"Cache-Control": "no-store"})
 
 
 @app.get("/round/{kind}/speak")
@@ -988,6 +1054,8 @@ def parent(request: Request):
             item["wrong_text"] = ", ".join(payload.get("choices", [])[1:])
             bank.append(item)
         drafts = [q for q in bank if q["status"] == "draft"]
+        passages = [dict(r) for r in c.execute("select * from passages order by id desc limit 200")]
+        batch_passages = {p["batch_id"]: p for p in passages if p["status"] == "draft"}
         batches = {}
         for q in drafts:
             batches.setdefault(q["batch_id"], []).append(q)
@@ -1007,6 +1075,9 @@ def parent(request: Request):
             "status": status,
             "bank": [q for q in bank if q["status"] != "draft"],
             "batches": batches,
+            "batch_passages": batch_passages,
+            "passages": [p for p in passages if p["status"] != "draft"],
+            "passage_kinds": PASSAGE_KINDS,
             "counts": counts,
             "needs_practice": needs_practice,
             "speech_available": bool(shutil.which("espeak-ng")),
@@ -1439,6 +1510,8 @@ def approve_question(question_id: int):
     with database() as c:
         row = question_row(c, question_id)
         c.execute("update questions set status='approved' where id=?", (question_id,))
+        if row["passage_id"]:
+            c.execute("update passages set status='approved' where id=? and status='draft'", (row["passage_id"],))
         reopen_mission(c, row["subject"])
         log(c, f"{row['subject']} question approved and published")
     return back("questions")
@@ -1472,6 +1545,7 @@ def approve_batch(batch_id: int):
         if tag and get_setting(c, f"batch_{batch_id}_retire_lists") == "1":
             retire_old_lists(c, tag[0])
         c.execute("update questions set status='approved' where batch_id=? and status='draft'", (batch_id,))
+        c.execute("update passages set status='approved' where batch_id=? and status='draft'", (batch_id,))
         for subject in subjects:
             reopen_mission(c, subject)
         log(c, f"Question set approved and published ({', '.join(sorted(subjects)) or 'nothing to approve'})")
@@ -1482,6 +1556,7 @@ def approve_batch(batch_id: int):
 def discard_batch(batch_id: int):
     with database() as c:
         c.execute("delete from questions where batch_id=? and status='draft'", (batch_id,))
+        c.execute("delete from passages where batch_id=? and status='draft'", (batch_id,))
         log(c, "Draft question set discarded")
     return back("questions")
 
@@ -1605,4 +1680,131 @@ def import_spelling_list(words: str = Form(...), use_claude: str = Form(""), ret
         if retire_old:
             set_setting(c, f"batch_{batch_id}_retire_lists", "1")
         log(c, f"Claude drafted spelling practice for {len(entries)} words")
+    return back("questions")
+
+
+# --------------------------------------------------------------------------
+# Passages: reading passages and science Learn cards with questions about them
+# --------------------------------------------------------------------------
+PASSAGE_LABELS = {"public_domain": "Real passage (public domain)", "in_my_words": "In Claude's words, from sources",
+                  "parent": "Your own text"}
+SOURCED_QUESTION_SCHEMA = {
+    "type": "object",
+    "properties": {**QUESTION_SCHEMA["properties"],
+                   "evidence": {"type": "string"}, "source_quote": {"type": "string"},
+                   "source_url": {"type": "string"}},
+    "required": QUESTION_SCHEMA["required"] + ["evidence", "source_quote", "source_url"],
+    "additionalProperties": False,
+}
+PASSAGE_SET_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "title": {"type": "string"}, "passage": {"type": "string"},
+        "source_title": {"type": "string"}, "source_url": {"type": "string"},
+        "questions": {"type": "array", "items": SOURCED_QUESTION_SCHEMA},
+    },
+    "required": ["title", "passage", "source_title", "source_url", "questions"],
+    "additionalProperties": False,
+}
+
+
+def question_rules(subject: str) -> str:
+    return "\n".join(TYPE_RULES[t] for t in qlib.SUBJECT_TYPES[subject])
+
+
+def save_passage_set(c, subject, kind, title, body, source_title, source_url, raw_questions, pages, count):
+    """Store a draft passage and the questions that pass the checks. Returns (batch_id, saved, dropped).
+
+    Every question's 'evidence' must appear in the passage the child reads. For passages written in
+    Claude's words, its 'source_quote' must also appear on the fetched page it cites.
+    """
+    batch_id = c.execute("select coalesce(max(batch_id), 0) + 1 from questions").fetchone()[0]
+    passage_id = c.execute(
+        """insert into passages(subject, title, body, kind, source_title, source_url, status, batch_id, created_at)
+           values(?,?,?,?,?,?,'draft',?,?)""",
+        (subject, clean(title, 120), body, kind, clean(source_title, 120), source_url, batch_id,
+         datetime.now().isoformat(timespec="seconds"))).lastrowid
+    saved = dropped = 0
+    for raw in raw_questions[:count]:
+        try:
+            evidence = clean(str(raw.get("evidence", "")), 400)
+            url = str(raw.get("source_url") or source_url)
+            if not sources.contains(evidence, body):
+                raise ValueError("answer is not supported by the passage")
+            if kind == "in_my_words":
+                page = pages.get(url)
+                if page is None or not sources.contains(str(raw.get("source_quote", "")), page):
+                    raise ValueError("fact is not supported by the cited page")
+            add_question(c, subject, raw, "draft", source="claude", batch_id=batch_id, passage_id=passage_id,
+                         evidence=evidence, source_url=url if kind != "parent" else "")
+            saved += 1
+        except (ValueError, AttributeError, TypeError, KeyError):
+            dropped += 1
+    if not saved:
+        raise ValueError("none of the questions passed the source checks")
+    return batch_id, saved, dropped
+
+
+def call_claude_passage_questions(subject: str, title: str, text: str, count: int) -> dict:
+    """Questions about a passage the parent pasted (no web access)."""
+    from anthropic import Anthropic
+
+    prompt = (
+        f"Here is a {subject} passage for a 3rd grade child (about 8 years old), titled '{title}':\n\n"
+        f"<passage>\n{text}\n</passage>\n\n"
+        f"Write {count} questions about it that a child can answer by reading it. Allowed types:\n"
+        + question_rules(subject) + "\n"
+        "For each question, 'evidence' must be copied word for word from the passage (3 to 30 words) and "
+        "support the answer. Leave 'source_quote' and 'source_url' empty, and leave the top-level 'title', "
+        "'passage', 'source_title' and 'source_url' empty. Give a kind hint and a short explanation. "
+        "Unused fields must be empty. Return only the requested schema.")
+    message = Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY", "")).messages.create(
+        model=os.getenv("CLAUDE_MODEL", "claude-sonnet-5-5"),
+        max_tokens=8000,
+        output_config={"format": {"type": "json_schema", "schema": PASSAGE_SET_SCHEMA}},
+        messages=[{"role": "user", "content": prompt}],
+    )
+    return json.loads(message.content[0].text)
+
+
+@app.post("/parent/passages/own-text", dependencies=[Depends(parent_post)])
+def passage_from_own_text(subject: str = Form(...), title: str = Form(""), text: str = Form(...),
+                          count: int = Form(4)):
+    text = (text or "").strip()[:6000]
+    if subject not in PASSAGE_KINDS or not 3 <= count <= 8:
+        raise HTTPException(400, "Choose reading or science and 3 to 8 questions")
+    if len(sources.words(text)) < 30:
+        raise HTTPException(400, "Paste a passage of at least a few sentences")
+    if not os.getenv("ANTHROPIC_API_KEY"):
+        raise HTTPException(400, "Add ANTHROPIC_API_KEY to .env and restart the service")
+    try:
+        result = call_claude_passage_questions(subject, clean(title, 120) or "Passage", text, count)
+        raw_questions = [q for q in result.get("questions", []) if isinstance(q, dict)]
+    except Exception:
+        raise HTTPException(502, "Claude could not write questions for this passage. Try again.")
+    try:
+        with database() as c:
+            _, saved, dropped = save_passage_set(c, subject, "parent", title or "Passage", text, "", "",
+                                                 raw_questions, {}, count)
+            log(c, f"Claude drafted {saved} questions for your {subject} passage ({dropped} dropped by checks)")
+    except ValueError as error:
+        raise HTTPException(502, f"Claude's questions did not pass the checks ({error}). Try again.")
+    return back("questions")
+
+
+@app.post("/parent/passages/{passage_id}/{action}", dependencies=[Depends(parent_post)])
+def passage_action(passage_id: int, action: str):
+    if action not in ("retire", "restore", "delete"):
+        raise HTTPException(404)
+    with database() as c:
+        row = c.execute("select subject from passages where id=?", (passage_id,)).fetchone()
+        if not row:
+            raise HTTPException(404)
+        if action == "delete":
+            c.execute("delete from questions where passage_id=?", (passage_id,))
+            c.execute("delete from passages where id=?", (passage_id,))
+        else:
+            c.execute("update passages set status=? where id=?",
+                      ("retired" if action == "retire" else "approved", passage_id))
+        log(c, f"Passage {action}d")
     return back("questions")

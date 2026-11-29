@@ -1024,3 +1024,108 @@ def test_sort_from_claude_shape():
 def test_pass_mark_scales_with_round_size(parent):
     with lesson_app.database() as c:
         assert [lesson_app.pass_mark(c, n) for n in (1, 2, 3, 4, 5)] == [1, 2, 2, 3, 4]
+
+
+# ---- passages: reading and science --------------------------------------
+import sources
+
+FROG_TEXT = ("A frog starts life as a tiny egg in a pond. The egg hatches into a tadpole that swims with a tail "
+             "and breathes with gills. Slowly the tadpole grows legs and its tail shrinks. In about twelve weeks "
+             "it becomes a young frog that can hop onto land and breathe air with lungs.")
+
+
+def frog_questions():
+    return {"title": "", "passage": "", "source_title": "", "source_url": "", "questions": [
+        {"qtype": "choice", "prompt": "What does a frog start as?", "answer": "An egg",
+         "wrong_choices": ["A fish", "A bird", "A seed"], "items": [], "groups": [], "sort_items": [],
+         "hint": "Look at the first sentence", "explanation": "Frogs begin as eggs.",
+         "evidence": "A frog starts life as a tiny egg", "source_quote": "", "source_url": ""},
+        {"qtype": "order", "prompt": "Put the stages in order", "answer": "", "wrong_choices": [],
+         "items": ["egg", "tadpole", "frog"], "groups": [], "sort_items": [], "hint": "", "explanation": "",
+         "evidence": "The egg hatches into a tadpole", "source_quote": "", "source_url": ""},
+        {"qtype": "choice", "prompt": "What color is the frog?", "answer": "Green",
+         "wrong_choices": ["Red", "Blue"], "items": [], "groups": [], "sort_items": [], "hint": "",
+         "explanation": "", "evidence": "The frog is bright green", "source_quote": "", "source_url": ""},
+    ]}
+
+
+@pytest.fixture
+def own_text_claude(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    monkeypatch.setattr(lesson_app, "call_claude_passage_questions", lambda *a: frog_questions())
+
+
+def enable(client, kind):
+    mission_form(client, kind, days_present="1", days=list("0123456"))
+
+
+def own_text(client, subject="science", **extra):
+    data = {"csrf_token": csrf(client), "subject": subject, "title": "Frog life cycle", "text": FROG_TEXT,
+            "count": "4", **extra}
+    return client.post("/parent/passages/own-text", data=data)
+
+
+def test_source_checks():
+    assert sources.contains("a frog starts life as a TINY egg", FROG_TEXT)
+    assert sources.contains("A frog   starts life, as a tiny egg!", FROG_TEXT)
+    assert not sources.contains("The frog is bright green", FROG_TEXT)
+    assert not sources.contains("a frog", FROG_TEXT)  # too short to count as evidence
+    assert sources.copies_too_much(FROG_TEXT, "intro " + FROG_TEXT)
+    assert not sources.copies_too_much("Frogs begin as eggs and later grow legs.", FROG_TEXT)
+    assert sources.host_allowed("https://spaceplace.nasa.gov/x", ["nasa.gov"])
+    assert not sources.host_allowed("https://nasa.gov.evil.example/x", ["nasa.gov"])
+
+
+def test_own_text_questions_are_checked_and_drafted(parent, own_text_claude):
+    enable(parent, "science")
+    assert own_text(parent).status_code == 303
+    page = parent.get("/parent").text
+    assert "Frog life cycle" in page and "Backed by:" in page
+    assert "What color is the frog?" not in page  # its quote is not in the passage, so it was dropped
+    assert current(parent, "science")["state"] == "empty"  # draft: nothing for the child yet
+
+
+def test_approved_passage_round(parent, own_text_claude):
+    enable(parent, "science")
+    own_text(parent)
+    parent.post("/parent/batches/1/approve", data={"csrf_token": csrf(parent)})
+    data = current(parent, "science")
+    assert data["passage"]["title"] == "Frog life cycle" and "tadpole" in data["passage"]["body"]
+    assert data["total"] == 2 and "evidence" not in json.dumps(data)
+    for _ in range(2):
+        q = current(parent, "science")["question"]
+        reply = post_answer(parent, "science", q["id"], right_answer("science", q["id"]))
+    assert reply.json()["complete"]
+
+
+def test_passage_validation(parent, own_text_claude):
+    assert own_text(parent, subject="math").status_code == 400
+    assert own_text(parent, text="Too short.").status_code == 400
+    assert own_text(parent, count="20").status_code == 400
+
+
+def test_all_questions_failing_checks_saves_nothing(parent, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    bad = frog_questions()
+    bad["questions"] = [bad["questions"][2]]
+    monkeypatch.setattr(lesson_app, "call_claude_passage_questions", lambda *a: bad)
+    assert own_text(parent).status_code == 502
+    with lesson_app.database() as c:
+        assert c.execute("select count(*) from passages").fetchone()[0] == 0
+
+
+def test_retired_passage_not_served(parent, own_text_claude):
+    enable(parent, "science")
+    own_text(parent)
+    parent.post("/parent/batches/1/approve", data={"csrf_token": csrf(parent)})
+    assert current(parent, "science")["state"] == "question"
+    parent.post("/parent/passages/1/retire", data={"csrf_token": csrf(parent)})
+    assert current(parent, "science")["state"] == "empty"
+    parent.post("/parent/passages/1/delete", data={"csrf_token": csrf(parent)})
+    with lesson_app.database() as c:
+        assert c.execute("select count(*) from questions where passage_id=1").fetchone()[0] == 0
+
+
+def test_passage_routes_require_parent(client):
+    for path in ("/parent/passages/own-text", "/parent/passages/1/retire"):
+        assert client.post(path, data={}).status_code == 403

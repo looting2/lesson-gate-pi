@@ -77,3 +77,9 @@ blockquote{margin:0 0 16px;padding:15px;background:#eff6ff;border-left:5px solid
 .sort-head{width:100%;background:#475569;font-size:20px}
 .sort-box.ready .sort-head{background:#2563eb}
 @media(max-width:560px){.sort-boxes{grid-template-columns:1fr}}
+
+/* Reading passages and science Learn cards */
+.passage{text-align:left;background:#f8fafc;border:2px solid #e2e8f0;border-radius:16px;padding:16px 20px;margin:0 0 18px;max-height:340px;overflow:auto}
+.passage h3{margin:0 0 8px;font-size:22px}
+.passage p{font-size:20px;line-height:1.6;margin:0 0 10px}
+.passage .credit{font-size:14px;color:#64748b}

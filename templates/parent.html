@@ -208,6 +208,20 @@
         </form>
       </article>
 
+      <article class="card" id="passage-forms">
+        <h2>Reading and science passages</h2>
+        <h3>Use your own text</h3>
+        <p>Paste a passage from one of his books. Claude writes questions only, and every answer must be backed by a quote from your text.</p>
+        <form action="/parent/passages/own-text" method="post">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          <label>Subject <select name="subject"><option value="reading">Reading</option><option value="science">Science</option></select></label>
+          <label>Title <input name="title" maxlength="120"></label>
+          <label>Passage <textarea name="text" rows="6" required></textarea></label>
+          <label>How many questions <input type="number" name="count" min="3" max="8" value="4"></label>
+          <button>Create questions</button>
+        </form>
+      </article>
+
       <article class="card">
         <h2>This week's spelling words</h2>
         <p>Paste the list from school, one word per line (or separated by commas). You can add your own clue as <code>word: clue</code>.</p>
@@ -240,12 +254,22 @@
             <form action="/parent/batches/{{ batch_id }}/approve" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button>Approve all and publish</button></form>
             <form action="/parent/batches/{{ batch_id }}/discard" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Discard set</button></form>
           </div>
+          {% set bp = batch_passages.get(batch_id) %}
+          {% if bp %}
+            <details open>
+              <summary><b>{{ bp.title }}</b> <span class="badge">{{ bp.kind|replace('_', ' ') }}</span>
+                {% if bp.source_url %}<a href="{{ bp.source_url }}" target="_blank" rel="noopener">{{ bp.source_title or bp.source_url }}</a>{% endif %}</summary>
+              <div class="passage-preview">{{ bp.body }}</div>
+            </details>
+          {% endif %}
           {% for d in items %}
             <hr>
             <p><span class="badge">{{ d.type_label }}</span> {{ d.prompt }}<br>
               <b>Answer:</b> {{ d.answer_text }}{% if d.wrong_text %}<br><b>Wrong choices:</b> {{ d.wrong_text }}{% endif %}
               {% if d.hint %}<br><b>Hint:</b> {{ d.hint }}{% endif %}{% if d.explanation %}<br><b>Explanation:</b> {{ d.explanation }}{% endif %}
-              {% if d.flag %}<br><span class="error">{{ d.flag }}</span>{% endif %}</p>
+              {% if d.flag %}<br><span class="error">{{ d.flag }}</span>{% endif %}
+              {% if d.evidence %}<br><b>Backed by:</b> <q>{{ d.evidence }}</q>{% endif %}
+              {% if d.source_url %}<br><b>Source:</b> <a href="{{ d.source_url }}" target="_blank" rel="noopener">{{ d.source_url }}</a>{% endif %}</p>
             <div class="row">
               <form action="/parent/questions/{{ d.id }}/approve" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Approve this one</button></form>
               <form action="/parent/questions/{{ d.id }}/delete" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger">Discard</button></form>
@@ -280,6 +304,24 @@
           <button>Add question</button>
         </form>
       </article>
+
+      {% if passages %}
+      <article class="card">
+        <h2>Passages</h2>
+        {% for ps in passages %}
+          <p><span class="badge {{ 'ok' if ps.status == 'approved' }}">{{ ps.status }}</span> <span class="badge">{{ ps.subject }}</span>
+            <b>{{ ps.title }}</b> {% if ps.source_url %}<a href="{{ ps.source_url }}" target="_blank" rel="noopener">{{ ps.source_title or 'source' }}</a>{% endif %}</p>
+          <div class="row">
+            {% if ps.status == 'approved' %}
+              <form action="/parent/passages/{{ ps.id }}/retire" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Retire</button></form>
+            {% else %}
+              <form action="/parent/passages/{{ ps.id }}/restore" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Bring back</button></form>
+            {% endif %}
+            <form action="/parent/passages/{{ ps.id }}/delete" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger">Delete</button></form>
+          </div>
+        {% endfor %}
+      </article>
+      {% endif %}
 
       <article class="card">
         <h2>Question bank</h2>

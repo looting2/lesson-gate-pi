@@ -76,10 +76,28 @@
       return;
     }
     current = data.question;
+    showPassage(data.passage);
     drawDots(data.position, data.total, data.results);
     prompt.textContent = current.prompt;
     show('');
     render();
+  }
+
+  // Reading and science: the passage or Learn card stays on screen above every question.
+  function showPassage(passage) {
+    const box = document.getElementById('passage');
+    if (!box) return;
+    box.hidden = !passage;
+    if (!passage) return;
+    document.getElementById('passage-title').textContent = passage.title;
+    const bodyBox = document.getElementById('passage-body');
+    bodyBox.replaceChildren(...passage.body.split(/\n\s*\n/).map((para) => el('p', '', para.trim())));
+    document.getElementById('passage-credit').textContent = passage.credit ? 'From: ' + passage.credit : '';
+    const read = document.getElementById('read-to-me');
+    read.hidden = !passage.can_speak;
+    read.onclick = () => {
+      new Audio('/round/' + kind + '/speak-passage?t=' + Date.now()).play().catch(() => show('Sound is not available.', 'try'));
+    };
   }
 
   function render() {
