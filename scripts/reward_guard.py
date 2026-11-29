@@ -1,0 +1,80 @@
+"""Lesson Gate screen-time guard. Started by scripts/kiosk.sh on the Pi (standard library only).
+
+Every 15 seconds it tells Lesson Gate whether Steam Link is running. Lesson Gate counts
+reward time from these check-ins and answers with what to do:
+  warn -> say "Five minutes left" through the speakers/headphones
+  stop -> say "Time is up", then close Steam Link (games) or Chromium (YouTube, websites).
+          The kiosk loop reopens Chromium on the Lesson Gate screen.
+"""
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import time
+import urllib.request
+from pathlib import Path
+
+APP_DIR = Path(__file__).resolve().parent.parent
+URL = os.environ.get("LESSON_GATE_URL", "http://127.0.0.1:8000/").rstrip("/")
+PROFILE_DIR = os.environ.get("LESSON_GATE_PROFILE", str(Path.home() / ".config/lesson-gate-chromium"))
+INTERVAL = float(os.environ.get("LESSON_GATE_GUARD_INTERVAL", "15"))
+
+
+def env_value(name: str, default: str) -> str:
+    """Read one value from the app's .env (the guard runs outside systemd)."""
+    try:
+        for line in (APP_DIR / ".env").read_text().splitlines():
+            key, _, value = line.partition("=")
+            if key.strip() == name:
+                return value.strip().strip('"').strip("'") or default
+    except OSError:
+        pass
+    return os.environ.get(name, default)
+
+
+STEAMLINK = os.path.basename((shlex.split(env_value("STEAMLINK_COMMAND", "steamlink")) or ["steamlink"])[0])
+
+
+def say(text: str) -> None:
+    if shutil.which("espeak-ng"):
+        subprocess.Popen(["espeak-ng", "-s", "140", "--", text],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def running(name: str) -> bool:
+    return subprocess.run(["pgrep", "-x", name[:15]], stdout=subprocess.DEVNULL).returncode == 0
+
+
+def heartbeat(steam: bool) -> dict:
+    request = urllib.request.Request(
+        URL + "/kiosk/heartbeat", data=json.dumps({"steamlink_running": steam}).encode(),
+        headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(request, timeout=10) as response:
+        return json.load(response)
+
+
+def stop(reply: dict) -> None:
+    say("Time is up. Great job today!")
+    time.sleep(float(reply.get("delay") or 0))  # lets the game's pause key land first
+    if reply.get("service") == "games":
+        subprocess.run(["pkill", "-x", STEAMLINK[:15]])
+    else:
+        subprocess.run(["pkill", "-f", "--", f"--user-data-dir={PROFILE_DIR}"])
+
+
+def main() -> None:
+    while True:
+        try:
+            reply = heartbeat(running(STEAMLINK))
+            if reply.get("action") == "warn":
+                say("Five minutes left.")
+            elif reply.get("action") == "stop":
+                stop(reply)
+        except (OSError, ValueError):
+            pass  # Lesson Gate restarting; try again next time
+        time.sleep(INTERVAL)
+
+
+if __name__ == "__main__":
+    main()

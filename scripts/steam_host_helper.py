@@ -1,6 +1,7 @@
 """Gaming-PC helper for Lesson Gate. Run this on the PC that runs Steam (Windows or Linux).
 
-It starts one Steam game when the Pi asks. It only ever opens steam://rungameid/<digits>,
+It starts one Steam game when the Pi asks, and presses a game's pause key when reward
+time runs out (Windows built in; Linux needs xdotool). It only ever opens steam://rungameid/<digits>,
 and only for requests carrying the shared token. Run it inside the logged-in desktop
 session (for example a Startup shortcut), not as a background service, or Steam cannot
 show the game.
@@ -15,6 +16,7 @@ import hmac
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -32,6 +34,25 @@ def start_game(app_id: str) -> None:
         subprocess.Popen(["xdg-open", url])
 
 
+# Keys Lesson Gate may ask for to pause a game before Steam Link is closed.
+WINDOWS_KEYS = {"esc": 0x1B, "p": 0x50, "space": 0x20, "enter": 0x0D, "pause": 0x13}
+XDOTOOL_KEYS = {"esc": "Escape", "p": "p", "space": "space", "enter": "Return", "pause": "Pause"}
+
+
+def press_key(key: str) -> bool:
+    """Press one key in whatever window has focus (the game)."""
+    if sys.platform.startswith("win"):
+        import ctypes
+        vk = WINDOWS_KEYS[key]
+        ctypes.windll.user32.keybd_event(vk, 0, 0, 0)
+        ctypes.windll.user32.keybd_event(vk, 0, 2, 0)  # key up
+        return True
+    if shutil.which("xdotool"):
+        subprocess.run(["xdotool", "key", XDOTOOL_KEYS[key]], check=False)
+        return True
+    return False
+
+
 class Handler(BaseHTTPRequestHandler):
     def _reply(self, code, message):
         body = json.dumps({"message": message}).encode()
@@ -43,11 +64,18 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         supplied = self.headers.get("Authorization", "").removeprefix("Bearer ")
-        if self.path != "/launch" or not TOKEN or not hmac.compare_digest(supplied, TOKEN):
+        if self.path not in ("/launch", "/pause") or not TOKEN or not hmac.compare_digest(supplied, TOKEN):
             return self._reply(403, "denied")
         try:
             length = min(int(self.headers.get("Content-Length", "0")), 1024)
-            app_id = str(json.loads(self.rfile.read(length))["app_id"])
+            body = json.loads(self.rfile.read(length))
+            if self.path == "/pause":
+                key = str(body["key"])
+                if key not in WINDOWS_KEYS:
+                    return self._reply(400, "bad key")
+                pressed = press_key(key)
+                return self._reply(200 if pressed else 501, "pressed" if pressed else "unsupported")
+            app_id = str(body["app_id"])
         except (ValueError, KeyError, TypeError):
             return self._reply(400, "bad request")
         if not re.fullmatch(r"\d{1,10}", app_id):

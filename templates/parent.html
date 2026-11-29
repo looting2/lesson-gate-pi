@@ -48,6 +48,20 @@
         {% endfor %}
       </div>
       <article class="card">
+        <h2>Screen time</h2>
+        <p>Used today: <b>{{ screen.used }} min</b>.
+          {% if screen.remaining is none %}No daily limit is set.{% else %}Left today: <b>{{ screen.remaining }} min</b>.{% endif %}
+          {% if screen.session %}Now: <span class="badge ok">{{ screen.session.label }}</span>{% endif %}</p>
+        {% if not screen.guard_ok %}
+          <p class="error">The screen-time guard on the Pi has not checked in recently (last: {{ screen.guard_seen }}). Reward time is not being counted. Reboot the Pi or check scripts/kiosk.sh.</p>
+        {% endif %}
+        <form action="/parent/time/add" method="post" class="row">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          <button name="minutes" value="15">Add 15 minutes today</button>
+          <button name="minutes" value="30" class="secondary">Add 30 minutes</button>
+        </form>
+      </article>
+      <article class="card">
         <h2>Rewards</h2>
         <p>
           Missions complete: <span class="badge {{ 'ok' if state.complete }}">{{ 'yes' if state.complete else 'no' }}</span>
@@ -125,6 +139,8 @@
           <input type="hidden" name="csrf_token" value="{{ csrf }}">
           <label>Game name <input name="name" maxlength="60" required></label>
           <label>Steam App ID or store link <input name="app_id" maxlength="200" required placeholder="440 or https://store.steampowered.com/app/440/"></label>
+          <label>Pause key when time runs out
+            <select name="pause_key">{% for k, label in pause_keys.items() %}<option value="{{ k }}" {{ 'selected' if k == 'esc' }}>{{ label }}</option>{% endfor %}</select></label>
           <button>Add game</button>
         </form>
       </article>
@@ -132,6 +148,12 @@
         <article class="card">
           <h3>{{ g.name }} <span class="badge {{ 'ok' if g.enabled }}">{{ 'on' if g.enabled else 'off' }}</span></h3>
           <p>Steam App ID {{ g.app_id }}</p>
+          <form action="/parent/games/{{ g.id }}/pause-key" method="post" class="row">
+            <input type="hidden" name="csrf_token" value="{{ csrf }}">
+            <label>Pause key when time runs out
+              <select name="pause_key">{% for k, label in pause_keys.items() %}<option value="{{ k }}" {{ 'selected' if k == (g.pause_key or '') }}>{{ label }}</option>{% endfor %}</select></label>
+            <button class="secondary">Save</button>
+          </form>
           <div class="row">
             {{ switch('/parent/games/%d/toggle' % g.id, g.enabled, 'Allowed', csrf) }}
             <form action="/parent/games/{{ g.id }}/delete" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}">
@@ -260,6 +282,8 @@
           <label>Child display name <input name="child_name" value="{{ s.child_name }}" maxlength="40" required></label>
           <label>Typing accuracy to pass (%) <input type="number" min="1" max="100" name="typing_accuracy" value="{{ s.typing_accuracy }}"></label>
           <label><input type="checkbox" name="typing_strict" value="1" {{ 'checked' if s.typing_strict }}> Typing: he must fix a mistake before he can keep typing</label>
+          <label>Reward minutes per day, shared by games, YouTube and websites (0 = no limit)
+            <input type="number" min="0" max="600" name="reward_minutes" value="{{ s.reward_minutes }}"></label>
           <label>Questions per mission <input type="number" min="1" max="10" name="round_size" value="{{ s.round_size }}"></label>
           <label>Correct answers needed to pass <input type="number" min="1" max="10" name="round_pass" value="{{ s.round_pass }}"></label>
           <label>YouTube destination (blank uses {{ youtube_effective }})
@@ -280,8 +304,8 @@
       </div>
       <article class="card">
         <table>
-          <tr><th>Day</th><th>Completed</th><th>Average</th></tr>
-          {% for d in report.days %}<tr><td>{{ d.day }}</td><td>{{ d.completed }}/{{ d.assigned }}</td><td>{{ d.average }}%</td></tr>{% endfor %}
+          <tr><th>Day</th><th>Completed</th><th>Average</th><th>Reward minutes</th></tr>
+          {% for d in report.days %}<tr><td>{{ d.day }}</td><td>{{ d.completed }}/{{ d.assigned }}</td><td>{{ d.average }}%</td><td>{{ d.reward_minutes }}</td></tr>{% endfor %}
         </table>
       </article>
       <button id="print-report">Print</button>

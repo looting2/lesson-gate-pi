@@ -113,6 +113,10 @@ def init_schema(c: sqlite3.Connection) -> None:
             question_id integer primary key, box integer default 0, due_day text,
             seen integer default 0, right_first integer default 0, misses integer default 0,
             last_result text, last_day text);
+        create table if not exists reward_sessions(
+            id integer primary key, day text, service text, label text, pause_key text default '',
+            started_ts real, last_seen real, seconds real default 0, warned integer default 0,
+            ended_at text, end_reason text);
         create table if not exists rounds(
             mission_id integer primary key, question_ids text not null, position integer default 0,
             results text default '[]', misses integer default 0);
@@ -123,6 +127,7 @@ def init_schema(c: sqlite3.Connection) -> None:
         """
     )
     add_column(c, "questions", "list_tag", "text")
+    add_column(c, "games", "pause_key", "text default ''")
     # Retire the removed handwriting mission type.
     c.execute("delete from missions where kind='handwriting'")
     legacy = {r["key"]: r["value"] for r in c.execute("select key, value from settings")}
@@ -142,6 +147,7 @@ def init_schema(c: sqlite3.Connection) -> None:
         "typing_accuracy": "90",
         "round_size": "5",
         "round_pass": "4",
+        "reward_minutes": "45",
     }
     for key, value in defaults.items():
         c.execute("insert or ignore into settings values(?,?)", (key, value))
@@ -375,13 +381,133 @@ def login_page(request: Request, error: str = "", status: int = 200):
 
 
 # --------------------------------------------------------------------------
+# Screen time: one shared daily budget, counted from the kiosk guard's heartbeats
+# --------------------------------------------------------------------------
+HEARTBEAT_CAP = 30      # seconds credited per heartbeat at most (guard sends one every 15 s)
+WARN_SECONDS = 300      # spoken warning at 5 minutes left
+STEAM_START_GRACE = 30  # seconds to let Steam Link start before treating "not running" as closed
+PAUSE_KEYS = {"": "No pause key", "esc": "Esc", "p": "P", "space": "Space", "enter": "Enter", "pause": "Pause"}
+
+
+def now_ts() -> float:
+    return time.time()
+
+
+def is_local(request: Request) -> bool:
+    """True only for requests from the Pi itself (the kiosk browser and the guard)."""
+    return bool(request.client) and request.client.host in ("127.0.0.1", "::1")
+
+
+def budget_seconds(c):
+    minutes = int(get_setting(c, "reward_minutes", "45"))
+    if minutes <= 0:
+        return None  # no limit
+    bonus = int(get_setting(c, "bonus_minutes", "0") or 0) if get_setting(c, "bonus_day") == today() else 0
+    return (minutes + bonus) * 60
+
+
+def used_seconds(c) -> float:
+    return c.execute("select coalesce(sum(seconds), 0) from reward_sessions where day=?", (today(),)).fetchone()[0]
+
+
+def remaining_seconds(c):
+    budget = budget_seconds(c)
+    return None if budget is None else max(0, budget - used_seconds(c))
+
+
+def time_left(c) -> bool:
+    remaining = remaining_seconds(c)
+    return remaining is None or remaining > 0
+
+
+def open_session(c):
+    return c.execute("select * from reward_sessions where ended_at is null order by id desc limit 1").fetchone()
+
+
+def end_session(c, reason: str) -> None:
+    c.execute("update reward_sessions set ended_at=?, end_reason=? where ended_at is null",
+              (datetime.now().isoformat(timespec="seconds"), reason))
+
+
+def start_session(c, service: str, label: str, pause_key: str = "") -> None:
+    end_session(c, "switched")
+    c.execute("insert into reward_sessions(day, service, label, pause_key, started_ts, last_seen) values(?,?,?,?,?,?)",
+              (today(), service, label, pause_key, now_ts(), now_ts()))
+
+
+def require_reward_access(c, service: str) -> None:
+    if not gate(c)["unlocked"]:
+        raise HTTPException(403, "Complete all learning missions first")
+    if service in ("games", "youtube") and not service_on(c, service):
+        raise HTTPException(403, "That is turned off right now")
+    if not time_left(c):
+        raise HTTPException(403, "Time's up for today")
+
+
+def pause_game_on_pc(key: str) -> None:
+    """Ask the gaming-PC helper to press the game's pause key. Best effort."""
+    base = os.getenv("STEAM_HOST_URL", "").rstrip("/")
+    if key not in PAUSE_KEYS or not key or not valid_url(base):
+        return
+    request = urllib.request.Request(
+        base + "/pause", data=json.dumps({"key": key}).encode(), method="POST",
+        headers={"Content-Type": "application/json", "Authorization": "Bearer " + os.getenv("STEAM_HOST_TOKEN", "")})
+    try:
+        urllib.request.urlopen(request, timeout=5).close()
+    except (urllib.error.URLError, OSError):
+        pass
+
+
+@app.post("/kiosk/heartbeat")
+async def kiosk_heartbeat(request: Request):
+    """Called every 15 s by scripts/reward_guard.py on the Pi. Counts reward time and says when to stop."""
+    if not is_local(request):
+        raise HTTPException(403)
+    try:
+        data = await request.json()
+    except ValueError:
+        data = {}
+    steam_running = bool(isinstance(data, dict) and data.get("steamlink_running"))
+    pause_key = ""
+    with database() as c:
+        set_setting(c, "guard_seen", str(int(now_ts())))
+        reply = {"active": False, "action": "none"}
+        session = open_session(c)
+        if session and session["service"] == "games" and not steam_running \
+                and now_ts() - session["started_ts"] > STEAM_START_GRACE:
+            end_session(c, "closed")
+            session = None
+        if session:
+            gap = min(max(0.0, now_ts() - session["last_seen"]), HEARTBEAT_CAP)
+            c.execute("update reward_sessions set seconds=seconds+?, last_seen=? where id=?",
+                      (gap, now_ts(), session["id"]))
+            remaining = remaining_seconds(c)
+            reply.update(active=True, service=session["service"], remaining=remaining)
+            if remaining is not None and remaining <= 0:
+                end_session(c, "time_up")
+                log(c, f"Reward time used up ({session['label']})")
+                pause_key = session["pause_key"] if session["service"] == "games" else ""
+                reply.update(action="stop", delay=2 if pause_key else 0)
+            elif remaining is not None and remaining <= WARN_SECONDS and not session["warned"]:
+                c.execute("update reward_sessions set warned=1 where id=?", (session["id"],))
+                reply["action"] = "warn"
+    if pause_key:
+        pause_game_on_pc(pause_key)  # outside the database transaction; may take a few seconds
+    return reply
+
+
+# --------------------------------------------------------------------------
 # Child routes
 # --------------------------------------------------------------------------
 @app.get("/", response_class=HTMLResponse)
 def child(request: Request, m: str = ""):
     with database() as c:
+        session = open_session(c)
+        if session and session["service"] != "games" and is_local(request):
+            end_session(c, "returned")  # the kiosk is back on Lesson Gate
         state = gate(c)
         name = get_setting(c, "child_name", "Buddy")
+        remaining = remaining_seconds(c)
     missions = state["missions"]
     pending = [x for x in missions if x["status"] != "complete"]
     selected = None
@@ -396,13 +522,15 @@ def child(request: Request, m: str = ""):
             if games_on and m == "games":
                 games = [dict(r) for r in c.execute(
                     "select id, name from games where enabled=1 order by sort_order, id")]
-    show_games = state["unlocked"] and games_on and m == "games"
+    time_up = remaining is not None and remaining <= 0
+    show_games = state["unlocked"] and games_on and m == "games" and not time_up
     response = templates.TemplateResponse(
         request,
         "child.html",
         {"child_name": name, "missions": missions, "selected": selected, "state": state,
          "show_games": show_games, "games": games, "sites": sites,
-         "games_on": games_on, "youtube_on": youtube_on},
+         "games_on": games_on, "youtube_on": youtube_on, "time_up": time_up,
+         "minutes_left": None if remaining is None else int((remaining + 59) // 60)},
     )
     response.headers["Cache-Control"] = "no-store"
     return response
@@ -616,10 +744,8 @@ def round_speak(kind: str):
 @app.get("/youtube-kids")
 def youtube_kids():
     with database() as c:
-        if not gate(c)["unlocked"]:
-            raise HTTPException(403, "Complete all learning missions first")
-        if not service_on(c, "youtube"):
-            raise HTTPException(403, "YouTube is turned off")
+        require_reward_access(c, "youtube")
+        start_session(c, "youtube", "YouTube")
         log(c, "YouTube opened")
         return RedirectResponse(youtube_destination(c), status_code=302)
 
@@ -628,11 +754,11 @@ def youtube_kids():
 def open_site(site_id: int):
     """Parent-approved website reward. The address never appears in the child page."""
     with database() as c:
-        if not gate(c)["unlocked"]:
-            raise HTTPException(403, "Complete all learning missions first")
+        require_reward_access(c, "websites")
         site = c.execute("select * from websites where id=? and enabled=1", (site_id,)).fetchone()
         if not site or not valid_url(site["url"]):
             raise HTTPException(404, "That website is not available.")
+        start_session(c, "website", site["name"])
         log(c, f"Website opened: {site['name']}")
         return RedirectResponse(site["url"], status_code=302)
 
@@ -678,10 +804,7 @@ def steam_app_id(value: str):
 @app.post("/play/{game_id}")
 def play(game_id: int):
     with database() as c:
-        if not gate(c)["unlocked"]:
-            raise HTTPException(403, "Complete all learning missions first")
-        if not service_on(c, "games"):
-            raise HTTPException(403, "Games are turned off")
+        require_reward_access(c, "games")
         game = c.execute("select * from games where id=? and enabled=1", (game_id,)).fetchone()
         if not game:
             raise HTTPException(404, "That game is not available.")
@@ -689,6 +812,7 @@ def play(game_id: int):
             return {"message": "Safe test mode. A parent can turn on game launching in the settings file."}
         notify_gaming_pc(game["app_id"])
         open_steam_link()
+        start_session(c, "games", game["name"], game["pause_key"] or "")
         log(c, f"Game started: {game['name']}")
     return {"message": f"Starting {game['name']}..."}
 
@@ -703,12 +827,15 @@ def weekly_report(c) -> dict:
     for offset in range(7):
         day = (start + timedelta(days=offset)).isoformat()
         day_rows = [r for r in rows if r["day"] == day]
+        reward_minutes = c.execute("select coalesce(sum(seconds), 0) from reward_sessions where day=?",
+                                   (day,)).fetchone()[0] // 60
         scores = [r["score"] for r in day_rows if r["status"] == "complete"]
         days.append({
             "day": day,
             "assigned": len(day_rows),
             "completed": sum(r["status"] == "complete" for r in day_rows),
             "average": round(sum(scores) / len(scores)) if scores else 0,
+            "reward_minutes": int(reward_minutes),
         })
     scores = [r["score"] for r in rows if r["status"] == "complete" and r["score"] > 0]
     return {
@@ -723,6 +850,19 @@ def weekly_report(c) -> dict:
         "struggling": c.execute(
             "select count(*) from question_stats s join questions q on q.id=s.question_id "
             "where q.status='approved' and s.box <= 1 and s.misses > 0").fetchone()[0],
+    }
+
+
+def screen_time_summary(c) -> dict:
+    remaining = remaining_seconds(c)
+    seen = int(get_setting(c, "guard_seen", "0") or 0)
+    session = open_session(c)
+    return {
+        "used": int(used_seconds(c) // 60),
+        "remaining": None if remaining is None else int((remaining + 59) // 60),
+        "session": dict(session) if session else None,
+        "guard_ok": now_ts() - seen < 120,
+        "guard_seen": datetime.fromtimestamp(seen).isoformat(timespec="minutes") if seen else "never",
     }
 
 
@@ -766,6 +906,8 @@ def parent(request: Request):
             "counts": counts,
             "needs_practice": needs_practice,
             "speech_available": bool(shutil.which("espeak-ng")),
+            "pause_keys": PAUSE_KEYS,
+            "screen": screen_time_summary(c),
             "kinds": KINDS,
             "type_labels": qlib.TYPE_LABELS,
             "subject_types": qlib.SUBJECT_TYPES,
@@ -777,6 +919,7 @@ def parent(request: Request):
                 "round_size": get_setting(c, "round_size", "5"),
                 "round_pass": get_setting(c, "round_pass", "4"),
                 "typing_strict": get_setting(c, "typing_strict") == "1",
+                "reward_minutes": get_setting(c, "reward_minutes", "45"),
                 "youtube_url": get_setting(c, "youtube_url"),
             },
             "youtube_effective": youtube_destination(c),
@@ -829,6 +972,7 @@ def save_settings(
     round_size: int = Form(5),
     round_pass: int = Form(4),
     typing_strict: str = Form(""),
+    reward_minutes: int = Form(45),
     youtube_url: str = Form(""),
 ):
     child_name, youtube_url = clean(child_name, 40), clean(youtube_url, 500)
@@ -836,6 +980,8 @@ def save_settings(
         raise HTTPException(400, "Child name is required")
     if not 1 <= typing_accuracy <= 100:
         raise HTTPException(400, "Typing accuracy must be 1 to 100")
+    if not 0 <= reward_minutes <= 600:
+        raise HTTPException(400, "Daily reward minutes must be 0 to 600 (0 means no limit)")
     if not (1 <= round_size <= 10 and 1 <= round_pass <= round_size):
         raise HTTPException(400, "Questions per mission must be 1 to 10, and the pass mark cannot exceed it")
     if youtube_url and not valid_url(youtube_url):
@@ -843,7 +989,8 @@ def save_settings(
     with database() as c:
         for key, value in {
             "child_name": child_name, "typing_accuracy": typing_accuracy, "round_size": round_size,
-            "round_pass": round_pass, "typing_strict": "1" if typing_strict else "0", "youtube_url": youtube_url,
+            "round_pass": round_pass, "typing_strict": "1" if typing_strict else "0", "reward_minutes": reward_minutes,
+            "youtube_url": youtube_url,
         }.items():
             set_setting(c, key, str(value))
         log(c, "Settings saved")
@@ -892,17 +1039,41 @@ def rewards_control(action: str = Form(...)):
 
 
 @app.post("/parent/games", dependencies=[Depends(parent_post)])
-def add_game(name: str = Form(...), app_id: str = Form(...)):
+def add_game(name: str = Form(...), app_id: str = Form(...), pause_key: str = Form("")):
     name, parsed = clean(name, 60), steam_app_id(app_id)
+    if pause_key not in PAUSE_KEYS:
+        raise HTTPException(400, "Unknown pause key")
     if not name or not parsed:
         raise HTTPException(400, "Enter a game name and a Steam App ID (or a store.steampowered.com/app/... link)")
     with database() as c:
         if c.execute("select 1 from games where app_id=?", (parsed,)).fetchone():
             raise HTTPException(409, "That game is already in the list")
         order = c.execute("select coalesce(max(sort_order), 0) + 1 from games").fetchone()[0]
-        c.execute("insert into games(name, app_id, sort_order) values(?,?,?)", (name, parsed, order))
+        c.execute("insert into games(name, app_id, sort_order, pause_key) values(?,?,?,?)",
+                  (name, parsed, order, pause_key))
         log(c, f"Game added: {name}")
     return back("games")
+
+
+@app.post("/parent/games/{game_id}/pause-key", dependencies=[Depends(parent_post)])
+def set_pause_key(game_id: int, pause_key: str = Form("")):
+    if pause_key not in PAUSE_KEYS:
+        raise HTTPException(400, "Unknown pause key")
+    with database() as c:
+        c.execute("update games set pause_key=? where id=?", (pause_key, game_id))
+    return back("games")
+
+
+@app.post("/parent/time/add", dependencies=[Depends(parent_post)])
+def add_time(minutes: int = Form(15)):
+    if not 1 <= minutes <= 120:
+        raise HTTPException(400, "Add between 1 and 120 minutes")
+    with database() as c:
+        current = int(get_setting(c, "bonus_minutes", "0") or 0) if get_setting(c, "bonus_day") == today() else 0
+        set_setting(c, "bonus_day", today())
+        set_setting(c, "bonus_minutes", str(min(current + minutes, 600)))
+        log(c, f"Parent added {minutes} minutes of reward time")
+    return back("today")
 
 
 @app.post("/parent/games/{game_id}/toggle", dependencies=[Depends(parent_post)])

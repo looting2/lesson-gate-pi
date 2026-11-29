@@ -160,7 +160,6 @@ def test_unapproved_and_retired_questions_never_served(parent):
     with lesson_app.database() as c:
         lesson_app.add_question(c, "math", {"prompt": "5 + 5 = ?", "answer": "10"}, "draft")
     assert current(parent, "math")["state"] == "empty"
-    assert "No questions yet" in parent.get("/parent").text or True
     toggle(parent, "/parent/questions/1/approve")
     served = current(parent, "math")
     assert served["question"]["prompt"] == "5 + 5 = ?"
@@ -736,3 +735,137 @@ def test_mastered_questions_picked_last(parent):
         c.execute("insert into question_stats(question_id, box, due_day) values(1, 4, '2999-01-01')")
         ids = json.loads(lesson_app.get_round(c, lesson_app.active_mission(c, "math")["id"], "math")["question_ids"])
     assert 1 not in ids and len(ids) == 5
+
+
+# ---- screen time -------------------------------------------------------
+class Clock:
+    def __init__(self):
+        self.t = 1_000_000.0
+
+    def __call__(self):
+        return self.t
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    c = Clock()
+    monkeypatch.setattr(lesson_app, "now_ts", c)
+    monkeypatch.setattr(lesson_app, "is_local", lambda request: True)
+    return c
+
+
+def beat(client, clock, seconds=15, steam=False):
+    clock.t += seconds
+    return client.post("/kiosk/heartbeat", json={"steamlink_running": steam}).json()
+
+
+def set_minutes(client, minutes):
+    base = {"csrf_token": csrf(client), "child_name": "Sam", "typing_accuracy": 90,
+            "round_size": 5, "round_pass": 4, "reward_minutes": minutes}
+    assert client.post("/parent/settings", data=base).status_code == 303
+
+
+def test_heartbeat_only_from_the_pi(client):
+    assert client.post("/kiosk/heartbeat", json={}).status_code == 403  # TestClient is not 127.0.0.1
+
+
+def test_time_counts_warns_and_stops(parent, clock):
+    complete_all(parent)
+    set_minutes(parent, 10)
+    assert parent.get("/youtube-kids").status_code == 302
+    actions = []
+    for _ in range(40):  # 40 x 15 s = 10 minutes
+        reply = beat(parent, clock)
+        actions.append(reply["action"])
+        if reply["action"] == "stop":
+            break
+    assert actions.count("warn") == 1 and actions[-1] == "stop"
+    assert 4 * 9 < len(actions) <= 40  # warned around 5 minutes left, stopped at 10
+    assert parent.get("/youtube-kids").status_code == 403
+    html = parent.get("/").text
+    assert "Time's up for today" in html and tiles(html) == 0
+
+
+def test_gaps_are_capped_so_reboots_are_not_charged(parent, clock):
+    complete_all(parent)
+    set_minutes(parent, 10)
+    parent.get("/youtube-kids")
+    beat(parent, clock, seconds=3600)  # Pi was off for an hour
+    with lesson_app.database() as c:
+        assert lesson_app.used_seconds(c) <= lesson_app.HEARTBEAT_CAP
+
+
+def test_returning_to_lesson_gate_stops_the_clock(parent, clock):
+    complete_all(parent)
+    parent.get("/youtube-kids")
+    beat(parent, clock)
+    parent.get("/")  # kiosk back on Lesson Gate (is_local patched True)
+    before = beat(parent, clock)
+    assert before["active"] is False
+    with lesson_app.database() as c:
+        assert lesson_app.used_seconds(c) == 15
+
+
+def test_child_sees_minutes_left_and_parent_can_add_time(parent, clock):
+    complete_all(parent)
+    set_minutes(parent, 1)
+    assert "1 minute left today" in parent.get("/").text
+    parent.get("/youtube-kids")
+    for _ in range(5):
+        if beat(parent, clock)["action"] == "stop":
+            break
+    assert parent.get("/youtube-kids").status_code == 403
+    parent.post("/parent/time/add", data={"csrf_token": csrf(parent), "minutes": 15})
+    assert parent.get("/youtube-kids").status_code == 302
+
+
+def test_no_limit_when_zero(parent, clock):
+    complete_all(parent)
+    set_minutes(parent, 0)
+    parent.get("/youtube-kids")
+    for _ in range(300):
+        assert beat(parent, clock)["action"] == "none"
+    assert "minutes left" not in parent.get("/").text
+
+
+def test_game_time_pauses_then_stops(parent, clock, steam, monkeypatch):
+    pressed = []
+    monkeypatch.setattr(lesson_app, "pause_game_on_pc", lambda key: pressed.append(key))
+    add_game(parent)  # default pause key in the form is esc; set explicitly
+    parent.post("/parent/games/1/pause-key", data={"csrf_token": csrf(parent), "pause_key": "p"})
+    complete_all(parent)
+    set_minutes(parent, 1)
+    assert parent.post("/play/1").status_code == 200
+    reply = {}
+    for _ in range(10):
+        reply = beat(parent, clock, steam=True)
+        if reply["action"] == "stop":
+            break
+    assert reply["action"] == "stop" and reply["service"] == "games" and reply["delay"] == 2
+    assert pressed == ["p"]
+
+
+def test_closing_steam_link_ends_the_game_session(parent, clock, steam):
+    add_game(parent)
+    complete_all(parent)
+    parent.post("/play/1")
+    assert beat(parent, clock, steam=True)["active"]
+    clock.t += lesson_app.STEAM_START_GRACE
+    assert beat(parent, clock, steam=False)["active"] is False
+
+
+def test_invalid_time_settings_and_pause_keys_rejected(parent):
+    base = {"csrf_token": csrf(parent), "child_name": "Sam", "typing_accuracy": 90, "round_size": 5, "round_pass": 4}
+    assert parent.post("/parent/settings", data={**base, "reward_minutes": 900}).status_code == 400
+    add_game(parent)
+    assert parent.post("/parent/games/1/pause-key", data={"csrf_token": csrf(parent), "pause_key": "rm -rf"}).status_code == 400
+    assert parent.post("/parent/time/add", data={"csrf_token": csrf(parent), "minutes": 999}).status_code == 400
+
+
+def test_parent_sees_guard_warning(parent):
+    assert "screen-time guard on the Pi has not checked in" in parent.get("/parent").text
+
+
+def test_time_routes_require_parent(client):
+    for path in ("/parent/time/add", "/parent/games/1/pause-key"):
+        assert client.post(path, data={}).status_code == 403

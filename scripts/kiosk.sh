@@ -18,6 +18,10 @@ BROWSER="$(command -v chromium || command -v chromium-browser || true)"
 
 until curl -fsS -o /dev/null "$URL"; do sleep 2; done
 
+# Screen-time guard: counts reward time and ends rewards when time runs out.
+GUARD="$(cd "$(dirname "$0")" && pwd)/reward_guard.py"
+( while true; do python3 "$GUARD"; sleep 5; done ) &
+
 mkdir -p "$PROFILE_DIR/Default"
 
 while true; do

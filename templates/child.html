@@ -48,9 +48,12 @@
           <p class="lead">No games yet. Ask a parent to add some.</p>
         {% endif %}
         <p class="lead"><a href="/">Back</a></p>
+      {% elif state.unlocked and time_up %}
+        <h2>Time's up for today!</h2>
+        <p class="lead">Great work today. Your reward time is used up. See you tomorrow!</p>
       {% elif state.unlocked %}
         <h2>Choose What You Want to Do</h2>
-        <p class="lead">Great work! Pick one.</p>
+        <p class="lead">Great work! Pick one.{% if minutes_left is not none %} You have {{ minutes_left }} minute{{ '' if minutes_left == 1 else 's' }} left today.{% endif %}</p>
         {% if games_on or youtube_on or sites %}
         <div class="tiles">
           {% if games_on %}
