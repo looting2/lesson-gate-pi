@@ -1,56 +1,245 @@
-// Child dashboard behavior. Scoring is always done by the server.
+// Child dashboard behavior. Questions and scoring come from the server; the browser
+// only displays a question and sends back what the child chose.
 (function () {
   const status = document.getElementById('status');
+  const show = (message, kind) => { status.textContent = message; status.className = 'status ' + (kind || ''); };
 
-  function show(message, kind) {
-    status.textContent = message;
-    status.className = 'status ' + (kind || '');
-  }
-
-  async function post(url, body) {
-    const options = {method: 'POST'};
-    if (body !== undefined) {
+  // body undefined -> GET; null -> POST with no body; object -> POST as JSON.
+  async function api(url, body) {
+    const options = {method: body === undefined ? 'GET' : 'POST'};
+    if (body) {
       options.headers = {'Content-Type': 'application/json'};
       options.body = JSON.stringify(body);
     }
     const response = await fetch(url, options);
     let data = {};
     try { data = await response.json(); } catch (e) { /* ignore */ }
-    return {ok: response.ok, data};
+    return {ok: response.ok, status: response.status, data};
   }
 
-  const form = document.getElementById('mission-form');
-  if (form) {
-    const submit = async () => {
-      const answer = document.getElementById('answer').value;
-      show('Checking...');
-      try {
-        const {data} = await post('/answer/' + form.dataset.kind, {answer});
-        const hint = data.hint ? ' Hint: ' + data.hint : '';
-        show((data.message || 'Something went wrong.') + (data.ok ? '' : hint), data.ok ? 'good' : 'try');
-        if (data.ok) setTimeout(() => window.location.replace('/'), 900);
-      } catch (e) {
-        show('Could not reach Lesson Gate. Ask a parent for help.', 'try');
-      }
-    };
-    document.getElementById('submit').addEventListener('click', submit);
-    const input = document.getElementById('answer');
-    input.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && input.tagName === 'INPUT') { e.preventDefault(); submit(); }
-    });
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
   }
 
+  // ---- reward screens ---------------------------------------------------
   document.querySelectorAll('[data-game-id]').forEach((button) => {
     button.addEventListener('click', async () => {
-      document.querySelectorAll('[data-game-id]').forEach((b) => { b.disabled = true; });
+      const buttons = document.querySelectorAll('[data-game-id]');
+      buttons.forEach((b) => { b.disabled = true; });
       show('Starting your game...');
       try {
-        const {ok, data} = await post('/play/' + button.dataset.gameId);
+        const {ok, data} = await api('/play/' + button.dataset.gameId, null);
         show(data.message || data.detail || (ok ? 'Starting...' : 'Could not start the game.'), ok ? 'good' : 'try');
       } catch (e) {
         show('Could not start the game. Ask a parent for help.', 'try');
       }
-      setTimeout(() => document.querySelectorAll('[data-game-id]').forEach((b) => { b.disabled = false; }), 4000);
+      setTimeout(() => buttons.forEach((b) => { b.disabled = false; }), 4000);
     });
   });
+
+  // ---- rounds -----------------------------------------------------------
+  const round = document.getElementById('round');
+  if (!round) return;
+  const kind = round.dataset.kind;
+  const dots = document.getElementById('dots');
+  const prompt = document.getElementById('q-prompt');
+  const body = document.getElementById('q-body');
+  let current = null;
+  let busy = false;
+  let keyHandler = null;
+
+  function drawDots(position, total, results) {
+    dots.replaceChildren();
+    for (let i = 0; i < total; i++) {
+      const r = results[i];
+      const cls = r ? 'dot ' + r : (i === position ? 'dot now' : 'dot');
+      dots.appendChild(el('span', cls));
+    }
+  }
+
+  function clearKeys() {
+    if (keyHandler) document.removeEventListener('keydown', keyHandler);
+    keyHandler = null;
+  }
+
+  async function load() {
+    clearKeys();
+    busy = false;
+    const {data, status: code} = await api('/round/' + kind);
+    if (code === 409 || data.state === 'complete') { window.location.replace('/'); return; }
+    if (data.state === 'empty') {
+      prompt.textContent = 'No questions yet. Ask a parent to add some.';
+      body.replaceChildren();
+      return;
+    }
+    current = data.question;
+    drawDots(data.position, data.total, data.results);
+    prompt.textContent = current.prompt;
+    show('');
+    render();
+  }
+
+  function render() {
+    clearKeys();
+    body.replaceChildren();
+    ({entry: buildEntry, choice: buildChoice, letters: buildLetters, order: buildOrder})[current.qtype]();
+  }
+
+  async function submit(value) {
+    if (busy) return;
+    busy = true;
+    show('Checking...');
+    try {
+      const {data} = await api('/round/' + kind + '/answer', {question_id: current.id, answer: value});
+      if (data.total) drawDots(data.position, data.total, data.results || []);
+      const extra = data.revealed ? ' Answer: ' + data.revealed : (data.hint ? ' Hint: ' + data.hint : (data.explanation ? ' ' + data.explanation : ''));
+      show((data.message || 'Something went wrong.') + extra, data.correct ? 'good' : 'try');
+      if (data.complete) { setTimeout(() => window.location.replace('/'), 1800); return; }
+      if (data.advance || data.round_failed) { setTimeout(load, data.revealed ? 3200 : 1400); return; }
+      busy = false;
+      if (current.qtype === 'letters' || current.qtype === 'order') render();  // clear tiles for another try
+    } catch (e) {
+      show('Could not reach Lesson Gate. Ask a parent for help.', 'try');
+      busy = false;
+    }
+  }
+
+  // ---- question widgets -------------------------------------------------
+  function buildEntry() {
+    const long = kind === 'typing';
+    const input = el(long ? 'textarea' : 'input');
+    if (long) { input.rows = 3; } else { input.type = 'text'; input.autocomplete = 'off'; }
+    if (long) liveTyping(input);
+    input.setAttribute('aria-label', 'Your answer');
+    const button = el('button', 'submit', 'Check My Work');
+    button.type = 'button';
+    button.addEventListener('click', () => submit(input.value));
+    input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !long) { e.preventDefault(); submit(input.value); } });
+    body.append(input, button);
+    input.focus();
+  }
+
+  // Typing: colour each letter as it is typed, block paste, optionally force fixing mistakes.
+  // This is display only; the server still scores the submission.
+  function liveTyping(input) {
+    const target = Array.from(current.prompt);
+    const box = el('div', 'typing-target');
+    const spans = target.map((ch) => box.appendChild(el('span', '', ch)));
+    prompt.replaceChildren(box);
+    const paint = () => {
+      const typed = Array.from(input.value);
+      spans.forEach((span, i) => {
+        span.className = i < typed.length ? (typed[i] === target[i] ? 'ok' : 'bad') : (i === typed.length ? 'cur' : '');
+      });
+    };
+    input.addEventListener('input', () => {
+      if (current.strict) {
+        const typed = Array.from(input.value);
+        let keep = 0;
+        while (keep < typed.length && typed[keep] === target[keep]) keep++;
+        if (keep < typed.length) {
+          input.value = typed.slice(0, keep).join('');
+          input.classList.add('shake');
+          setTimeout(() => input.classList.remove('shake'), 300);
+        }
+      }
+      paint();
+    });
+    ['paste', 'drop', 'contextmenu'].forEach((name) => input.addEventListener(name, (e) => e.preventDefault()));
+    paint();
+  }
+
+  function buildChoice() {
+    const grid = el('div', 'choices');
+    current.choices.forEach((text) => {
+      const b = el('button', 'choice', text);
+      b.type = 'button';
+      b.addEventListener('click', () => submit(text));
+      grid.appendChild(b);
+    });
+    body.appendChild(grid);
+  }
+
+  function buildLetters() {
+    const tiles = current.tiles.map((ch, index) => ({ch, index, used: false}));
+    const placed = [];
+    const slots = el('div', 'slots');
+    const pool = el('div', 'tiles-row');
+    const draw = () => {
+      slots.replaceChildren();
+      placed.forEach((t) => {
+        const b = el('button', 'letter placed', t.ch);
+        b.type = 'button';
+        b.addEventListener('click', () => { t.used = false; placed.splice(placed.indexOf(t), 1); draw(); });
+        slots.appendChild(b);
+      });
+      if (!placed.length) slots.appendChild(el('span', 'hintline', 'Tap the letters in order'));
+      pool.replaceChildren();
+      tiles.forEach((t) => {
+        const b = el('button', 'letter', t.ch);
+        b.type = 'button';
+        b.disabled = t.used;
+        b.addEventListener('click', () => { t.used = true; placed.push(t); draw(); });
+        pool.appendChild(b);
+      });
+    };
+    const check = el('button', 'submit', 'Check My Work');
+    check.type = 'button';
+    check.addEventListener('click', () => { if (placed.length) submit(placed.map((t) => t.ch).join('')); });
+    const row = el('div', 'row-actions');
+    if (current.can_speak) {
+      const hear = el('button', 'secondary', 'Hear the word');
+      hear.type = 'button';
+      hear.addEventListener('click', () => { new Audio('/round/' + kind + '/speak?t=' + Date.now()).play().catch(() => show('Sound is not available.', 'try')); });
+      row.appendChild(hear);
+    }
+    row.appendChild(check);
+    body.append(slots, pool, row);
+    draw();
+    keyHandler = (e) => {
+      if (busy) return;
+      if (e.key === 'Backspace' && placed.length) { placed.pop().used = false; draw(); return; }
+      if (e.key === 'Enter' && placed.length) { submit(placed.map((t) => t.ch).join('')); return; }
+      if (e.key.length === 1) {
+        const t = tiles.find((x) => !x.used && x.ch.toLowerCase() === e.key.toLowerCase());
+        if (t) { t.used = true; placed.push(t); draw(); }
+      }
+    };
+    document.addEventListener('keydown', keyHandler);
+  }
+
+  function buildOrder() {
+    const items = current.items.map((text) => ({text, used: false}));
+    const chosen = [];
+    const seq = el('div', 'slots');
+    const pool = el('div', 'tiles-row');
+    const draw = () => {
+      seq.replaceChildren();
+      chosen.forEach((t, i) => {
+        const b = el('button', 'chip placed', (i + 1) + '. ' + t.text);
+        b.type = 'button';
+        b.addEventListener('click', () => { t.used = false; chosen.splice(chosen.indexOf(t), 1); draw(); });
+        seq.appendChild(b);
+      });
+      if (!chosen.length) seq.appendChild(el('span', 'hintline', 'Tap the items in the right order'));
+      pool.replaceChildren();
+      items.forEach((t) => {
+        const b = el('button', 'chip', t.text);
+        b.type = 'button';
+        b.disabled = t.used;
+        b.addEventListener('click', () => { t.used = true; chosen.push(t); draw(); });
+        pool.appendChild(b);
+      });
+    };
+    const check = el('button', 'submit', 'Check My Work');
+    check.type = 'button';
+    check.addEventListener('click', () => { if (chosen.length === items.length) submit(chosen.map((t) => t.text)); else show('Place every item first.', 'try'); });
+    body.append(seq, pool, check);
+    draw();
+  }
+
+  load().catch(() => show('Could not reach Lesson Gate. Ask a parent for help.', 'try'));
 })();

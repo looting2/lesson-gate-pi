@@ -37,3 +37,4 @@ th,td{text-align:left;padding:8px;border-bottom:1px solid #e2e8f0}
 .switch[aria-checked=true] .track::after{transform:translateX(20px)}
 .switch:focus-visible{outline:3px solid #fbbf24;outline-offset:3px}
 .switch-row{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}
+hr{border:0;border-top:1px solid #e2e8f0;margin:14px 0}

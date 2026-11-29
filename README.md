@@ -7,6 +7,7 @@ A parent-managed learning gate for a Raspberry Pi. The Pi boots into a full-scre
 app.py            routes, scoring, database, Claude integration
 templates/        child.html, parent.html, login.html
 static/           app.css, child.css, child.js, parent.js, icons/
+questions.py      question types, validation and scoring
 scripts/          steam_host_helper.py (runs on the gaming PC), kiosk.sh, install_kiosk.sh, lesson-gate.service, hash_password.py
 tests/            pytest suite
 data/             runtime database and backups (not in Git)
@@ -30,8 +31,17 @@ Today's status and reward lock/unlock, mission questions (active / required), Cl
 
 Rewards appear only when every required mission for today is complete, the parent has not locked rewards, and at least one mission is required. Completion is checked and stored on the server; completed missions cannot be reopened by the child (a parent can reopen one).
 
-## Claude-generated questions
-Set `ANTHROPIC_API_KEY` in `.env` (server only). In Parent > Claude Questions choose a subject, describe the topic, optionally add a JPG/PNG homework photo (sent to Claude, not stored). The result is a draft; the child sees nothing until you click **Approve and publish**, which also reopens that subject's mission.
+## Missions are short rounds
+Each mission is a round of questions drawn from the approved **question bank** (default 5 questions, 4 correct to pass; both are set in Settings). Question types: type the answer, multiple choice, build the word from letter tiles (with a "Hear the word" button), and put items in order. Everything works with clicks or the keyboard.
+
+Help ladder: after a first miss the child sees the hint, after a second the explanation, and after a third the answer is shown and the round moves on. A question answered correctly on the first or second try counts toward passing; one answered only after the explanation does not. If the round isn't passed, the child gets a fresh set of questions. Progress is stored on the server, so a refresh or restart does not lose it.
+
+"Hear the word" uses `espeak-ng` on the Pi (installed by `install_pi.sh`), so the word is spoken from the server and never sent to the browser as text. Check that headphones work on the Pi.
+
+Typing: the score counts edits (a skipped letter costs one mistake, not every letter after it), ignores extra spaces, and still counts capitals and punctuation. The sentence turns green or red as he types, paste and copying the prompt are blocked in the browser, and after a miss he is told which words to check. A parent can turn on "must fix a mistake before typing on" in Settings. Browser-side blocking is a convenience, not a security control.
+
+## Claude-generated questions (homework to assignments)
+Set `ANTHROPIC_API_KEY` in `.env` (server only). In Parent > Questions choose a subject, upload up to 5 homework photos (JPG or PNG, under 5 MB each) and/or describe the topic, and pick how many questions (3 to 12). Claude writes **new** 3rd-grade questions on the same skills in mixed types, returned as structured JSON. The server validates every question and drops malformed ones; for simple arithmetic it also flags answers that look wrong. The result is a draft set you review: approve all, approve or discard single questions, or discard the set. Only approved questions are ever shown to the child. Publishing reopens that subject's mission for today. Photos are sent to Anthropic for that one request and are not saved on the Pi. You can also add questions by hand in the same tab.
 
 ## Services and websites
 Parent > Services has an on/off switch for **Play Games** and **YouTube Kids**, and lets you add websites. Each enabled website becomes a tile that opens through the gated `/site/<id>` route, so its address is never in the child page and it cannot be opened before the missions are done. Individual games and websites also have their own switches. Anything switched off disappears from the child screen and its route is blocked. Once a website opens, the child can click around inside it, so only add sites you trust; Alt+F4 closes the window and the kiosk reopens Lesson Gate.

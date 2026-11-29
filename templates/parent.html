@@ -25,7 +25,7 @@
     <button data-tab="missions" class="secondary">Missions</button>
     <button data-tab="services" class="secondary">Services</button>
     <button data-tab="games" class="secondary">Games</button>
-    <button data-tab="ai" class="secondary">Claude Questions</button>
+    <button data-tab="questions" class="secondary">Questions</button>
     <button data-tab="settings" class="secondary">Settings</button>
     <button data-tab="reports" class="secondary">Weekly Report</button>
     <button data-tab="history" class="secondary">History</button>
@@ -66,22 +66,15 @@
     </section>
 
     <section class="tab stack" id="missions" hidden>
-      <p>Choose which missions are active and required, and write today's question. Changing a question reopens that mission.</p>
+      <p>Choose which missions are active and which are required for rewards. Questions live in the Questions tab.</p>
       {% for c in configs %}
         <article class="card">
-          <h3>{{ c.kind|capitalize }}</h3>
+          <h3>{{ c.kind|capitalize }} <span class="badge">{{ counts[c.kind] }} approved questions</span></h3>
           <form action="/parent/mission/{{ c.kind }}" method="post">
             <input type="hidden" name="csrf_token" value="{{ csrf }}">
             <label>Title <input name="title" value="{{ c.title }}" maxlength="40" required></label>
             <label><input type="checkbox" name="active" value="1" {{ 'checked' if c.active }}> Active</label>
             <label><input type="checkbox" name="required" value="1" {{ 'checked' if c.required }}> Required for rewards</label>
-            <label>Question {% if c.kind == 'typing' %}(sentence to copy){% endif %}
-              <input name="prompt" value="{{ c.prompt }}" maxlength="300" required></label>
-            {% if c.kind != 'typing' %}
-              <label>Correct answer <input name="answer" value="{{ c.answer }}" maxlength="300" required></label>
-            {% endif %}
-            <label>Hint (shown after a wrong answer) <input name="hint" value="{{ c.hint }}" maxlength="300"></label>
-            <label>Explanation <input name="explanation" value="{{ c.explanation }}" maxlength="600"></label>
             <button>Save {{ c.kind }}</button>
           </form>
         </article>
@@ -150,37 +143,89 @@
       {% endfor %}
     </section>
 
-    <section class="tab stack" id="ai" hidden>
+    <section class="tab stack" id="questions" hidden>
       <article class="card">
-        <h2>Generate questions with Claude</h2>
-        <p>Claude creates a draft. Nothing appears for the child until you approve it.</p>
+        <h2>Make questions from homework with Claude</h2>
+        <p>Upload up to 5 photos or screenshots of homework (JPG or PNG). Claude writes <b>new</b> 3rd-grade questions on the same skills as a draft set for you to review. The photos are sent to Anthropic for this request and are not saved on the Pi. Nothing reaches your child until you approve it.</p>
         {% if not ai_enabled %}<p class="error">ANTHROPIC_API_KEY is not set in .env.</p>{% endif %}
-        <form action="/ai/generate" method="post" enctype="multipart/form-data">
+        <form action="/ai/homework" method="post" enctype="multipart/form-data">
           <input type="hidden" name="csrf_token" value="{{ csrf }}">
           <label>Subject
-            <select name="subject"><option value="math">Math</option><option value="spelling">Spelling</option><option value="typing">Typing</option></select></label>
-          <label>What is your child learning?
-            <textarea name="topic" required maxlength="500" placeholder="Two-digit addition with regrouping"></textarea></label>
-          <label>Optional homework photo (JPG or PNG)
-            <input type="file" name="file" accept="image/jpeg,image/png"></label>
-          <button>Generate draft</button>
+            <select name="subject">{% for k in kinds %}<option value="{{ k }}">{{ k|capitalize }}</option>{% endfor %}</select></label>
+          <label>Homework photos (optional if you add a note)
+            <input type="file" name="files" accept="image/jpeg,image/png" multiple></label>
+          <label>Note (what is he learning?)
+            <textarea name="notes" maxlength="500" placeholder="Two-digit addition with regrouping"></textarea></label>
+          <label>How many questions <input type="number" name="count" min="3" max="12" value="8"></label>
+          <button>Create draft set</button>
         </form>
       </article>
-      {% for d in drafts %}
+
+      {% for batch_id, items in batches.items() %}
         <article class="card">
-          <h3>{{ d.topic or d.subject }} <span class="badge {{ 'ok' if d.status == 'approved' }}">{{ d.status }}</span></h3>
-          <p><b>Subject:</b> {{ d.data.subject }}<br><b>Prompt:</b> {{ d.data.prompt }}<br><b>Answer:</b> {{ d.data.answer }}<br>
-             <b>Hint:</b> {{ d.data.hint }}<br><b>Explanation:</b> {{ d.data.explanation }}</p>
-          {% if d.status == 'draft' %}
+          <h3>Draft set to review <span class="badge">{{ items|length }} questions</span></h3>
+          <p>Publishing reopens today's {{ items[0].subject }} mission so your child gets the new questions.</p>
+          <div class="row">
+            <form action="/parent/batches/{{ batch_id }}/approve" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button>Approve all and publish</button></form>
+            <form action="/parent/batches/{{ batch_id }}/discard" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Discard set</button></form>
+          </div>
+          {% for d in items %}
+            <hr>
+            <p><span class="badge">{{ d.type_label }}</span> {{ d.prompt }}<br>
+              <b>Answer:</b> {{ d.answer_text }}{% if d.wrong_text %}<br><b>Wrong choices:</b> {{ d.wrong_text }}{% endif %}
+              {% if d.hint %}<br><b>Hint:</b> {{ d.hint }}{% endif %}{% if d.explanation %}<br><b>Explanation:</b> {{ d.explanation }}{% endif %}
+              {% if d.flag %}<br><span class="error">{{ d.flag }}</span>{% endif %}</p>
             <div class="row">
-              <form action="/ai/approve/{{ d.id }}" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button>Approve and publish</button></form>
-              <form action="/ai/discard/{{ d.id }}" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Discard</button></form>
+              <form action="/parent/questions/{{ d.id }}/approve" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Approve this one</button></form>
+              <form action="/parent/questions/{{ d.id }}/delete" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger">Discard</button></form>
             </div>
-          {% endif %}
+          {% endfor %}
         </article>
-      {% else %}
-        <p>No drafts yet.</p>
       {% endfor %}
+
+      <article class="card">
+        <h2>Add a question yourself</h2>
+        <form action="/parent/questions" method="post">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          <label>Subject
+            <select name="subject">{% for k in kinds %}<option value="{{ k }}">{{ k|capitalize }}</option>{% endfor %}</select></label>
+          <label>Type
+            <select name="qtype">{% for t, label in type_labels.items() %}<option value="{{ t }}">{{ label }}</option>{% endfor %}</select></label>
+          <p><small>Allowed: Math (type, choice, order), Spelling (build the word, type, choice), Typing (type).</small></p>
+          <label>Question (for Build the word, a clue like "A place where you learn"; for Typing, the sentence)
+            <input name="prompt" maxlength="300" required></label>
+          <label>Correct answer (not used for Put in order)
+            <input name="answer" maxlength="200"></label>
+          <label>Wrong choices, one per line (Multiple choice, at least 2)
+            <textarea name="wrong_choices" rows="3"></textarea></label>
+          <label>Items in the correct order, one per line (Put in order, 3 to 6)
+            <textarea name="items" rows="3"></textarea></label>
+          <label>Hint <input name="hint" maxlength="300"></label>
+          <label>Explanation <input name="explanation" maxlength="600"></label>
+          <button>Add question</button>
+        </form>
+      </article>
+
+      <article class="card">
+        <h2>Question bank</h2>
+        {% for k in kinds %}
+          <h3>{{ k|capitalize }} ({{ counts[k] }} approved)</h3>
+          {% for d in bank if d.subject == k %}
+            <p><span class="badge {{ 'ok' if d.status == 'approved' }}">{{ d.status }}</span> <span class="badge">{{ d.type_label }}</span>
+              {{ d.prompt }} <b>→</b> {{ d.answer_text }}{% if d.flag %} <span class="error">{{ d.flag }}</span>{% endif %}</p>
+            <div class="row">
+              {% if d.status == 'approved' %}
+                <form action="/parent/questions/{{ d.id }}/retire" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Retire</button></form>
+              {% else %}
+                <form action="/parent/questions/{{ d.id }}/approve" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Bring back</button></form>
+              {% endif %}
+              <form action="/parent/questions/{{ d.id }}/delete" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger">Delete</button></form>
+            </div>
+          {% else %}
+            <p>No questions yet.</p>
+          {% endfor %}
+        {% endfor %}
+      </article>
     </section>
 
     <section class="tab" id="settings" hidden>
@@ -190,6 +235,9 @@
           <input type="hidden" name="csrf_token" value="{{ csrf }}">
           <label>Child display name <input name="child_name" value="{{ s.child_name }}" maxlength="40" required></label>
           <label>Typing accuracy to pass (%) <input type="number" min="1" max="100" name="typing_accuracy" value="{{ s.typing_accuracy }}"></label>
+          <label><input type="checkbox" name="typing_strict" value="1" {{ 'checked' if s.typing_strict }}> Typing: he must fix a mistake before he can keep typing</label>
+          <label>Questions per mission <input type="number" min="1" max="10" name="round_size" value="{{ s.round_size }}"></label>
+          <label>Correct answers needed to pass <input type="number" min="1" max="10" name="round_pass" value="{{ s.round_pass }}"></label>
           <label>YouTube destination (blank uses {{ youtube_effective }})
             <input name="youtube_url" value="{{ s.youtube_url }}" maxlength="500" placeholder="https://families.youtube.com/"></label>
           <button>Save</button>

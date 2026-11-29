@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import tempfile
@@ -10,9 +11,11 @@ import pytest
 from fastapi.testclient import TestClient
 
 import app as lesson_app
+import questions as qlib
 
 SECRET_MATH = "7731"
 SECRET_SPELLING = "zebrafish"
+SAMPLE_SENTENCE = lesson_app.DEFAULT_MISSIONS["typing"][1]
 
 
 @pytest.fixture
@@ -41,19 +44,57 @@ def csrf(client):
     return re.search(r'name="csrf_token" value="([^"]+)"', page).group(1)
 
 
-def set_question(client, kind, prompt, answer):
-    r = client.post(f"/parent/mission/{kind}", data={
-        "csrf_token": csrf(client), "title": kind.title(), "prompt": prompt, "answer": answer,
-        "active": "1", "required": "1"})
-    assert r.status_code == 303
+def add_question(client, subject, prompt, answer="", qtype="entry", **extra):
+    data = {"csrf_token": csrf(client), "subject": subject, "qtype": qtype, "prompt": prompt, "answer": answer}
+    data.update(extra)
+    return client.post("/parent/questions", data=data)
+
+
+def retire_seed_questions(client):
+    """Remove the seeded demo questions so a test controls the whole bank."""
+    with lesson_app.database() as c:
+        c.execute("delete from questions where source='seed'")
+
+
+def question_row(question_id):
+    with lesson_app.database() as c:
+        row = c.execute("select * from questions where id=?", (question_id,)).fetchone()
+        return row["subject"], row["qtype"], row["prompt"], json.loads(row["payload"])
+
+
+def right_answer(kind, question_id):
+    subject, qtype, prompt, payload = question_row(question_id)
+    return qlib.solution(qtype, payload, prompt, subject)
+
+
+def post_answer(client, kind, question_id, value):
+    return client.post(f"/round/{kind}/answer", json={"question_id": question_id, "answer": value})
+
+
+def current(client, kind):
+    return client.get(f"/round/{kind}").json()
 
 
 def answer(client, kind, value):
-    return client.post(f"/answer/{kind}", json={"answer": value})
+    """Submit one answer for the current question."""
+    q = current(client, kind)["question"]
+    return post_answer(client, kind, q["id"], value)
+
+
+def solve(client, kind):
+    """Answer every question correctly until the mission completes. Returns the last reply."""
+    reply = None
+    for _ in range(30):
+        r = client.get(f"/round/{kind}")
+        if r.status_code == 409:
+            return reply
+        q = r.json()["question"]
+        reply = post_answer(client, kind, q["id"], right_answer(kind, q["id"])).json()
+        if reply["complete"]:
+            return reply
+    raise AssertionError("round never completed")
 
 
 def complete_all(client):
-    """Correct answers for the seeded default missions."""
-    sentence = lesson_app.DEFAULT_MISSIONS["typing"][1]
-    for kind, value in (("math", "63"), ("typing", sentence), ("spelling", "school")):
-        assert answer(client, kind, value).json()["ok"]
+    for kind in lesson_app.KINDS:
+        assert solve(client, kind)["complete"]

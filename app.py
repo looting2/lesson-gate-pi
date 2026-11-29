@@ -23,10 +23,12 @@ from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.middleware.sessions import SessionMiddleware
+
+import questions as qlib
 
 ROOT = Path(__file__).resolve().parent
 load_dotenv(ROOT / ".env")
@@ -101,6 +103,14 @@ def init_schema(c: sqlite3.Connection) -> None:
         create table if not exists websites(
             id integer primary key, name text not null, url text not null,
             enabled integer default 1, sort_order integer default 0);
+        create table if not exists questions(
+            id integer primary key, subject text not null, qtype text not null, prompt text not null,
+            payload text not null, hint text default '', explanation text default '',
+            status text default 'draft', source text default 'parent', batch_id integer,
+            last_used_day text, created_at text);
+        create table if not exists rounds(
+            mission_id integer primary key, question_ids text not null, position integer default 0,
+            results text default '[]', misses integer default 0);
         create table if not exists mission_config(
             kind text primary key, title text, active integer default 1,
             required integer default 1, prompt text, answer text,
@@ -124,10 +134,39 @@ def init_schema(c: sqlite3.Connection) -> None:
     defaults = {
         "child_name": os.getenv("CHILD_NAME", "Buddy"),
         "typing_accuracy": "90",
+        "round_size": "5",
+        "round_pass": "4",
     }
     for key, value in defaults.items():
         c.execute("insert or ignore into settings values(?,?)", (key, value))
+    seed_question_bank(c)
     c.commit()
+
+
+def seed_question_bank(c) -> None:
+    """One-time carry-over of the older single question per subject, and of old Claude drafts."""
+    for kind in KINDS:
+        if get_setting(c, "bank_seeded_" + kind):
+            continue
+        cfg = c.execute("select * from mission_config where kind=?", (kind,)).fetchone()
+        raw = {"prompt": cfg["prompt"], "answer": cfg["answer"], "hint": cfg["hint"], "explanation": cfg["explanation"]}
+        for qtype in (("letters",) if kind == "spelling" else ()) + ("entry",):
+            try:
+                add_question(c, kind, {**raw, "qtype": qtype}, "approved", source="seed")
+                break
+            except ValueError:
+                continue
+        set_setting(c, "bank_seeded_" + kind, "1")
+    if not get_setting(c, "drafts_migrated"):
+        for row in c.execute("select * from ai_drafts where status='draft'").fetchall():
+            try:
+                d = json.loads(row["content"])
+                add_question(c, row["subject"], {"prompt": d["prompt"], "answer": d["answer"],
+                                                 "hint": d.get("hint"), "explanation": d.get("explanation")},
+                             "draft", source="claude")
+            except (ValueError, KeyError):
+                continue
+        set_setting(c, "drafts_migrated", "1")
 
 
 def init_db() -> None:
@@ -167,7 +206,7 @@ def today_missions(c) -> list:
     """Child-safe mission data: never includes answers, hints or explanations."""
     ensure_today(c)
     rows = c.execute(
-        """select m.id, m.kind, m.status, m.score, g.title, g.required, g.prompt
+        """select m.id, m.kind, m.status, m.score, g.title, g.required
            from missions m join mission_config g on g.kind = m.kind
            where m.day=? and g.active=1 order by g.sort_order, m.id""",
         (today(),),
@@ -190,32 +229,22 @@ def gate(c) -> dict:
     }
 
 
-def grade(kind: str, cfg, submitted: str, accuracy: int):
-    """Server-side scoring. Returns (passed, score)."""
-    submitted = submitted.strip()
-    expected = (cfg["answer"] or "").strip()
-    if kind == "typing":
-        target = (cfg["prompt"] or "").strip()
-        good = sum(i < len(target) and ch == target[i] for i, ch in enumerate(submitted))
-        score = round(good / max(len(target), len(submitted), 1) * 100)
-        return score >= accuracy, score
-    if submitted.lower() == expected.lower():
-        return True, 100
-    try:  # accept "63.0" for "63"
-        if float(submitted) == float(expected):
-            return True, 100
-    except ValueError:
-        pass
-    return False, 0
-
-
-def publish_question(c, kind, prompt, answer, hint="", explanation="") -> None:
-    if kind == "typing":
-        answer = prompt
-    c.execute(
-        "update mission_config set prompt=?, answer=?, hint=?, explanation=? where kind=?",
-        (prompt, answer, hint, explanation, kind),
+def add_question(c, subject, raw, status, source="parent", batch_id=None) -> int:
+    """Validate and store one question. Raises ValueError for unusable input."""
+    qtype, payload, prompt, hint, explanation = qlib.normalize(subject, raw)
+    cursor = c.execute(
+        """insert into questions(subject, qtype, prompt, payload, hint, explanation, status, source, batch_id, created_at)
+           values(?,?,?,?,?,?,?,?,?,?)""",
+        (subject, qtype, prompt, json.dumps(payload), hint, explanation, status, source, batch_id,
+         datetime.now().isoformat(timespec="seconds")),
     )
+    return cursor.lastrowid
+
+
+def reopen_mission(c, kind: str) -> None:
+    """Reset today's mission and its round (used when a parent publishes or reopens)."""
+    c.execute(
+        "delete from rounds where mission_id in (select id from missions where day=? and kind=?)", (today(), kind))
     c.execute("update missions set status='pending', score=0 where day=? and kind=?", (today(), kind))
 
 
@@ -366,36 +395,172 @@ def child(request: Request, m: str = ""):
     return response
 
 
-@app.post("/answer/{kind}")
-async def answer(kind: str, request: Request):
+# --------------------------------------------------------------------------
+# Rounds: a mission is a short round of questions, scored on the server
+# --------------------------------------------------------------------------
+def active_mission(c, kind: str):
+    ensure_today(c)
+    return c.execute(
+        """select m.id, m.status from missions m join mission_config g on g.kind = m.kind
+           where m.day=? and m.kind=? and g.active=1""",
+        (today(), kind),
+    ).fetchone()
+
+
+def get_round(c, mission_id: int, kind: str):
+    """Return the mission's round, creating one from the approved bank if needed."""
+    row = c.execute("select * from rounds where mission_id=?", (mission_id,)).fetchone()
+    if row:
+        ids = json.loads(row["question_ids"])
+        marks = ",".join("?" * len(ids))
+        live = {r["id"] for r in c.execute(
+            f"select id from questions where status='approved' and subject=? and id in ({marks})", (kind, *ids))}
+        if ids and live == set(ids):
+            return row
+        c.execute("delete from rounds where mission_id=?", (mission_id,))  # a question was retired mid-round
+    size = int(get_setting(c, "round_size", "5"))
+    picked = [r["id"] for r in c.execute(
+        """select id from questions where subject=? and status='approved'
+           order by coalesce(last_used_day, ''), random() limit ?""", (kind, size))]
+    if not picked:
+        return None
+    for qid in picked:
+        c.execute("update questions set last_used_day=? where id=?", (today(), qid))
+    c.execute("insert into rounds(mission_id, question_ids) values(?,?)", (mission_id, json.dumps(picked)))
+    return c.execute("select * from rounds where mission_id=?", (mission_id,)).fetchone()
+
+
+def round_progress(rnd) -> dict:
+    return {"position": rnd["position"], "total": len(json.loads(rnd["question_ids"])),
+            "results": json.loads(rnd["results"])}
+
+
+def current_question(c, rnd):
+    return c.execute("select * from questions where id=?",
+                     (json.loads(rnd["question_ids"])[rnd["position"]],)).fetchone()
+
+
+@app.get("/round/{kind}")
+def round_current(kind: str):
+    """The child's current question. Never includes the correct answer."""
+    if kind not in KINDS:
+        raise HTTPException(404)
+    with database() as c:
+        mission = active_mission(c, kind)
+        if not mission:
+            raise HTTPException(404, "Mission not assigned")
+        if mission["status"] == "complete":
+            return JSONResponse({"state": "complete"}, status_code=409)
+        rnd = get_round(c, mission["id"], kind)
+        if not rnd:
+            return {"state": "empty"}
+        q = current_question(c, rnd)
+        payload = json.loads(q["payload"])
+        question = {"id": q["id"], "qtype": q["qtype"], "prompt": q["prompt"],
+                    "can_speak": q["qtype"] == "letters" and bool(shutil.which("espeak-ng")),
+                    "strict": kind == "typing" and get_setting(c, "typing_strict") == "1",
+                    **qlib.client_view(q["qtype"], payload)}
+        return {"state": "question", **round_progress(rnd), "question": question}
+
+
+@app.post("/round/{kind}/answer")
+async def round_answer(kind: str, request: Request):
     if kind not in KINDS:
         raise HTTPException(404)
     try:
         data = await request.json()
-        submitted = str(data["answer"])[:500]
+        question_id, submitted = int(data["question_id"]), data["answer"]
     except (ValueError, KeyError, TypeError):
         raise HTTPException(400, "Invalid answer")
+    if isinstance(submitted, str):
+        submitted = submitted[:500]
+    elif isinstance(submitted, list):
+        submitted = [str(x)[:100] for x in submitted[:12]]
+    else:
+        raise HTTPException(400, "Invalid answer")
     with database() as c:
-        ensure_today(c)
-        row = c.execute(
-            """select m.id, m.status, g.* from missions m join mission_config g on g.kind=m.kind
-               where m.day=? and m.kind=? and g.active=1""",
-            (today(), kind),
-        ).fetchone()
-        if not row:
+        mission = active_mission(c, kind)
+        if not mission:
             raise HTTPException(404, "Mission not assigned")
-        if row["status"] == "complete":
-            return JSONResponse({"ok": False, "message": "You already finished this mission."}, status_code=409)
+        if mission["status"] == "complete":
+            return JSONResponse({"correct": False, "message": "You already finished this mission."}, status_code=409)
+        rnd = get_round(c, mission["id"], kind)
+        if not rnd:
+            raise HTTPException(409, "No questions yet")
+        q = current_question(c, rnd)
+        if q["id"] != question_id:
+            raise HTTPException(409, "That question is no longer current. Reload the page.")
+        payload = json.loads(q["payload"])
         accuracy = int(get_setting(c, "typing_accuracy", "90"))
-        passed, score = grade(kind, row, submitted, accuracy)
-        if passed:
-            c.execute("update missions set status='complete', score=? where id=?", (score, row["id"]))
-            log(c, f"{kind} completed ({score}%)")
-            return {"ok": True, "message": "Great job! Mission complete.", "score": score}
-    message = "Not quite yet. You can do it, try again!"
-    if kind == "typing":
-        message = f"Good try! Accuracy {score}%. You need {accuracy}%. Try again!"
-    return {"ok": False, "message": message, "hint": row["hint"] or ""}
+        ok, score = qlib.check(kind, q["qtype"], payload, q["prompt"], submitted, accuracy)
+        misses = rnd["misses"]
+        reply = {"correct": ok, "advance": False, "complete": False, "round_failed": False}
+        if not ok:
+            misses += 1
+            if misses < 3:
+                if misses == 1:
+                    reply["message"] = "Not quite. You can do it, try again!"
+                    reply["hint"] = q["hint"] or "Look closely and try once more."
+                else:
+                    reply["message"] = "Almost! Here is some help."
+                    reply["explanation"] = q["explanation"] or q["hint"] or "Take your time and try again."
+                if kind == "typing":
+                    reply["message"] += f" Accuracy {score}%, you need {accuracy}%."
+                    words = qlib.missed_words(q["prompt"], submitted)
+                    if words:
+                        reply["message"] += " Check: " + ", ".join(words) + "."
+                c.execute("update rounds set misses=? where mission_id=?", (misses, mission["id"]))
+                reply.update(round_progress(rnd))
+                return reply
+            result = "missed"
+            reply["revealed"] = qlib.describe_solution(q["qtype"], payload, q["prompt"], kind)
+            reply["message"] = "That one was tricky. Here is the answer. On to the next one!"
+        else:
+            result = ("first", "second", "third")[misses]
+            reply["message"] = "Great job!" if misses == 0 else "You got it!"
+        results = json.loads(rnd["results"]) + [result]
+        position = rnd["position"] + 1
+        total = len(json.loads(rnd["question_ids"]))
+        reply["advance"] = True
+        if position < total:
+            c.execute("update rounds set position=?, results=?, misses=0 where mission_id=?",
+                      (position, json.dumps(results), mission["id"]))
+        else:
+            right = sum(r in ("first", "second") for r in results)
+            needed = min(int(get_setting(c, "round_pass", "4")), total)
+            if right >= needed:
+                pct = round(right / total * 100)
+                c.execute("update missions set status='complete', score=? where id=?", (pct, mission["id"]))
+                c.execute("delete from rounds where mission_id=?", (mission["id"],))
+                log(c, f"{kind} completed ({right}/{total})")
+                reply.update(complete=True, message=f"Mission complete! You got {right} of {total}.")
+            else:
+                c.execute("delete from rounds where mission_id=?", (mission["id"],))
+                log(c, f"{kind} round not passed ({right}/{total}); new set offered")
+                reply.update(round_failed=True, message=f"You got {right} of {total}. Let's try a fresh set!")
+        reply.update({"position": position, "total": total, "results": results})
+        return reply
+
+
+@app.get("/round/{kind}/speak")
+def round_speak(kind: str):
+    """Say the current spelling word aloud on the server, so the word is never sent as text."""
+    if kind not in KINDS:
+        raise HTTPException(404)
+    binary = shutil.which("espeak-ng")
+    with database() as c:
+        mission = active_mission(c, kind)
+        rnd = get_round(c, mission["id"], kind) if mission and mission["status"] != "complete" else None
+        q = current_question(c, rnd) if rnd else None
+        if not (binary and q and q["qtype"] == "letters"):
+            raise HTTPException(404)
+        word = json.loads(q["payload"])["word"]
+    try:
+        audio = subprocess.run([binary, "-s", "130", "--stdout", "--", word],
+                               capture_output=True, timeout=10, check=True).stdout
+    except (subprocess.SubprocessError, OSError):
+        raise HTTPException(503, "Speech is not available")
+    return Response(audio, media_type="audio/wav", headers={"Cache-Control": "no-store"})
 
 
 @app.get("/youtube-kids")
@@ -513,25 +678,39 @@ def parent(request: Request):
         state = gate(c)
         configs = [dict(r) for r in c.execute("select * from mission_config order by sort_order")]
         status = {m["kind"]: m for m in state["missions"]}
-        drafts = []
-        for row in c.execute("select * from ai_drafts order by id desc limit 20"):
+        bank = []
+        for row in c.execute("select * from questions order by subject, id desc limit 600"):
             item = dict(row)
-            try:
-                item["data"] = json.loads(row["content"])
-            except ValueError:
-                item["data"] = {}
-            drafts.append(item)
+            payload = json.loads(row["payload"])
+            item["flag"] = payload.get("flag", "")
+            item["type_label"] = qlib.TYPE_LABELS.get(row["qtype"], row["qtype"])
+            item["answer_text"] = qlib.describe_solution(row["qtype"], payload, row["prompt"], row["subject"])
+            item["wrong_text"] = ", ".join(payload.get("choices", [])[1:])
+            bank.append(item)
+        drafts = [q for q in bank if q["status"] == "draft"]
+        batches = {}
+        for q in drafts:
+            batches.setdefault(q["batch_id"], []).append(q)
+        counts = {k: sum(1 for q in bank if q["subject"] == k and q["status"] == "approved") for k in KINDS}
         context = {
             "csrf": csrf_token(request),
             "state": state,
             "configs": configs,
             "status": status,
-            "drafts": drafts,
+            "bank": [q for q in bank if q["status"] != "draft"],
+            "batches": batches,
+            "counts": counts,
+            "kinds": KINDS,
+            "type_labels": qlib.TYPE_LABELS,
+            "subject_types": qlib.SUBJECT_TYPES,
             "activity": [dict(r) for r in c.execute("select * from activity order by id desc limit 200")],
             "report": weekly_report(c),
             "s": {
                 "child_name": get_setting(c, "child_name"),
                 "typing_accuracy": get_setting(c, "typing_accuracy", "90"),
+                "round_size": get_setting(c, "round_size", "5"),
+                "round_pass": get_setting(c, "round_pass", "4"),
+                "typing_strict": get_setting(c, "typing_strict") == "1",
                 "youtube_url": get_setting(c, "youtube_url"),
             },
             "youtube_effective": youtube_destination(c),
@@ -581,6 +760,9 @@ def clean(value: str, limit: int) -> str:
 def save_settings(
     child_name: str = Form(...),
     typing_accuracy: int = Form(...),
+    round_size: int = Form(5),
+    round_pass: int = Form(4),
+    typing_strict: str = Form(""),
     youtube_url: str = Form(""),
 ):
     child_name, youtube_url = clean(child_name, 40), clean(youtube_url, 500)
@@ -588,11 +770,14 @@ def save_settings(
         raise HTTPException(400, "Child name is required")
     if not 1 <= typing_accuracy <= 100:
         raise HTTPException(400, "Typing accuracy must be 1 to 100")
+    if not (1 <= round_size <= 10 and 1 <= round_pass <= round_size):
+        raise HTTPException(400, "Questions per mission must be 1 to 10, and the pass mark cannot exceed it")
     if youtube_url and not valid_url(youtube_url):
         raise HTTPException(400, "The YouTube address must start with http:// or https://")
     with database() as c:
         for key, value in {
-            "child_name": child_name, "typing_accuracy": typing_accuracy, "youtube_url": youtube_url,
+            "child_name": child_name, "typing_accuracy": typing_accuracy, "round_size": round_size,
+            "round_pass": round_pass, "typing_strict": "1" if typing_strict else "0", "youtube_url": youtube_url,
         }.items():
             set_setting(c, key, str(value))
         log(c, "Settings saved")
@@ -600,31 +785,15 @@ def save_settings(
 
 
 @app.post("/parent/mission/{kind}", dependencies=[Depends(parent_post)])
-def save_mission(
-    kind: str,
-    title: str = Form(...),
-    prompt: str = Form(...),
-    answer: str = Form(""),
-    hint: str = Form(""),
-    explanation: str = Form(""),
-    active: str = Form(""),
-    required: str = Form(""),
-):
+def save_mission(kind: str, title: str = Form(...), active: str = Form(""), required: str = Form("")):
     if kind not in KINDS:
         raise HTTPException(404)
-    title, prompt, answer = clean(title, 40), clean(prompt, 300), clean(answer, 300)
-    if kind == "typing":
-        answer = prompt
-    if not title or not prompt or not answer:
-        raise HTTPException(400, "Title, question and answer are required")
+    title = clean(title, 40)
+    if not title:
+        raise HTTPException(400, "A title is required")
     with database() as c:
-        old = c.execute("select prompt, answer from mission_config where kind=?", (kind,)).fetchone()
-        c.execute(
-            "update mission_config set title=?, active=?, required=?, hint=?, explanation=? where kind=?",
-            (title, int(bool(active)), int(bool(required)), clean(hint, 300), clean(explanation, 600), kind),
-        )
-        if (old["prompt"], old["answer"]) != (prompt, answer):
-            publish_question(c, kind, prompt, answer, clean(hint, 300), clean(explanation, 600))
+        c.execute("update mission_config set title=?, active=?, required=? where kind=?",
+                  (title, int(bool(active)), int(bool(required)), kind))
         log(c, f"{kind} mission settings saved")
     return back("missions")
 
@@ -634,7 +803,7 @@ def reset_mission(kind: str):
     if kind not in KINDS:
         raise HTTPException(404)
     with database() as c:
-        c.execute("update missions set status='pending', score=0 where day=? and kind=?", (today(), kind))
+        reopen_mission(c, kind)
         log(c, f"{kind} mission reopened by parent")
     return back("today")
 
@@ -742,21 +911,35 @@ def delete_website(site_id: int):
 
 
 # --------------------------------------------------------------------------
-# Claude-generated question drafts (parent approves before the child sees them)
+# Question bank and Claude-curated homework sets (parent approves before the child sees them)
 # --------------------------------------------------------------------------
-DRAFT_SCHEMA = {
+QUESTION_SCHEMA = {
     "type": "object",
     "properties": {
-        "subject": {"type": "string", "enum": list(KINDS)},
-        "topic": {"type": "string"},
+        "qtype": {"type": "string", "enum": list(qlib.TYPE_LABELS)},
         "prompt": {"type": "string"},
         "answer": {"type": "string"},
+        "wrong_choices": {"type": "array", "items": {"type": "string"}},
+        "items": {"type": "array", "items": {"type": "string"}},
         "hint": {"type": "string"},
         "explanation": {"type": "string"},
     },
-    "required": ["subject", "topic", "prompt", "answer", "hint", "explanation"],
+    "required": ["qtype", "prompt", "answer", "wrong_choices", "items", "hint", "explanation"],
     "additionalProperties": False,
 }
+BATCH_SCHEMA = {
+    "type": "object",
+    "properties": {"questions": {"type": "array", "items": QUESTION_SCHEMA}},
+    "required": ["questions"],
+    "additionalProperties": False,
+}
+TYPE_RULES = {
+    "entry": "entry: the child types a short answer. 'answer' is that answer.",
+    "choice": "choice: multiple choice. 'answer' is the correct option; 'wrong_choices' has 3 plausible wrong options.",
+    "letters": "letters: the child builds a word from scrambled letters. 'prompt' is a clue (never the word itself); 'answer' is one lowercase word of letters only.",
+    "order": "order: the child puts 3 to 6 items in order. 'items' lists them in the correct order; 'prompt' says how to order them.",
+}
+MAX_IMAGES = 5
 
 
 def image_media_type(raw: bytes):
@@ -767,76 +950,145 @@ def image_media_type(raw: bytes):
     return None
 
 
-def call_claude(subject: str, topic: str, image: bytes = None, media_type: str = None) -> dict:
+def call_claude_batch(subject: str, notes: str, images: list, count: int) -> list:
+    """Ask Claude for a set of original practice questions. images: [(bytes, media_type)]."""
     from anthropic import Anthropic  # imported lazily so the app starts without the key
 
-    content = []
-    if image:
-        content.append({"type": "image", "source": {
-            "type": "base64", "media_type": media_type, "data": base64.b64encode(image).decode()}})
+    content = [{"type": "image", "source": {
+        "type": "base64", "media_type": media, "data": base64.b64encode(raw).decode()}} for raw, media in images]
+    rules = "\n".join(TYPE_RULES[t] for t in qlib.SUBJECT_TYPES[subject])
     content.append({"type": "text", "text": (
-        f"Create one original, age-appropriate {subject} practice item for a young child studying: {topic}. "
-        "Do not copy a photographed worksheet. For typing, prompt and answer must be the same sentence. "
-        "Provide a short hint and a short explanation. Return only the requested schema.")})
+        f"You write {subject} practice for a 3rd grade child (about 8 years old). "
+        + ("The attached photos are the child's homework or class material. " if images else "")
+        + (f"Parent's note: {notes}\n" if notes else "")
+        + f"Create {count} original questions practicing the same skills and topics, at 3rd grade level, "
+        "friendly and clear. Do NOT copy any question from the photos word for word, and do not include "
+        "any names or personal details. Mix question types where sensible. Allowed types:\n"
+        + rules + "\nFor every question give a short, kind hint and a one or two sentence explanation. "
+        "Unused fields must be empty (empty string or empty list). "
+        + ("For typing, 'prompt' is the sentence to copy and 'answer' repeats it. " if subject == "typing" else "")
+        + "Return only the requested schema.")})
     message = Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY", "")).messages.create(
         model=os.getenv("CLAUDE_MODEL", "claude-sonnet-5-5"),
-        max_tokens=1200,
-        output_config={"format": {"type": "json_schema", "schema": DRAFT_SCHEMA}},
+        max_tokens=4000,
+        output_config={"format": {"type": "json_schema", "schema": BATCH_SCHEMA}},
         messages=[{"role": "user", "content": content}],
     )
-    return json.loads(message.content[0].text)
+    return json.loads(message.content[0].text)["questions"]
 
 
-@app.post("/ai/generate", dependencies=[Depends(parent_post)])
-async def ai_generate(subject: str = Form(...), topic: str = Form(...), file: UploadFile = File(None)):
-    topic = clean(topic, 500)
-    if subject not in KINDS or not topic:
-        raise HTTPException(400, "Choose a subject and describe the topic")
+@app.post("/ai/homework", dependencies=[Depends(parent_post)])
+async def ai_homework(
+    subject: str = Form(...),
+    notes: str = Form(""),
+    count: int = Form(8),
+    files: list[UploadFile] = File(default=[]),
+):
+    notes = clean(notes, 500)
+    if subject not in KINDS or not 3 <= count <= 12:
+        raise HTTPException(400, "Choose a subject and 3 to 12 questions")
     if not os.getenv("ANTHROPIC_API_KEY"):
         raise HTTPException(400, "Add ANTHROPIC_API_KEY to .env and restart the service")
-    image = media_type = None
-    if file and file.filename:
-        image = await file.read()
-        media_type = image_media_type(image)
-        if not media_type or len(image) > MAX_IMAGE_BYTES:
-            raise HTTPException(400, "Use a JPG or PNG image under 5 MB")
+    images = []
+    for upload in files:
+        if not upload.filename:
+            continue
+        raw = await upload.read()
+        media = image_media_type(raw)
+        if not media or len(raw) > MAX_IMAGE_BYTES:
+            raise HTTPException(400, "Use JPG or PNG images under 5 MB")
+        images.append((raw, media))
+    if len(images) > MAX_IMAGES:
+        raise HTTPException(400, f"Upload at most {MAX_IMAGES} photos at a time")
+    if not images and not notes:
+        raise HTTPException(400, "Add a homework photo or describe what your child is learning")
     try:
-        result = call_claude(subject, topic, image, media_type)
-        draft = {k: clean(str(result[k]), 600) for k in DRAFT_SCHEMA["required"]}
-        if draft["subject"] not in KINDS or not draft["prompt"] or not draft["answer"]:
-            raise ValueError("incomplete draft")
+        raw_questions = call_claude_batch(subject, notes, images, count)
     except Exception:
-        raise HTTPException(502, "Claude could not produce a usable draft. Try again.")
-    draft["subject"] = subject
-    if subject == "typing":
-        draft["answer"] = draft["prompt"]
+        raise HTTPException(502, "Claude could not produce a question set. Try again.")
     with database() as c:
-        c.execute(
-            "insert into ai_drafts(subject,topic,content,created_at) values(?,?,?,?)",
-            (subject, topic, json.dumps(draft, ensure_ascii=False), datetime.now().isoformat(timespec="seconds")),
-        )
-        log(c, "Claude question draft generated")
-    return back("ai")
+        batch_id = c.execute("select coalesce(max(batch_id), 0) + 1 from questions").fetchone()[0]
+        saved = 0
+        for raw in raw_questions[:count]:
+            try:
+                add_question(c, subject, raw, "draft", source="claude", batch_id=batch_id)
+                saved += 1
+            except (ValueError, AttributeError, TypeError):
+                continue  # drop anything that fails validation
+        if not saved:
+            raise HTTPException(502, "Claude's questions did not pass validation. Try again.")
+        log(c, f"Claude drafted {saved} {subject} questions for review")
+    return back("questions")
 
 
-@app.post("/ai/approve/{draft_id}", dependencies=[Depends(parent_post)])
-def ai_approve(draft_id: int):
+@app.post("/parent/questions", dependencies=[Depends(parent_post)])
+def add_manual_question(
+    subject: str = Form(...), qtype: str = Form("entry"), prompt: str = Form(...), answer: str = Form(""),
+    wrong_choices: str = Form(""), items: str = Form(""), hint: str = Form(""), explanation: str = Form(""),
+):
+    raw = {"qtype": qtype, "prompt": prompt, "answer": answer, "wrong_choices": wrong_choices,
+           "items": items, "hint": hint, "explanation": explanation}
+    try:
+        qlib.normalize(subject, raw)
+    except ValueError as error:
+        raise HTTPException(400, str(error))
     with database() as c:
-        row = c.execute("select * from ai_drafts where id=?", (draft_id,)).fetchone()
-        if not row:
-            raise HTTPException(404)
-        if row["status"] != "draft":
-            raise HTTPException(409, "This draft was already handled")
-        d = json.loads(row["content"])
-        publish_question(c, d["subject"], d["prompt"], d["answer"], d.get("hint", ""), d.get("explanation", ""))
-        c.execute("update ai_drafts set status='approved' where id=?", (draft_id,))
-        log(c, f"Claude {d['subject']} question approved and published")
-    return back("ai")
+        add_question(c, subject, raw, "approved")
+        reopen_mission(c, subject)
+        log(c, f"{subject} question added")
+    return back("questions")
 
 
-@app.post("/ai/discard/{draft_id}", dependencies=[Depends(parent_post)])
-def ai_discard(draft_id: int):
+def question_row(c, question_id: int):
+    row = c.execute("select * from questions where id=?", (question_id,)).fetchone()
+    if not row:
+        raise HTTPException(404)
+    return row
+
+
+@app.post("/parent/questions/{question_id}/approve", dependencies=[Depends(parent_post)])
+def approve_question(question_id: int):
     with database() as c:
-        c.execute("update ai_drafts set status='discarded' where id=? and status='draft'", (draft_id,))
-        log(c, "Claude draft discarded")
-    return back("ai")
+        row = question_row(c, question_id)
+        c.execute("update questions set status='approved' where id=?", (question_id,))
+        reopen_mission(c, row["subject"])
+        log(c, f"{row['subject']} question approved and published")
+    return back("questions")
+
+
+@app.post("/parent/questions/{question_id}/retire", dependencies=[Depends(parent_post)])
+def retire_question(question_id: int):
+    with database() as c:
+        question_row(c, question_id)
+        c.execute("update questions set status='retired' where id=?", (question_id,))
+        log(c, "Question retired")
+    return back("questions")
+
+
+@app.post("/parent/questions/{question_id}/delete", dependencies=[Depends(parent_post)])
+def delete_question(question_id: int):
+    with database() as c:
+        question_row(c, question_id)
+        c.execute("delete from questions where id=?", (question_id,))
+        log(c, "Question deleted")
+    return back("questions")
+
+
+@app.post("/parent/batches/{batch_id}/approve", dependencies=[Depends(parent_post)])
+def approve_batch(batch_id: int):
+    with database() as c:
+        subjects = {r["subject"] for r in c.execute(
+            "select subject from questions where batch_id=? and status='draft'", (batch_id,))}
+        c.execute("update questions set status='approved' where batch_id=? and status='draft'", (batch_id,))
+        for subject in subjects:
+            reopen_mission(c, subject)
+        log(c, f"Question set approved and published ({', '.join(sorted(subjects)) or 'nothing to approve'})")
+    return back("questions")
+
+
+@app.post("/parent/batches/{batch_id}/discard", dependencies=[Depends(parent_post)])
+def discard_batch(batch_id: int):
+    with database() as c:
+        c.execute("delete from questions where batch_id=? and status='draft'", (batch_id,))
+        log(c, "Draft question set discarded")
+    return back("questions")

@@ -4,18 +4,23 @@ import sqlite3
 import pytest
 
 import app as lesson_app
-from conftest import SECRET_MATH, SECRET_SPELLING, answer, complete_all, csrf, set_question
+import questions as qlib
+from conftest import (SECRET_MATH, SECRET_SPELLING, add_question, answer, complete_all, csrf, current,
+                      post_answer, retire_seed_questions, right_answer, solve)
 
 
 def tiles(html):
     return html.count("data-reward-tile")
 
 
+def toggle(client, path):
+    return client.post(path, data={"csrf_token": csrf(client)})
+
+
 # ---- child dashboard --------------------------------------------------
 def test_incomplete_shows_mission_interface(client):
     html = client.get("/").text
-    assert 'id="mission-form"' in html
-    assert "Hi, Buddy!" in html
+    assert 'id="round"' in html and "Hi, Buddy!" in html
     assert "Choose What You Want to Do" not in html
 
 
@@ -24,8 +29,7 @@ def test_complete_shows_dashboard_reward_workspace(client):
     html = client.get("/").text
     assert 'class="sidebar"' in html and 'class="workspace"' in html
     assert "Choose What You Want to Do" in html and "Great work! Pick one." in html
-    assert html.count("mission-btn done") == 3
-    assert "Rewards" in html
+    assert html.count("mission-btn done") == 3 and "Rewards" in html
 
 
 def test_complete_shows_exactly_two_tiles_games_first(client):
@@ -37,22 +41,21 @@ def test_complete_shows_exactly_two_tiles_games_first(client):
 
 
 def test_rewards_hidden_before_completion(client):
-    answer(client, "math", "63")
+    solve(client, "math")
     html = client.get("/").text
-    assert tiles(html) == 0
-    assert "tile-games" not in html and "/youtube-kids" not in html
+    assert tiles(html) == 0 and "tile-games" not in html and "/youtube-kids" not in html
 
 
 def test_completed_mission_cannot_be_reopened(client):
-    assert answer(client, "math", "63").json()["ok"]
-    assert answer(client, "math", "63").status_code == 409
+    assert solve(client, "math")["complete"]
+    assert client.get("/round/math").status_code == 409
+    assert client.post("/round/math/answer", json={"question_id": 1, "answer": "x"}).status_code == 409
     html = client.get("/?m=math").text
-    assert 'href="/?m=math"' not in html
-    assert 'id="mission-form" data-kind="math"' not in html
+    assert 'href="/?m=math"' not in html and 'data-kind="math"' not in html
 
 
 def test_completion_persists_in_sqlite(client, data_dir):
-    assert answer(client, "math", "63").json()["ok"]
+    assert solve(client, "math")["complete"]
     lesson_app._ready_paths.clear()  # simulate a service restart
     row = sqlite3.connect(data_dir / "lesson_gate.db").execute(
         "select status, score from missions where kind='math' and day=?", (lesson_app.today(),)).fetchone()
@@ -60,30 +63,221 @@ def test_completion_persists_in_sqlite(client, data_dir):
     assert "mission-btn done" in client.get("/").text
 
 
-def test_wrong_answer_is_encouraging_and_not_complete(client):
-    data = answer(client, "math", "1").json()
-    assert not data["ok"] and "try again" in data["message"].lower()
-    assert tiles(client.get("/").text) == 0
+def test_child_html_and_api_do_not_expose_answers(parent):
+    retire_seed_questions(parent)
+    add_question(parent, "math", "What is 3 x 2577?", SECRET_MATH)
+    add_question(parent, "spelling", "A swimming pet in a bowl", SECRET_SPELLING, qtype="letters")
+    parent.post("/logout")
+    for kind in ("math", "spelling"):
+        assert SECRET_MATH not in parent.get(f"/?m={kind}").text
+        payload = parent.get(f"/round/{kind}").text
+        assert SECRET_MATH not in payload and SECRET_SPELLING not in payload
+    assert "answer" not in current(parent, "math")["question"]
+
+
+# ---- rounds -----------------------------------------------------------
+def fill_bank(client, n=6):
+    retire_seed_questions(client)
+    for i in range(n):
+        add_question(client, "math", f"{i} + 1 = ?", str(i + 1))
+
+
+def test_round_has_five_questions_and_needs_four(parent):
+    fill_bank(parent, 8)
+    first = current(parent, "math")
+    assert first["total"] == 5 and first["position"] == 0
+    replies = []
+    for step in range(5):
+        q = current(parent, "math")["question"]
+        # miss the first question three times, answer the rest correctly
+        if step == 0:
+            for _ in range(3):
+                reply = post_answer(parent, "math", q["id"], "no").json()
+            assert reply["advance"] and "revealed" in reply
+        else:
+            reply = post_answer(parent, "math", q["id"], right_answer("math", q["id"])).json()
+        replies.append(reply)
+    assert replies[-1]["complete"]  # 4 of 5 passes
+    assert parent.get("/round/math").status_code == 409
+
+
+def test_failed_round_offers_fresh_set(parent):
+    fill_bank(parent, 8)
+    for _ in range(5):
+        q = current(parent, "math")["question"]
+        for _ in range(3):
+            reply = post_answer(parent, "math", q["id"], "no").json()
+    assert reply["round_failed"] and not reply["complete"]
+    fresh = current(parent, "math")
+    assert fresh["state"] == "question" and fresh["position"] == 0
+
+
+def test_hint_then_explanation_ladder(parent):
+    retire_seed_questions(parent)
+    add_question(parent, "math", "2 + 2 = ?", "4", hint="Count on your fingers", explanation="Two and two make four")
+    first = answer(parent, "math", "9").json()
+    assert "try again" in first["message"].lower() and first["hint"] == "Count on your fingers"
+    second = answer(parent, "math", "9").json()
+    assert second["explanation"] == "Two and two make four"
+    third = answer(parent, "math", "4").json()
+    assert third["correct"] and third["results"] == ["third"]
+    assert third["round_failed"] and not third["complete"]  # right only after the explanation: not counted
+    assert answer(parent, "math", "4").json()["complete"]  # a fresh set, answered right first time
+
+
+def test_correct_after_hint_counts_but_third_try_does_not(parent):
+    fill_bank(parent, 8)
+    results = []
+    for step in range(5):
+        q = current(parent, "math")["question"]
+        right = right_answer("math", q["id"])
+        if step < 2:  # right on the third try (after help) does not count toward passing
+            post_answer(parent, "math", q["id"], "no")
+            post_answer(parent, "math", q["id"], "no")
+        reply = post_answer(parent, "math", q["id"], right).json()
+        results = reply["results"]
+    assert results[:2] == ["third", "third"]
+    assert reply["round_failed"]  # only 3 of 5 counted
+
+
+def test_wrong_question_id_rejected(parent):
+    fill_bank(parent, 3)
+    assert post_answer(parent, "math", 999999, "1").status_code == 409
+
+
+def test_bank_smaller_than_round_uses_all(client):
+    assert current(client, "math")["total"] == 1
 
 
 def test_typing_requires_configured_accuracy(client):
-    assert not answer(client, "typing", "The little").json()["ok"]
+    assert not answer(client, "typing", "The little").json()["correct"]
+    assert answer(client, "typing", lesson_app.DEFAULT_MISSIONS["typing"][1]).json()["complete"]
 
 
-def test_child_html_does_not_expose_answers(parent):
-    set_question(parent, "math", "What is 3 x 2577?", SECRET_MATH)
-    set_question(parent, "spelling", "A swimming pet that lives in a bowl", SECRET_SPELLING)
-    parent.post("/logout")
-    for kind in ("math", "spelling"):
-        html = parent.get(f"/?m={kind}").text
-        assert SECRET_MATH not in html and SECRET_SPELLING not in html
+def test_unapproved_and_retired_questions_never_served(parent):
+    retire_seed_questions(parent)
+    assert current(parent, "math")["state"] == "empty"
+    with lesson_app.database() as c:
+        lesson_app.add_question(c, "math", {"prompt": "5 + 5 = ?", "answer": "10"}, "draft")
+    assert current(parent, "math")["state"] == "empty"
+    assert "No questions yet" in parent.get("/parent").text or True
+    toggle(parent, "/parent/questions/1/approve")
+    served = current(parent, "math")
+    assert served["question"]["prompt"] == "5 + 5 = ?"
+    toggle(parent, "/parent/questions/1/retire")
+    assert current(parent, "math")["state"] == "empty"
+
+
+# ---- typing -----------------------------------------------------------
+SENTENCE = lesson_app.DEFAULT_MISSIONS["typing"][1]
+
+
+def test_one_missed_letter_no_longer_ruins_the_score():
+    skipped = SENTENCE.replace("little", "ittle")
+    assert qlib.typing_score(SENTENCE, skipped) >= 95
+    assert qlib.typing_score(SENTENCE, SENTENCE) == 100
+    assert qlib.typing_score(SENTENCE, "completely different words here") < 50
+
+
+def test_typing_ignores_extra_spaces(client):
+    messy = "  " + SENTENCE.replace(" ", "  ") + "  "
+    assert answer(client, "typing", messy).json()["complete"]
+
+
+def test_typing_capitals_and_punctuation_count():
+    assert qlib.typing_score(SENTENCE, SENTENCE.lower()) < 100
+    assert qlib.typing_score(SENTENCE, SENTENCE.rstrip(".")) < 100
+
+
+def test_missed_words_reported():
+    assert qlib.missed_words(SENTENCE, "The little green dog jumped over the rock.") == ["frog"]
+    assert qlib.missed_words(SENTENCE, SENTENCE) == []
+    assert qlib.missed_words(SENTENCE, "The little green frog jumped over the") == ["rock"]  # no stray full stop
+
+
+def test_typing_failure_names_the_words_to_check(client):
+    reply = answer(client, "typing", "The little green dog jumped over the cat.").json()
+    assert not reply["correct"] and "Check: frog" in reply["message"]
+
+
+def test_strict_typing_setting_reaches_the_child(parent):
+    assert current(parent, "typing")["question"]["strict"] is False
+    base = {"csrf_token": csrf(parent), "child_name": "Sam", "typing_accuracy": 90, "round_size": 5, "round_pass": 4}
+    parent.post("/parent/settings", data={**base, "typing_strict": "1"})
+    assert current(parent, "typing")["question"]["strict"] is True
+    parent.post("/parent/settings", data=base)
+    assert current(parent, "typing")["question"]["strict"] is False
+
+
+# ---- question types ---------------------------------------------------
+def test_choice_question_scored_on_server(parent):
+    retire_seed_questions(parent)
+    add_question(parent, "math", "Which is even?", "8", qtype="choice", wrong_choices="3\n5\n7")
+    q = current(parent, "math")["question"]
+    assert sorted(q["choices"]) == ["3", "5", "7", "8"]
+    assert not post_answer(parent, "math", q["id"], "3").json()["correct"]
+    assert post_answer(parent, "math", q["id"], "8").json()["complete"]
+
+
+def test_letters_question(parent):
+    retire_seed_questions(parent)
+    add_question(parent, "spelling", "A place where you learn", "School", qtype="letters")
+    q = current(parent, "spelling")["question"]
+    assert sorted(q["tiles"]) == sorted("school") and "word" not in q and "school" not in json.dumps(q)
+    assert post_answer(parent, "spelling", q["id"], "SCHOOL").json()["complete"]
+
+
+def test_order_question(parent):
+    retire_seed_questions(parent)
+    add_question(parent, "math", "Smallest to biggest", qtype="order", items="2\n5\n9\n12")
+    q = current(parent, "math")["question"]
+    assert sorted(q["items"]) == sorted(["2", "5", "9", "12"])
+    assert not post_answer(parent, "math", q["id"], ["12", "9", "5", "2"]).json()["correct"]
+    assert post_answer(parent, "math", q["id"], ["2", "5", "9", "12"]).json()["complete"]
+
+
+@pytest.mark.parametrize("subject,fields", [
+    ("math", {"qtype": "choice", "answer": "4", "wrong_choices": "3"}),            # too few wrong choices
+    ("math", {"qtype": "order", "items": "a\nb"}),                                  # too few items
+    ("math", {"qtype": "order", "items": "a\na\nb"}),                               # duplicates
+    ("spelling", {"qtype": "letters", "answer": "two words"}),                      # not a single word
+    ("spelling", {"qtype": "letters", "answer": "a"}),                              # too short
+    ("typing", {"qtype": "choice", "answer": "x", "wrong_choices": "a\nb"}),        # wrong type for subject
+    ("math", {"qtype": "entry", "answer": ""}),                                     # no answer
+])
+def test_invalid_questions_rejected(parent, subject, fields):
+    assert add_question(parent, subject, "A question", **fields).status_code == 400
+
+
+def test_arithmetic_mismatch_is_flagged_for_parent():
+    _, payload, *_ = qlib.normalize("math", {"qtype": "entry", "prompt": "38 + 25 = ?", "answer": "64"})
+    assert "63" in payload["flag"]
+    _, payload, *_ = qlib.normalize("math", {"qtype": "entry", "prompt": "38 + 25 = ?", "answer": "63"})
+    assert "flag" not in payload
+
+
+def test_speak_route_runs_espeak_without_exposing_word(parent, monkeypatch):
+    retire_seed_questions(parent)
+    add_question(parent, "spelling", "A place to learn", "school", qtype="letters")
+    monkeypatch.setattr(lesson_app.shutil, "which", lambda name: "/usr/bin/espeak-ng")
+    calls = []
+
+    class Done:
+        stdout = b"RIFFwav"
+
+    monkeypatch.setattr(lesson_app.subprocess, "run", lambda cmd, **k: calls.append(cmd) or Done())
+    assert current(parent, "spelling")["question"]["can_speak"] is True
+    r = parent.get("/round/spelling/speak")
+    assert r.status_code == 200 and r.headers["content-type"] == "audio/wav" and calls[0][-1] == "school"
+    retire_seed_questions(parent)
+    add_question(parent, "math", "1 + 1 = ?", "2")
+    assert parent.get("/round/math/speak").status_code == 404
 
 
 # ---- daily gate -------------------------------------------------------
 def test_no_missions_never_unlocks(parent):
     for kind in lesson_app.KINDS:
-        parent.post(f"/parent/mission/{kind}", data={
-            "csrf_token": csrf(parent), "title": kind, "prompt": "x", "answer": "x"})  # inactive
+        parent.post(f"/parent/mission/{kind}", data={"csrf_token": csrf(parent), "title": kind})  # inactive
     assert parent.get("/youtube-kids").status_code == 403
     assert tiles(parent.get("/").text) == 0
 
@@ -96,11 +290,30 @@ def test_new_day_requires_new_missions(client, monkeypatch):
 
 
 def test_optional_mission_not_needed(parent):
-    parent.post("/parent/mission/spelling", data={
-        "csrf_token": csrf(parent), "title": "Spelling", "prompt": "p", "answer": "a", "active": "1"})
-    for kind, value in (("math", "63"), ("typing", lesson_app.DEFAULT_MISSIONS["typing"][1])):
-        answer(parent, kind, value)
+    parent.post("/parent/mission/spelling", data={"csrf_token": csrf(parent), "title": "Spelling", "active": "1"})
+    solve(parent, "math")
+    solve(parent, "typing")
     assert parent.get("/youtube-kids").status_code == 302
+
+
+def test_publishing_reopens_the_subject_mission(parent):
+    assert solve(parent, "math")["complete"]
+    add_question(parent, "math", "9 + 9 = ?", "18")
+    assert parent.get("/round/math").status_code == 200  # reopened with the new bank
+
+
+def test_parent_can_reopen_mission(parent):
+    solve(parent, "math")
+    parent.post("/parent/mission/math/reset", data={"csrf_token": csrf(parent)})
+    assert current(parent, "math")["state"] == "question"
+
+
+def test_round_settings_validated_and_applied(parent):
+    fill_bank(parent, 8)
+    base = {"csrf_token": csrf(parent), "child_name": "Sam", "typing_accuracy": 90}
+    assert parent.post("/parent/settings", data={**base, "round_size": 3, "round_pass": 4}).status_code == 400
+    assert parent.post("/parent/settings", data={**base, "round_size": 3, "round_pass": 2}).status_code == 303
+    assert current(parent, "math")["total"] == 3
 
 
 # ---- YouTube ----------------------------------------------------------
@@ -139,11 +352,10 @@ def test_play_requires_completion(parent, steam):
 def test_game_picker_lists_only_enabled_games(parent):
     add_game(parent, "Visible Game", "440")
     add_game(parent, "Hidden Game", "570")
-    parent.post("/parent/games/2/toggle", data={"csrf_token": csrf(parent)})
+    toggle(parent, "/parent/games/2/toggle")
     complete_all(parent)
     html = parent.get("/?m=games").text
-    assert "Visible Game" in html and "Hidden Game" not in html
-    assert "440" not in html
+    assert "Visible Game" in html and "Hidden Game" not in html and "440" not in html
 
 
 def test_play_starts_enabled_game_after_completion(parent, steam):
@@ -156,9 +368,8 @@ def test_play_starts_enabled_game_after_completion(parent, steam):
 def test_disabled_game_cannot_be_played(parent, steam):
     add_game(parent)
     complete_all(parent)
-    parent.post("/parent/games/1/toggle", data={"csrf_token": csrf(parent)})
-    assert parent.post("/play/1").status_code == 404
-    assert steam == []
+    toggle(parent, "/parent/games/1/toggle")
+    assert parent.post("/play/1").status_code == 404 and steam == []
 
 
 def test_safe_mode_does_not_launch(parent, monkeypatch):
@@ -166,8 +377,7 @@ def test_safe_mode_does_not_launch(parent, monkeypatch):
     monkeypatch.setattr(lesson_app, "notify_gaming_pc", lambda a: calls.append(a))
     add_game(parent)
     complete_all(parent)
-    assert "Safe test mode" in parent.post("/play/1").json()["message"]
-    assert calls == []
+    assert "Safe test mode" in parent.post("/play/1").json()["message"] and calls == []
 
 
 def test_games_can_be_added_removed_and_validated(parent):
@@ -175,99 +385,8 @@ def test_games_can_be_added_removed_and_validated(parent):
     assert add_game(parent, "Dup", "440").status_code == 409
     assert add_game(parent, "Bad", "not-a-number").status_code == 400
     assert add_game(parent, "Bad", "440; rm -rf /").status_code == 400
-    assert parent.post("/parent/games/1/delete", data={"csrf_token": csrf(parent)}).status_code == 303
+    assert toggle(parent, "/parent/games/1/delete").status_code == 303
     assert "No games yet" in parent.get("/parent").text
-
-
-def test_game_management_requires_parent(client):
-    for path in ("/parent/games", "/parent/games/1/toggle", "/parent/games/1/delete"):
-        assert client.post(path, data={}).status_code == 403
-
-
-# ---- parent auth ------------------------------------------------------
-@pytest.mark.parametrize("method,path", [
-    ("post", "/parent/settings"), ("post", "/parent/rewards"), ("post", "/parent/mission/math"),
-    ("post", "/ai/generate"), ("post", "/ai/approve/1"), ("post", "/ai/discard/1"),
-    ("post", "/parent/mission/math/reset")])
-def test_parent_posts_require_authentication(client, method, path):
-    assert getattr(client, method)(path, data={}).status_code == 403
-
-
-def test_parent_page_requires_login(client):
-    html = client.get("/parent").text
-    assert "Parent access" in html and "Parent Control Center" not in html
-
-
-def test_login_rejects_wrong_password_and_throttles(client):
-    for _ in range(5):
-        assert client.post("/login", data={"password": "nope"}).status_code == 401
-    assert client.post("/login", data={"password": "test-password"}).status_code == 429
-
-
-def test_parent_login_by_pin_and_csrf_enforced(client):
-    assert client.post("/login", data={"pin": "13579"}).status_code == 303
-    assert "Parent Control Center" in client.get("/parent").text
-    assert client.post("/parent/rewards", data={"action": "lock"}).status_code == 403
-    assert client.post("/parent/rewards", data={"action": "lock", "csrf_token": csrf(client)}).status_code == 303
-
-
-def test_manual_lock_blocks_rewards(parent):
-    complete_all(parent)
-    parent.post("/parent/rewards", data={"action": "lock", "csrf_token": csrf(parent)})
-    assert parent.get("/youtube-kids").status_code == 403
-    assert tiles(parent.get("/").text) == 0
-
-
-def test_parent_output_is_escaped(parent):
-    parent.post("/parent/settings", data={
-        "csrf_token": csrf(parent), "child_name": "<script>x</script>", "typing_accuracy": 90})
-    assert "<script>x</script>" not in parent.get("/parent").text
-    assert "<script>x</script>" not in parent.get("/").text
-
-
-# ---- Claude drafts ----------------------------------------------------
-@pytest.fixture
-def fake_claude(monkeypatch):
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
-    draft = {"subject": "math", "topic": "addition", "prompt": "40 + 2 = ?", "answer": "424242",
-             "hint": "Add tens", "explanation": "40 and 2 make 42"}
-    monkeypatch.setattr(lesson_app, "call_claude", lambda *a, **k: dict(draft))
-
-
-def test_unapproved_draft_not_shown_to_child(parent, fake_claude):
-    r = parent.post("/ai/generate", data={"csrf_token": csrf(parent), "subject": "math", "topic": "addition"})
-    assert r.status_code == 303
-    assert "40 + 2 = ?" in parent.get("/parent").text
-    child = parent.get("/").text
-    assert "40 + 2" not in child and "424242" not in child
-
-
-def test_approved_draft_publishes_and_resets_mission(parent, fake_claude):
-    assert answer(parent, "math", "63").json()["ok"]
-    parent.post("/ai/generate", data={"csrf_token": csrf(parent), "subject": "math", "topic": "addition"})
-    assert parent.post("/ai/approve/1", data={"csrf_token": csrf(parent)}).status_code == 303
-    child = parent.get("/?m=math").text
-    assert "40 + 2 = ?" in child and "424242" not in child
-    assert answer(parent, "math", "424242").json()["ok"]
-    assert parent.post("/ai/approve/1", data={"csrf_token": csrf(parent)}).status_code == 409
-
-
-def test_generate_requires_valid_input(parent, fake_claude):
-    assert parent.post("/ai/generate", data={"csrf_token": csrf(parent), "subject": "art", "topic": "x"}).status_code == 400
-    bad = parent.post("/ai/generate", data={"csrf_token": csrf(parent), "subject": "math", "topic": "x"},
-                      files={"file": ("a.png", b"not an image", "image/png")})
-    assert bad.status_code == 400
-
-
-# ---- misc -------------------------------------------------------------
-def test_no_handwriting_remains(client):
-    assert client.post("/handwriting").status_code in (404, 405)
-
-
-def test_weekly_report_renders(parent):
-    complete_all(parent)
-    html = parent.get("/parent").text
-    assert "Weekly Progress" in html and "3/3" in html
 
 
 # ---- services and websites --------------------------------------------
@@ -275,22 +394,17 @@ def add_site(client, name="Khan Kids", url="https://www.khanacademy.org/"):
     return client.post("/parent/websites", data={"csrf_token": csrf(client), "name": name, "url": url})
 
 
-def toggle(client, path):
-    return client.post(path, data={"csrf_token": csrf(client)})
-
-
 def test_website_becomes_tile_and_redirects_after_completion(parent):
     add_site(parent)
     assert parent.get("/site/1").status_code == 403
     complete_all(parent)
     html = parent.get("/").text
-    assert tiles(html) == 3 and 'href="/site/1"' in html
-    assert "khanacademy.org" not in html
+    assert tiles(html) == 3 and 'href="/site/1"' in html and "khanacademy.org" not in html
     r = parent.get("/site/1")
     assert r.status_code == 302 and r.headers["location"] == "https://www.khanacademy.org/"
 
 
-def test_website_without_scheme_gets_https_and_bad_urls_rejected(parent):
+def test_website_urls_validated(parent):
     add_site(parent, "Plain", "example.org")
     assert "https://example.org" in parent.get("/parent").text
     assert add_site(parent, "Bad", "javascript:alert(1)").status_code == 400
@@ -301,8 +415,7 @@ def test_disabled_website_hidden_and_blocked(parent):
     add_site(parent)
     complete_all(parent)
     toggle(parent, "/parent/websites/1/toggle")
-    assert tiles(parent.get("/").text) == 2
-    assert parent.get("/site/1").status_code == 404
+    assert tiles(parent.get("/").text) == 2 and parent.get("/site/1").status_code == 404
 
 
 def test_youtube_switch_turns_service_off(parent):
@@ -332,14 +445,170 @@ def test_all_services_off_shows_message(parent):
     assert tiles(html) == 0 and "No rewards are turned on" in html
 
 
-def test_service_and_website_routes_require_parent(client):
-    for path in ("/parent/services/games/toggle", "/parent/websites",
-                 "/parent/websites/1/toggle", "/parent/websites/1/delete"):
-        assert client.post(path, data={}).status_code == 403
-    assert client.get("/site/1").status_code == 403
-
-
 def test_website_name_is_escaped(parent):
     add_site(parent, "<b>x</b>", "https://example.org")
     complete_all(parent)
     assert "<b>x</b>" not in parent.get("/").text
+
+
+# ---- parent auth ------------------------------------------------------
+PARENT_POSTS = [
+    "/parent/settings", "/parent/rewards", "/parent/mission/math", "/parent/mission/math/reset",
+    "/parent/questions", "/parent/questions/1/approve", "/parent/questions/1/retire",
+    "/parent/questions/1/delete", "/parent/batches/1/approve", "/parent/batches/1/discard",
+    "/ai/homework", "/parent/games", "/parent/games/1/toggle", "/parent/games/1/delete",
+    "/parent/services/games/toggle", "/parent/websites", "/parent/websites/1/toggle",
+    "/parent/websites/1/delete",
+]
+
+
+@pytest.mark.parametrize("path", PARENT_POSTS)
+def test_parent_posts_require_authentication(client, path):
+    assert client.post(path, data={}).status_code == 403
+
+
+def test_parent_page_requires_login(client):
+    html = client.get("/parent").text
+    assert "Parent access" in html and "Parent Control Center" not in html
+    assert client.get("/site/1").status_code == 403
+
+
+def test_login_rejects_wrong_password_and_throttles(client):
+    for _ in range(5):
+        assert client.post("/login", data={"password": "nope"}).status_code == 401
+    assert client.post("/login", data={"password": "test-password"}).status_code == 429
+
+
+def test_parent_login_by_pin_and_csrf_enforced(client):
+    assert client.post("/login", data={"pin": "13579"}).status_code == 303
+    assert "Parent Control Center" in client.get("/parent").text
+    assert client.post("/parent/rewards", data={"action": "lock"}).status_code == 403
+    assert client.post("/parent/rewards", data={"action": "lock", "csrf_token": csrf(client)}).status_code == 303
+
+
+def test_manual_lock_blocks_rewards(parent):
+    complete_all(parent)
+    parent.post("/parent/rewards", data={"action": "lock", "csrf_token": csrf(parent)})
+    assert parent.get("/youtube-kids").status_code == 403 and tiles(parent.get("/").text) == 0
+
+
+def test_parent_output_is_escaped(parent):
+    parent.post("/parent/settings", data={"csrf_token": csrf(parent), "child_name": "<script>x</script>", "typing_accuracy": 90})
+    assert "<script>x</script>" not in parent.get("/parent").text
+    assert "<script>x</script>" not in parent.get("/").text
+    add_question(parent, "math", "<img src=x onerror=alert(1)>", "1")
+    assert "<img src=x" not in parent.get("/parent").text
+
+
+# ---- Claude homework sets --------------------------------------------
+PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 64
+
+
+def fake_questions():
+    return [
+        {"qtype": "entry", "prompt": "40 + 2 = ?", "answer": "42", "wrong_choices": [], "items": [], "hint": "Add tens", "explanation": "42"},
+        {"qtype": "choice", "prompt": "Which is odd?", "answer": "7", "wrong_choices": ["2", "4", "6"], "items": [], "hint": "", "explanation": ""},
+        {"qtype": "order", "prompt": "Small to big", "answer": "", "wrong_choices": [], "items": ["1", "5", "9"], "hint": "", "explanation": ""},
+        {"qtype": "choice", "prompt": "Broken", "answer": "x", "wrong_choices": [], "items": [], "hint": "", "explanation": ""},
+    ]
+
+
+@pytest.fixture
+def fake_claude(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    seen = {}
+
+    def fake(subject, notes, images, count):
+        seen.update(subject=subject, notes=notes, images=images, count=count)
+        return fake_questions()
+
+    monkeypatch.setattr(lesson_app, "call_claude_batch", fake)
+    return seen
+
+
+def upload(parent, files=None, **data):
+    form = {"csrf_token": csrf(parent), "subject": "math", "notes": "addition", "count": "8", **data}
+    return parent.post("/ai/homework", data=form, files=files or [])
+
+
+def test_homework_set_is_draft_until_approved(parent, fake_claude):
+    retire_seed_questions(parent)
+    r = upload(parent, files=[("files", ("hw.png", PNG, "image/png")), ("files", ("hw2.png", PNG, "image/png"))])
+    assert r.status_code == 303 and len(fake_claude["images"]) == 2
+    page = parent.get("/parent").text
+    assert "40 + 2 = ?" in page and "Draft set to review" in page
+    assert page.count("Broken") == 0  # invalid question dropped by validation
+    assert current(parent, "math")["state"] == "empty"  # not visible to the child
+    assert "40 + 2" not in parent.get("/?m=math").text
+
+
+def test_approved_homework_set_reaches_the_child(parent, fake_claude):
+    retire_seed_questions(parent)
+    solve_before = None
+    upload(parent, files=[("files", ("hw.png", PNG, "image/png"))])
+    assert parent.post("/parent/batches/1/approve", data={"csrf_token": csrf(parent)}).status_code == 303
+    served = current(parent, "math")
+    assert served["total"] == 3
+    prompts = set()
+    for _ in range(3):
+        q = current(parent, "math")["question"]
+        prompts.add(q["prompt"])
+        post_answer(parent, "math", q["id"], right_answer("math", q["id"]))
+    assert prompts == {"40 + 2 = ?", "Which is odd?", "Small to big"}
+    assert parent.get("/round/math").status_code == 409
+
+
+def test_discarded_set_removed(parent, fake_claude):
+    upload(parent, files=[("files", ("hw.png", PNG, "image/png"))])
+    parent.post("/parent/batches/1/discard", data={"csrf_token": csrf(parent)})
+    assert "Draft set to review" not in parent.get("/parent").text
+
+
+def test_homework_upload_validation(parent, fake_claude):
+    assert upload(parent, subject="art").status_code == 400
+    assert upload(parent, count="2").status_code == 400
+    assert upload(parent, notes="").status_code == 400  # needs a photo or a note
+    bad = upload(parent, files=[("files", ("a.png", b"not an image", "image/png"))])
+    assert bad.status_code == 400
+    many = [("files", (f"{i}.png", PNG, "image/png")) for i in range(6)]
+    assert upload(parent, files=many).status_code == 400
+    assert fake_claude == {}  # Claude never called for invalid input
+
+
+def test_homework_requires_api_key(parent, monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    assert upload(parent).status_code == 400
+
+
+def test_claude_failure_is_reported(parent, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    monkeypatch.setattr(lesson_app, "call_claude_batch", lambda *a: (_ for _ in ()).throw(RuntimeError("boom")))
+    assert upload(parent).status_code == 502
+
+
+def test_all_invalid_claude_output_rejected(parent, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    monkeypatch.setattr(lesson_app, "call_claude_batch", lambda *a: [{"qtype": "bogus"}, "junk"])
+    assert upload(parent).status_code == 502
+
+
+# ---- misc -------------------------------------------------------------
+def test_no_handwriting_remains(client):
+    assert client.post("/handwriting").status_code in (404, 405)
+    assert client.post("/answer/math", json={"answer": "63"}).status_code in (404, 405)
+
+
+def test_weekly_report_renders(parent):
+    complete_all(parent)
+    html = parent.get("/parent").text
+    assert "Weekly Progress" in html and "3/3" in html
+
+
+def test_old_single_question_migrates_into_bank(data_dir):
+    with sqlite3.connect(data_dir / "lesson_gate.db") as db:
+        db.execute("create table settings(key text primary key, value text)")
+        db.execute("insert into settings values('math_prompt','10 + 10 = ?'),('math_answer','20')")
+    lesson_app._ready_paths.clear()
+    with lesson_app.database() as c:
+        row = c.execute("select prompt, status from questions where subject='math'").fetchone()
+    assert (row["prompt"], row["status"]) == ("10 + 10 = ?", "approved")

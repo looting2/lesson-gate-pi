@@ -77,19 +77,10 @@
         {% endif %}
       {% elif selected %}
         <h2>{{ selected.title }}</h2>
-        <div class="mission-form" id="mission-form" data-kind="{{ selected.kind }}">
-          {% if selected.kind == 'math' %}
-            <p class="problem">{{ selected.prompt }}</p>
-            <input id="answer" type="text" inputmode="numeric" autocomplete="off" aria-label="Your answer">
-          {% elif selected.kind == 'typing' %}
-            <p class="lead">Copy the sentence carefully.</p>
-            <blockquote>{{ selected.prompt }}</blockquote>
-            <textarea id="answer" rows="3" aria-label="Type the sentence here"></textarea>
-          {% else %}
-            <p class="lead">{{ selected.prompt }}</p>
-            <input id="answer" type="text" autocomplete="off" aria-label="Spell the word">
-          {% endif %}
-          <button type="button" class="submit" id="submit">Check My Work</button>
+        <div id="round" data-kind="{{ selected.kind }}">
+          <div class="dots" id="dots" aria-label="Your progress"></div>
+          <p class="lead" id="q-prompt">Loading...</p>
+          <div id="q-body"></div>
         </div>
       {% elif state.complete and state.locked %}
         <h2>Great work!</h2>
