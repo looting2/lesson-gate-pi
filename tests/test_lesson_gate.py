@@ -1129,3 +1129,180 @@ def test_retired_passage_not_served(parent, own_text_claude):
 def test_passage_routes_require_parent(client):
     for path in ("/parent/passages/own-text", "/parent/passages/1/retire"):
         assert client.post(path, data={}).status_code == 403
+
+
+# ---- sourcing from approved sites ---------------------------------------
+NASA_URL = "https://spaceplace.nasa.gov/volcanoes/"
+NASA_TEXT = ("A volcano is an opening in the Earth's surface. Melted rock called magma rises from deep "
+             "underground. When magma reaches the surface it is called lava. Some volcanoes erupt with big "
+             "explosions while others ooze lava slowly. " * 2)
+GUTENBERG_URL = "https://www.gutenberg.org/files/19994/19994-h/19994-h.htm"
+FABLE = ("A Lion lay asleep in the forest, his great head resting on his paws. A timid little Mouse came upon "
+         "him unexpectedly, and in her fright and haste to get away, ran across the Lion's nose. Roused from his "
+         "nap, the Lion laid his huge paw angrily on the tiny creature to kill her. Spare me! begged the poor "
+         "Mouse. Please let me go and some day I will surely repay you.")
+
+
+def fetch_block(url, text, title="Page"):
+    return {"type": "web_fetch_tool_result", "tool_use_id": "t1", "content": {
+        "type": "web_fetch_result", "url": url, "retrieved_at": "2026-11-29",
+        "content": {"type": "document", "title": title, "source": {"type": "text", "media_type": "text/plain",
+                                                                     "data": text}}}}
+
+
+def test_fetched_pages_keeps_only_allowed_text_pages():
+    blocks = [fetch_block(NASA_URL, NASA_TEXT, "Volcanoes"),
+              fetch_block("https://elsewhere.example/x", "nope"),
+              {"type": "web_fetch_tool_result", "content": {"type": "web_fetch_tool_error", "error_code": "url_not_allowed"}},
+              {"type": "text", "text": "done"}]
+    pages = lesson_app.fetched_pages(blocks, ["nasa.gov"])
+    assert list(pages) == [NASA_URL] and pages[NASA_URL]["title"] == "Volcanoes"
+
+
+def test_research_request_is_limited_to_approved_sites(monkeypatch):
+    import anthropic
+    calls = []
+
+    class Response:
+        def __init__(self, content, stop):
+            self.content, self.stop_reason = content, stop
+
+    class FakeMessages:
+        def create(self, **kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                return Response([fetch_block(NASA_URL, NASA_TEXT)], "pause_turn")
+            return Response([{"type": "text", "text": NASA_URL}], "end_turn")
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            self.messages = FakeMessages()
+
+    monkeypatch.setattr(anthropic, "Anthropic", FakeClient)
+    pages = lesson_app.research_sources("Find pages about volcanoes", ["spaceplace.nasa.gov"])
+    assert list(pages) == [NASA_URL] and len(calls) == 2  # resumed once after pause_turn
+    tools = {t["name"]: t for t in calls[0]["tools"]}
+    assert tools["web_search"]["type"] == "web_search_20260209"
+    assert tools["web_fetch"]["type"] == "web_fetch_20260209"
+    assert tools["web_search"]["allowed_domains"] == ["spaceplace.nasa.gov"] == tools["web_fetch"]["allowed_domains"]
+    assert calls[1]["messages"][-1]["role"] == "assistant"
+
+
+def science_set(**override):
+    result = {"title": "Volcanoes", "source_title": "NASA Space Place", "source_url": NASA_URL,
+              "passage": ("Deep under the ground, rock gets so hot it melts. This melted rock is called magma. "
+                          "Magma pushes up through an opening in the ground called a volcano. Once it comes out, "
+                          "we call it lava. Some volcanoes blow up with a bang, and some let lava ooze out slowly."),
+              "questions": [
+                  {"qtype": "choice", "prompt": "What is melted rock under the ground called?", "answer": "Magma",
+                   "wrong_choices": ["Lava", "Sand", "Ice"], "items": [], "groups": [], "sort_items": [],
+                   "hint": "", "explanation": "", "evidence": "This melted rock is called magma",
+                   "source_quote": "Melted rock called magma rises", "source_url": NASA_URL},
+                  {"qtype": "choice", "prompt": "What is magma called above ground?", "answer": "Lava",
+                   "wrong_choices": ["Steam", "Dust", "Clay"], "items": [], "groups": [], "sort_items": [],
+                   "hint": "", "explanation": "", "evidence": "Once it comes out, we call it lava",
+                   "source_quote": "When magma reaches the surface it is called lava", "source_url": NASA_URL},
+                  {"qtype": "choice", "prompt": "How hot is lava?", "answer": "1000 degrees",
+                   "wrong_choices": ["10 degrees", "50 degrees"], "items": [], "groups": [], "sort_items": [],
+                   "hint": "", "explanation": "", "evidence": "rock gets so hot it melts",
+                   "source_quote": "Lava is 1000 degrees", "source_url": NASA_URL},  # not on the page
+              ]}
+    result.update(override)
+    return result
+
+
+@pytest.fixture
+def sourcing(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    state = {"pages": {NASA_URL: {"title": "Volcanoes", "text": NASA_TEXT}}, "result": science_set(), "goals": []}
+
+    def research(goal, domains):
+        state["goals"].append((goal, domains))
+        return state["pages"]
+
+    monkeypatch.setattr(lesson_app, "research_sources", research)
+    monkeypatch.setattr(lesson_app, "call_claude_sourced", lambda *a: state["result"])
+    return state
+
+
+def sourced(client, **extra):
+    data = {"csrf_token": csrf(client), "subject": "science", "mode": "in_my_words", "topic": "volcanoes",
+            "count": "4", **extra}
+    return client.post("/parent/passages/sourced", data=data)
+
+
+def test_science_from_sources_keeps_only_supported_facts(parent, sourcing):
+    assert sourced(parent).status_code == 303
+    goal, domains = sourcing["goals"][0]
+    assert "spaceplace.nasa.gov" in domains and "gutenberg.org" not in domains
+    page = parent.get("/parent").text
+    assert "What is melted rock under the ground called?" in page and "How hot is lava?" not in page
+    assert NASA_URL in page and "Backed by:" in page
+
+
+def test_copied_passage_rejected(parent, sourcing):
+    sourcing["result"] = science_set(passage=NASA_TEXT)
+    r = sourced(parent)
+    assert r.status_code == 502 and "copies too much" in r.text
+
+
+def test_passage_must_cite_a_page_that_was_read(parent, sourcing):
+    sourcing["result"] = science_set(source_url="https://spaceplace.nasa.gov/made-up/")
+    assert sourced(parent).status_code == 502
+
+
+def test_public_domain_reading_must_be_word_for_word(parent, sourcing):
+    sourcing["pages"] = {GUTENBERG_URL: {"title": "Aesop", "text": "THE LION AND THE MOUSE\n\n" + FABLE + " The end."}}
+    question = {"qtype": "choice", "prompt": "Who was asleep?", "answer": "A Lion", "wrong_choices": ["A Mouse", "A Fox"],
+                "items": [], "groups": [], "sort_items": [], "hint": "", "explanation": "",
+                "evidence": "A Lion lay asleep in the forest", "source_quote": "", "source_url": GUTENBERG_URL}
+    good = {"title": "The Lion and the Mouse", "source_title": "Aesop's Fables", "source_url": GUTENBERG_URL,
+            "passage": FABLE, "questions": [question]}
+    sourcing["result"] = good
+    assert sourced(parent, subject="reading", mode="public_domain", topic="").status_code == 303
+    assert "gutenberg.org" in sourcing["goals"][0][1]
+    sourcing["result"] = {**good, "passage": FABLE.replace("timid little Mouse", "tiny brave Mouse")}
+    r = sourced(parent, subject="reading", mode="public_domain", topic="")
+    assert r.status_code == 502 and "word for word" in r.text
+
+
+def test_science_never_copies_word_for_word(parent, sourcing):
+    sourced(parent, mode="public_domain")  # forced to in Claude's words for science
+    assert "spaceplace.nasa.gov" in sourcing["goals"][0][1]
+
+
+def test_no_pages_found(parent, sourcing):
+    sourcing["pages"] = {}
+    r = sourced(parent)
+    assert r.status_code == 502 and "No usable pages" in r.text
+
+
+def test_sourcing_validation(parent, sourcing):
+    assert sourced(parent, topic="").status_code == 400
+    assert sourced(parent, subject="math").status_code == 400
+    assert sourced(parent, count="1").status_code == 400
+
+
+def test_approved_site_lists(parent):
+    r = parent.post("/parent/passages/domains", data={"csrf_token": csrf(parent),
+                                                     "science_domains": "https://www.nasa.gov/ usgs.gov",
+                                                     "public_domain_domains": "gutenberg.org"})
+    assert r.status_code == 303
+    with lesson_app.database() as c:
+        assert lesson_app.domain_list(c, "science_domains") == ["www.nasa.gov", "usgs.gov"]
+    bad = parent.post("/parent/passages/domains", data={"csrf_token": csrf(parent),
+                                                       "science_domains": "not a site!", "public_domain_domains": "x.org"})
+    assert bad.status_code == 400
+
+
+def test_sourcing_routes_require_parent(client):
+    for path in ("/parent/passages/sourced", "/parent/passages/domains"):
+        assert client.post(path, data={}).status_code == 403
+
+
+def test_response_json_skips_thinking_blocks():
+    from types import SimpleNamespace as NS
+    msg = NS(stop_reason="end_turn", content=[NS(type="thinking", thinking=""), NS(type="text", text='{"a": 1}')])
+    assert lesson_app.response_json(msg) == {"a": 1}
+    with pytest.raises(ValueError):
+        lesson_app.response_json(NS(stop_reason="refusal", content=[]))

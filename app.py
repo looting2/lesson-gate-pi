@@ -1078,6 +1078,8 @@ def parent(request: Request):
             "batch_passages": batch_passages,
             "passages": [p for p in passages if p["status"] != "draft"],
             "passage_kinds": PASSAGE_KINDS,
+            "science_domains": " ".join(domain_list(c, "science_domains")),
+            "public_domain_domains": " ".join(domain_list(c, "public_domain_domains")),
             "counts": counts,
             "needs_practice": needs_practice,
             "speech_available": bool(shutil.which("espeak-ng")),
@@ -1399,6 +1401,17 @@ TYPE_RULES = {
 MAX_IMAGES = 5
 
 
+def response_json(message) -> dict:
+    """The JSON answer from a structured-output reply. With thinking on, the first block may be a
+    thinking block, so find the text block instead of assuming it comes first."""
+    if message.stop_reason == "refusal":
+        raise ValueError("Claude declined this request")
+    text = next((b.text for b in message.content if getattr(b, "type", "") == "text"), None)
+    if text is None:
+        raise ValueError("no text in Claude's reply")
+    return json.loads(text)
+
+
 def image_media_type(raw: bytes):
     if raw.startswith(b"\xff\xd8\xff"):
         return "image/jpeg"
@@ -1431,7 +1444,7 @@ def call_claude_batch(subject: str, notes: str, images: list, count: int) -> lis
         output_config={"format": {"type": "json_schema", "schema": BATCH_SCHEMA}},
         messages=[{"role": "user", "content": content}],
     )
-    return json.loads(message.content[0].text)["questions"]
+    return response_json(message)["questions"]
 
 
 @app.post("/ai/homework", dependencies=[Depends(parent_post)])
@@ -1633,7 +1646,7 @@ def call_claude_spelling(words: list) -> dict:
         output_config={"format": {"type": "json_schema", "schema": SPELLING_SCHEMA}},
         messages=[{"role": "user", "content": [{"type": "text", "text": text}]}],
     )
-    return json.loads(message.content[0].text)
+    return response_json(message)
 
 
 @app.post("/parent/spelling-list", dependencies=[Depends(parent_post)])
@@ -1764,7 +1777,7 @@ def call_claude_passage_questions(subject: str, title: str, text: str, count: in
         output_config={"format": {"type": "json_schema", "schema": PASSAGE_SET_SCHEMA}},
         messages=[{"role": "user", "content": prompt}],
     )
-    return json.loads(message.content[0].text)
+    return response_json(message)
 
 
 @app.post("/parent/passages/own-text", dependencies=[Depends(parent_post)])
@@ -1807,4 +1820,173 @@ def passage_action(passage_id: int, action: str):
             c.execute("update passages set status=? where id=?",
                       ("retired" if action == "retire" else "approved", passage_id))
         log(c, f"Passage {action}d")
+    return back("questions")
+
+
+# --------------------------------------------------------------------------
+# Sourcing from approved websites (Claude's web search and web fetch tools)
+# --------------------------------------------------------------------------
+DEFAULT_SCIENCE_DOMAINS = "spaceplace.nasa.gov scijinks.gov usgs.gov si.edu amnh.org kids.nationalgeographic.com"
+DEFAULT_PUBLIC_DOMAIN_DOMAINS = "gutenberg.org wikisource.org read.gov"
+HOST_PATTERN = r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+"
+
+
+def domain_list(c, key: str) -> list:
+    default = DEFAULT_SCIENCE_DOMAINS if key == "science_domains" else DEFAULT_PUBLIC_DOMAIN_DOMAINS
+    return (get_setting(c, key) or default).split()
+
+
+def fetched_pages(blocks, domains) -> dict:
+    """Pull the text of every page web_fetch returned, keyed by URL. Only allowed domains are kept."""
+    pages = {}
+    for block in blocks:
+        d = block.model_dump() if hasattr(block, "model_dump") else block
+        if not isinstance(d, dict) or d.get("type") != "web_fetch_tool_result":
+            continue
+        result = d.get("content") or {}
+        if not isinstance(result, dict) or result.get("type") != "web_fetch_result":
+            continue  # an error result (blocked, too large, not found)
+        url = result.get("url") or ""
+        document = result.get("content") or {}
+        source = document.get("source") or {}
+        if source.get("type") == "text" and source.get("data") and sources.host_allowed(url, domains):
+            pages[url] = {"title": document.get("title") or url, "text": source["data"]}
+    return pages
+
+
+def research_sources(goal: str, domains: list) -> dict:
+    """Step 1: Claude searches and reads pages, but only on the allowed sites. Returns {url: page}."""
+    from anthropic import Anthropic
+
+    client = Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY", ""))
+    tools = [
+        {"type": "web_search_20260209", "name": "web_search", "max_uses": 4, "allowed_domains": domains},
+        {"type": "web_fetch_20260209", "name": "web_fetch", "max_uses": 3, "allowed_domains": domains,
+         "max_content_tokens": 15000},
+    ]
+    messages = [{"role": "user", "content": goal + (
+        "\nSearch the allowed sites, then use web_fetch to read the 1 to 3 best pages in full. "
+        "When you have read them, reply with one line per page: its URL.")}]
+    pages = {}
+    for _ in range(4):  # a long server-side tool turn can pause; send it back to continue
+        response = client.messages.create(model=os.getenv("CLAUDE_MODEL", "claude-sonnet-5-5"),
+                                          max_tokens=8000, tools=tools, messages=messages)
+        pages.update(fetched_pages(response.content, domains))
+        if response.stop_reason != "pause_turn":
+            break
+        messages.append({"role": "assistant", "content": response.content})
+    return pages
+
+
+def call_claude_sourced(subject: str, mode: str, topic: str, pages: dict, count: int) -> dict:
+    """Step 2: write the passage and questions from the fetched pages only (structured output, no tools)."""
+    from anthropic import Anthropic
+
+    source_text = "\n\n".join(
+        f'<source url="{url}" title="{page["title"]}">\n{page["text"]}\n</source>' for url, page in pages.items())
+    if mode == "public_domain":
+        task = ("Choose ONE short, complete piece from the sources (a fable, poem, or story excerpt of 80 to 300 "
+                "words) that suits a 3rd grade child" + (f", about: {topic}" if topic else "") + ". Copy it into "
+                "'passage' EXACTLY, word for word, and set 'title', 'source_title' and 'source_url'. "
+                "Leave each question's 'source_quote' empty.")
+    else:
+        size = "60 to 150 words, a short 'Learn' card" if subject == "science" else "120 to 220 words"
+        task = (f"Write an original passage of {size} about: {topic}, for a 3rd grade child, in your own "
+                "simple words, using ONLY facts stated in the sources. Do not copy sentences from the sources. "
+                "Set 'title', and 'source_title'/'source_url' to the main source. For each question, "
+                "'source_quote' must be copied word for word (3 to 30 words) from the source page that states "
+                "the fact, and 'source_url' must be that page's URL.")
+    prompt = (
+        f"{source_text}\n\n{task}\nThen write {count} questions a child can answer from the passage. "
+        "Allowed types:\n" + question_rules(subject) + "\nFor each question, 'evidence' must be copied word "
+        "for word (3 to 30 words) from YOUR passage and support the answer. Give a kind hint and a short "
+        "explanation. Unused fields must be empty. Return only the requested schema.")
+    message = Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY", "")).messages.create(
+        model=os.getenv("CLAUDE_MODEL", "claude-sonnet-5-5"),
+        max_tokens=8000,
+        output_config={"format": {"type": "json_schema", "schema": PASSAGE_SET_SCHEMA}},
+        messages=[{"role": "user", "content": prompt}],
+    )
+    return response_json(message)
+
+
+def check_sourced_passage(mode: str, result: dict, pages: dict, public_domains: list) -> tuple:
+    """Lesson Gate's own checks on Claude's passage. Returns (passage, source_url, source_title)."""
+    passage = str(result.get("passage") or "").strip()
+    url = str(result.get("source_url") or "")
+    if not 40 <= len(sources.words(passage)) <= 600:
+        raise ValueError("the passage is missing or the wrong length")
+    if url not in pages:
+        raise ValueError("the passage does not cite a page that was actually read")
+    if mode == "public_domain":
+        if not sources.host_allowed(url, public_domains):
+            raise ValueError("a word-for-word passage must come from a public-domain site")
+        if not sources.contains(passage, pages[url]["text"], min_words=20):
+            raise ValueError("the passage is not word for word from its source")
+    elif any(sources.copies_too_much(passage, page["text"]) for page in pages.values()):
+        raise ValueError("the passage copies too much text from a source")
+    return passage, url, str(result.get("source_title") or pages[url]["title"])
+
+
+@app.post("/parent/passages/sourced", dependencies=[Depends(parent_post)])
+def passage_from_sources(subject: str = Form(...), mode: str = Form("in_my_words"), topic: str = Form(""),
+                         count: int = Form(4)):
+    topic = clean(topic, 200)
+    if subject not in PASSAGE_KINDS or mode not in ("public_domain", "in_my_words") or not 3 <= count <= 8:
+        raise HTTPException(400, "Choose reading or science, a source type, and 3 to 8 questions")
+    if subject == "science":
+        mode = "in_my_words"
+    if mode == "in_my_words" and not topic:
+        raise HTTPException(400, "Describe the topic")
+    if not os.getenv("ANTHROPIC_API_KEY"):
+        raise HTTPException(400, "Add ANTHROPIC_API_KEY to .env and restart the service")
+    with database() as c:
+        public_domains = domain_list(c, "public_domain_domains")
+        domains = public_domains if mode == "public_domain" else domain_list(c, "science_domains")
+    goal = (f"Find public-domain children's reading (fables, poems or short stories) suitable for a 3rd grader"
+            + (f" about: {topic}." if topic else ".")) if mode == "public_domain" else \
+           f"Find kid-friendly, accurate pages about: {topic} (for a 3rd grade {subject} lesson)."
+    try:
+        pages = research_sources(goal, domains)
+    except Exception:
+        raise HTTPException(502, "Claude could not search the approved sites. Try again later.")
+    if not pages:
+        raise HTTPException(502, "No usable pages were found on the approved sites. Try a different topic.")
+    try:
+        result = call_claude_sourced(subject, mode, topic, pages, count)
+        raw_questions = [q for q in result.get("questions", []) if isinstance(q, dict)]
+    except Exception:
+        raise HTTPException(502, "Claude could not write from the sources. Try again.")
+    try:
+        passage, url, title = check_sourced_passage(mode, result, pages, public_domains)
+        with database() as c:
+            _, saved, dropped = save_passage_set(
+                c, subject, mode, str(result.get("title") or topic or "Passage"), passage, title, url,
+                raw_questions, {u: p["text"] for u, p in pages.items()}, count)
+            log(c, f"Claude drafted a {subject} passage from {url} with {saved} questions "
+                   f"({dropped} dropped by the source checks)")
+    except ValueError as error:
+        raise HTTPException(502, f"The draft did not pass the source checks: {error}. Try again.")
+    return back("questions")
+
+
+@app.post("/parent/passages/domains", dependencies=[Depends(parent_post)])
+def save_passage_domains(science_domains: str = Form(""), public_domain_domains: str = Form("")):
+    lists = {}
+    for key, value in (("science_domains", science_domains), ("public_domain_domains", public_domain_domains)):
+        hosts = []
+        for item in value.replace(",", " ").split():
+            item = item.strip().lower()
+            if "://" in item:
+                item = urlparse(item).hostname or ""
+            if not re.fullmatch(HOST_PATTERN, item):
+                raise HTTPException(400, f"Not a website address: {item[:60]}")
+            hosts.append(item)
+        if not 1 <= len(hosts) <= 20:
+            raise HTTPException(400, "Each list needs 1 to 20 sites")
+        lists[key] = " ".join(dict.fromkeys(hosts))
+    with database() as c:
+        for key, value in lists.items():
+            set_setting(c, key, value)
+        log(c, "Approved source sites saved")
     return back("questions")

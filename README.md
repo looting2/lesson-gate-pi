@@ -8,6 +8,7 @@ app.py            routes, scoring, database, Claude integration
 templates/        child.html, parent.html, login.html
 static/           app.css, child.css, child.js, parent.js, icons/
 questions.py      question types, validation and scoring
+sources.py        quote and copying checks for sourced passages
 scripts/          steam_host_helper.py (runs on the gaming PC), kiosk.sh, install_kiosk.sh, lesson-gate.service, hash_password.py
 tests/            pytest suite
 data/             runtime database and backups (not in Git)
@@ -39,6 +40,18 @@ Help ladder: after a first miss the child sees the hint, after a second the expl
 "Hear the word" uses `espeak-ng` on the Pi (installed by `install_pi.sh`), so the word is spoken from the server and never sent to the browser as text. Check that headphones work on the Pi.
 
 Typing: the score counts edits (a skipped letter costs one mistake, not every letter after it), ignores extra spaces, and still counts capitals and punctuation. The sentence turns green or red as he types, paste and copying the prompt are blocked in the browser, and after a miss he is told which words to check. A parent can turn on "must fix a mistake before typing on" in Settings. Browser-side blocking is a convenience, not a security control.
+
+## Reading and science
+Both start switched off; turn them on in Parent > Missions (defaults: reading Mon/Wed/Fri, science Tue/Thu, required for rewards once on). Every mission can be scheduled by weekday. A reading or science round shows one passage (science: a short "Learn" card) above its questions, with a "Read to me" button (espeak-ng on the Pi). Question types include "sort into two groups".
+
+Passages come from Parent > Questions > Reading and science passages:
+- **Find it on approved sites.** Claude's web search and web fetch tools are limited to your approved sites (Science: spaceplace.nasa.gov, scijinks.gov, usgs.gov, si.edu, amnh.org, kids.nationalgeographic.com; public-domain reading: gutenberg.org, wikisource.org, read.gov; editable). Claude first reads 1 to 3 pages, then a second request writes the passage and questions from those pages only.
+  - Real stories, fables and poems are copied word for word, and only from the public-domain sites. Lesson Gate checks the passage really appears in the page it cites.
+  - Nonfiction and science are written in Claude's own words; Lesson Gate rejects passages that copy 20 or more words in a row from a source.
+  - Every question must quote the passage for its answer, and for nonfiction must also quote the source page for its fact. Questions that fail are dropped before you see the draft; the review screen shows each quote and source link.
+- **Use your own text.** Paste a passage from his books; Claude writes questions only, backed by quotes from your text.
+
+Nothing reaches him until you approve the set. Web search may need to be enabled for your organization in the Anthropic Console, and each sourced set costs a little more than a plain Claude request because searches are billed separately.
 
 ## Spelling lists and review
 Parent > Questions > "This week's spelling words": paste the school list (one per line or comma-separated; `word: clue` adds your own clue). Without Claude, each word becomes a build-the-word question with "Hear the word". With "Use Claude" ticked, Claude writes a fill-in-the-blank clue per word (the word itself is always blanked out) and a few typing sentences using the words, as a draft set you approve. "Retire previous spelling lists" swaps last week's words out (on approval, for Claude drafts).

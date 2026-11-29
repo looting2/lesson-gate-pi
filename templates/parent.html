@@ -210,6 +210,30 @@
 
       <article class="card" id="passage-forms">
         <h2>Reading and science passages</h2>
+        <h3>Find it on approved sites</h3>
+        <p>Claude searches only the sites listed below, reads the pages, and drafts a passage with questions. Lesson Gate checks every answer against the passage and every fact against the page it came from. You review it before he sees it.</p>
+        <form action="/parent/passages/sourced" method="post">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          <label>Subject <select name="subject"><option value="reading">Reading</option><option value="science">Science</option></select></label>
+          <label>Type of passage (reading only; science always uses facts in Claude's words)
+            <select name="mode">
+              <option value="public_domain">A real story, fable or poem (public domain, word for word)</option>
+              <option value="in_my_words">True nonfiction, in Claude's words from the science sites</option>
+            </select></label>
+          <label>Topic <input name="topic" maxlength="200" placeholder="How volcanoes erupt / a fable about kindness"></label>
+          <label>How many questions <input type="number" name="count" min="3" max="8" value="4"></label>
+          <button>Find and draft</button>
+        </form>
+        <details>
+          <summary>Approved sites</summary>
+          <form action="/parent/passages/domains" method="post">
+            <input type="hidden" name="csrf_token" value="{{ csrf }}">
+            <label>Science and nonfiction sites <textarea name="science_domains" rows="2">{{ science_domains }}</textarea></label>
+            <label>Public-domain reading sites (passages are copied word for word only from these)
+              <textarea name="public_domain_domains" rows="2">{{ public_domain_domains }}</textarea></label>
+            <button>Save sites</button>
+          </form>
+        </details>
         <h3>Use your own text</h3>
         <p>Paste a passage from one of his books. Claude writes questions only, and every answer must be backed by a quote from your text.</p>
         <form action="/parent/passages/own-text" method="post">
