@@ -512,6 +512,29 @@
 
     <section class="tab stack" id="settings" hidden>
       <article class="card">
+        <h2>Voice</h2>
+        <p>Status:
+          {% if voice.engine == 'piper' %}<span class="badge ok">natural voice (Piper)</span>
+          {% elif voice.engine == 'espeak' %}<span class="badge warn">robot voice (espeak)</span>
+          {% else %}<span class="badge warn">no voice installed</span>{% endif %}</p>
+        {% if not voice.piper or not voice.installed %}
+          <p class="hintline">To get the natural voice, run this once on the Pi: <code>./scripts/install_piper.sh</code> (downloads about 200 MB). Until then the robot voice is used.</p>
+        {% endif %}
+        <p class="hintline">Used for "Hear the word", "Read to me" and the spoken screen-time warnings. Everything runs on the Pi; nothing is sent anywhere.</p>
+        <form action="/parent/voice" method="post" class="row">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          <label>Voice <select name="voice" style="width:auto">
+            {% for v, label in voice.voices.items() %}<option value="{{ v }}" {{ 'selected' if v == voice.voice }}>{{ label }}{% if v not in voice.installed %} (not downloaded){% endif %}</option>{% endfor %}
+          </select></label>
+          <label>Speed <select name="speed" style="width:auto">
+            {% for sp, label in voice.speeds.items() %}<option value="{{ sp }}" {{ 'selected' if sp == voice.speed }}>{{ label }}</option>{% endfor %}
+          </select></label>
+          <button>Save</button>
+        </form>
+        <p><button type="button" class="secondary" id="voice-sample">Play a sample here</button>
+          <small>(plays on this device, so you can compare voices)</small></p>
+      </article>
+      <article class="card">
         <h2>Claude</h2>
         <p>Status: {% if claude.source == 'settings' %}<span class="badge ok">API key saved {{ claude.hint }}</span>
           {% elif claude.source == '.env' %}<span class="badge ok">using the key from .env {{ claude.hint }}</span>

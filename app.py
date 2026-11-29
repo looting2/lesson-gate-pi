@@ -732,13 +732,15 @@ def child(request: Request, m: str = ""):
                     "select id, name from games where enabled=1 order by sort_order, id")]
     time_up = remaining is not None and remaining <= 0
     show_games = state["unlocked"] and games_on and m == "games" and not time_up
+    with database() as c:
+        state_key = child_state_key(c)
     response = templates.TemplateResponse(
         request,
         "child.html",
         {"child_name": name, "missions": missions, "selected": selected, "state": state,
          "show_games": show_games, "games": games, "sites": sites,
          "games_on": games_on, "youtube_on": youtube_on, "time_up": time_up,
-         "minutes_left": None if remaining is None else int((remaining + 59) // 60)},
+         "minutes_left": None if remaining is None else int((remaining + 59) // 60), "state_key": state_key},
     )
     response.headers["Cache-Control"] = "no-store"
     return response
@@ -877,14 +879,14 @@ def round_current(kind: str):
         q = current_question(c, rnd)
         payload = json.loads(q["payload"])
         question = {"id": q["id"], "qtype": q["qtype"], "prompt": q["prompt"],
-                    "can_speak": q["qtype"] == "letters" and bool(shutil.which("espeak-ng")),
+                    "can_speak": q["qtype"] == "letters" and speech_available(),
                     "strict": kind == "typing" and get_setting(c, "typing_strict") == "1",
                     **qlib.client_view(q["qtype"], payload)}
         reply = {"state": "question", **round_progress(rnd), "question": question}
         if rnd["passage_id"]:
             p = c.execute("select * from passages where id=?", (rnd["passage_id"],)).fetchone()
             reply["passage"] = {"title": p["title"] or "", "body": p["body"], "credit": p["source_title"] or "",
-                                "can_speak": bool(shutil.which("espeak-ng"))}
+                                "can_speak": speech_available()}
         return reply
 
 
@@ -977,21 +979,14 @@ def round_speak_passage(kind: str):
     """Read the current passage aloud on the Pi."""
     if kind not in PASSAGE_KINDS:
         raise HTTPException(404)
-    binary = shutil.which("espeak-ng")
     with database() as c:
         mission = active_mission(c, kind)
         rnd = get_round(c, mission["id"], kind) if mission and mission["status"] != "complete" else None
         passage = c.execute("select body from passages where id=?", (rnd["passage_id"],)).fetchone() \
             if rnd and rnd["passage_id"] else None
-        if not (binary and passage):
-            raise HTTPException(404)
-        text = passage["body"][:4000]
-    try:
-        audio = subprocess.run([binary, "-s", "135", "--stdout", "--", text],
-                               capture_output=True, timeout=60, check=True).stdout
-    except (subprocess.SubprocessError, OSError):
-        raise HTTPException(503, "Speech is not available")
-    return Response(audio, media_type="audio/wav", headers={"Cache-Control": "no-store"})
+    if not (passage and speech_available()):
+        raise HTTPException(404)
+    return speech_response(passage["body"][:4000], slow=False)
 
 
 @app.get("/round/{kind}/speak")
@@ -999,18 +994,19 @@ def round_speak(kind: str):
     """Say the current spelling word aloud on the server, so the word is never sent as text."""
     if kind not in KINDS:
         raise HTTPException(404)
-    binary = shutil.which("espeak-ng")
     with database() as c:
         mission = active_mission(c, kind)
         rnd = get_round(c, mission["id"], kind) if mission and mission["status"] != "complete" else None
         q = current_question(c, rnd) if rnd else None
-        if not (binary and q and q["qtype"] == "letters"):
-            raise HTTPException(404)
-        word = json.loads(q["payload"])["word"]
+    if not (q and q["qtype"] == "letters" and speech_available()):
+        raise HTTPException(404)
+    return speech_response(json.loads(q["payload"])["word"], slow=True)
+
+
+def speech_response(text: str, slow: bool) -> Response:
     try:
-        audio = subprocess.run([binary, "-s", "130", "--stdout", "--", word],
-                               capture_output=True, timeout=10, check=True).stdout
-    except (subprocess.SubprocessError, OSError):
+        audio = synthesize(text, slow=slow)
+    except ValueError:
         raise HTTPException(503, "Speech is not available")
     return Response(audio, media_type="audio/wav", headers={"Cache-Control": "no-store"})
 
@@ -1232,7 +1228,7 @@ def parent(request: Request):
             "day_names": [("0", "Mon"), ("1", "Tue"), ("2", "Wed"), ("3", "Thu"), ("4", "Fri"), ("5", "Sat"),
                           ("6", "Sun")],
             "needs_practice": needs_practice,
-            "speech_available": bool(shutil.which("espeak-ng")),
+            "speech_available": bool(speech_engine(c)),
             "pause_keys": PAUSE_KEYS,
             "claude_spend": round(month_spend(c), 2),
             "manager_chats": {k: [dict(r) for r in c.execute(
@@ -1280,6 +1276,7 @@ def parent(request: Request):
             "pc_test": request.session.pop("pc_test", None),
             "flash_error": request.session.pop("flash_error", ""),
             "maintenance": maintenance_summary(c),
+            "voice": voice_summary(c),
             "scroll_review": request.session.pop("scroll_review", False),
             "default_credentials": using_default_credentials(),
             "ai_enabled": bool(anthropic_key()),
@@ -2848,3 +2845,144 @@ def stop_maintenance(request: Request):
         end_maintenance(c, "dashboard")
     request.session["flash"] = "Maintenance mode ended. The kiosk will reopen within a few seconds."
     return back("today")
+
+
+# --------------------------------------------------------------------------
+# Voice: Piper (a local neural text-to-speech engine) when installed by scripts/install_piper.sh,
+# otherwise the older espeak-ng voice. Everything runs on the Pi; audio is cached by a hash of the text.
+# --------------------------------------------------------------------------
+VOICES = {
+    "en_US-lessac-medium": "Lessac: American English, woman, clear (recommended)",
+    "en_US-amy-medium": "Amy: American English, woman",
+    "en_US-ryan-medium": "Ryan: American English, man",
+}
+VOICE_SPEEDS = {"1.25": "Slower", "1.0": "Normal", "0.85": "Faster"}  # Piper length_scale
+TTS_CACHE_FILES = 400
+
+
+def piper_binary():
+    path = data_dir() / "piper" / "piper" / "piper"
+    return path if path.is_file() and os.access(path, os.X_OK) else None
+
+
+def voice_model(name: str) -> Path:
+    return data_dir() / "piper" / "voices" / f"{name}.onnx"
+
+
+def installed_voices() -> list:
+    return [v for v in VOICES if voice_model(v).is_file() and voice_model(v).with_suffix(".onnx.json").is_file()]
+
+
+def voice_settings(c) -> dict:
+    voice = get_setting(c, "voice", "en_US-lessac-medium")
+    speed = get_setting(c, "voice_speed", "1.0")
+    return {"voice": voice if voice in VOICES else "en_US-lessac-medium",
+            "speed": speed if speed in VOICE_SPEEDS else "1.0"}
+
+
+def speech_engine(c) -> str:
+    return "piper" if piper_binary() and voice_settings(c)["voice"] in installed_voices() else (
+        "espeak" if shutil.which("espeak-ng") else "")
+
+
+def speech_available() -> bool:
+    with database() as c:
+        return bool(speech_engine(c))
+
+
+def synthesize(text: str, slow: bool = False) -> bytes:
+    """Speak text into WAV bytes with the best voice available. Raises ValueError if there is none."""
+    text = (text or "").strip()[:4000]
+    if not text:
+        raise ValueError("nothing to say")
+    with database() as c:
+        settings, engine = voice_settings(c), speech_engine(c)
+    if not engine:
+        raise ValueError("no speech engine installed")
+    scale = float(settings["speed"]) * (1.15 if slow else 1.0)
+    key = hashlib.sha256(f"{engine}|{settings['voice']}|{scale:.3f}|{text}".encode()).hexdigest()
+    cache_dir = data_dir() / "tts-cache"
+    cache_dir.mkdir(exist_ok=True)
+    cached = cache_dir / f"{key}.wav"
+    if cached.is_file():
+        return cached.read_bytes()
+    audio = None
+    if engine == "piper":
+        partial = cache_dir / f"{key}.part.wav"
+        try:
+            subprocess.run([str(piper_binary()), "--model", str(voice_model(settings["voice"])),
+                            "--length_scale", f"{scale:.3f}", "--output_file", str(partial)],
+                           input=text.encode(), capture_output=True, timeout=120, check=True)
+            audio = partial.read_bytes()
+        except (subprocess.SubprocessError, OSError):
+            audio = None  # fall back to espeak below
+        finally:
+            partial.unlink(missing_ok=True)
+    if not audio:
+        binary = shutil.which("espeak-ng")
+        if not binary:
+            raise ValueError("speech failed")
+        try:
+            audio = subprocess.run([binary, "-s", "130" if slow else "140", "--stdout", "--", text],
+                                   capture_output=True, timeout=60, check=True).stdout
+        except (subprocess.SubprocessError, OSError):
+            raise ValueError("speech failed")
+    cached.write_bytes(audio)
+    old = sorted(cache_dir.glob("*.wav"), key=lambda p: p.stat().st_mtime)
+    for path in old[:-TTS_CACHE_FILES]:
+        path.unlink(missing_ok=True)
+    return audio
+
+
+@app.get("/kiosk/say")
+def kiosk_say(request: Request, text: str = ""):
+    """Spoken warnings for the screen-time guard ('Five minutes left'), in the same voice. Pi only."""
+    if not is_local(request):
+        raise HTTPException(403)
+    return speech_response(clean(text, 200), slow=False)
+
+
+@app.post("/parent/voice", dependencies=[Depends(parent_post)])
+def save_voice(request: Request, voice: str = Form(...), speed: str = Form("1.0")):
+    if voice not in VOICES or speed not in VOICE_SPEEDS:
+        raise HTTPException(400, "Choose one of the listed voices and speeds")
+    with database() as c:
+        set_setting(c, "voice", voice)
+        set_setting(c, "voice_speed", speed)
+        log(c, f"Voice set to {voice} ({VOICE_SPEEDS[speed].lower()})")
+    note = "" if voice in installed_voices() else " That voice isn't downloaded yet, so the old voice is used for now."
+    request.session["flash"] = "Voice saved." + note
+    return back("settings")
+
+
+@app.get("/parent/voice/sample.wav")
+def voice_sample(request: Request):
+    if not is_parent(request):
+        raise HTTPException(403, "Parent login required")
+    return speech_response("Hi! Let's practice. Spell the word: because. Great job!", slow=False)
+
+
+def voice_summary(c) -> dict:
+    return {**voice_settings(c), "engine": speech_engine(c), "installed": installed_voices(),
+            "piper": bool(piper_binary()), "voices": VOICES, "speeds": VOICE_SPEEDS}
+
+
+# --------------------------------------------------------------------------
+# The child's screen refreshes itself when something a parent changed affects it (unlock, lock, time,
+# services, missions). It asks every 10 seconds for a short fingerprint of what it should be showing.
+# --------------------------------------------------------------------------
+def child_state_key(c) -> str:
+    state = gate(c)
+    remaining = remaining_seconds(c)
+    parts = [state["unlocked"], state["locked"], remaining is not None and remaining <= 0,
+             service_on(c, "games"), service_on(c, "youtube"), in_maintenance(c),
+             [(m["kind"], m["status"]) for m in state["missions"]],
+             [r[0] for r in c.execute("select id from websites where enabled=1 order by id")],
+             get_setting(c, "child_name")]
+    return hashlib.sha256(json.dumps(parts, default=str).encode()).hexdigest()[:16]
+
+
+@app.get("/child/state")
+def child_state():
+    with database() as c:
+        return {"key": child_state_key(c), "unlocked": gate(c)["unlocked"]}

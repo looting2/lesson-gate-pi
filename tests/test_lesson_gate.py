@@ -1928,3 +1928,79 @@ def test_maintenance_needs_a_parent_and_the_pi(client):
 def test_maintenance_minutes_validated(parent):
     assert start_maintenance(parent, 1).status_code == 400
     assert start_maintenance(parent, 1000).status_code == 400
+
+
+# ---- natural voice (Piper) and the child's screen refreshing itself -------------
+def install_fake_piper(data_dir, voices=("en_US-lessac-medium",), fail=False):
+    """A stand-in for the Piper program: records its arguments and writes a tiny WAV."""
+    root = data_dir / "piper"
+    (root / "piper").mkdir(parents=True, exist_ok=True)
+    (root / "voices").mkdir(exist_ok=True)
+    for v in voices:
+        (root / "voices" / f"{v}.onnx").write_bytes(b"model")
+        (root / "voices" / f"{v}.onnx.json").write_text("{}")
+    script = root / "piper" / "piper"
+    script.write_text("#!/bin/sh\n" + ("exit 1\n" if fail else
+                      'echo "$@" >> "$(dirname "$0")/calls.log"\n'
+                      'while [ $# -gt 0 ]; do [ "$1" = "--output_file" ] && out="$2"; shift; done\n'
+                      'cat > /dev/null; printf "RIFFpiper" > "$out"\n'))
+    script.chmod(0o755)
+    return root / "piper" / "calls.log"
+
+
+def test_piper_voice_used_and_cached(parent, data_dir):
+    log_file = install_fake_piper(data_dir)
+    assert lesson_app.synthesize("because", slow=True) == b"RIFFpiper"
+    assert lesson_app.synthesize("because", slow=True) == b"RIFFpiper"  # second time from the cache
+    calls = log_file.read_text().splitlines()
+    assert len(calls) == 1 and "en_US-lessac-medium.onnx" in calls[0] and "--length_scale 1.150" in calls[0]
+    assert "natural voice (Piper)" in parent.get("/parent").text
+
+
+def test_hear_the_word_uses_piper(parent, data_dir):
+    install_fake_piper(data_dir)
+    retire_seed_questions(parent)
+    add_question(parent, "spelling", "A place to learn", "school", qtype="letters")
+    assert current(parent, "spelling")["question"]["can_speak"] is True
+    r = parent.get("/round/spelling/speak")
+    assert r.status_code == 200 and r.content == b"RIFFpiper"
+
+
+def test_falls_back_to_espeak_when_piper_fails(parent, data_dir, monkeypatch):
+    install_fake_piper(data_dir, fail=True)
+    real_run = lesson_app.subprocess.run
+    monkeypatch.setattr(lesson_app.shutil, "which", lambda name: "/usr/bin/espeak-ng" if name == "espeak-ng" else None)
+
+    def run(cmd, **kwargs):
+        if cmd[0] == "/usr/bin/espeak-ng":
+            return NS(stdout=b"RIFFespeak")
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr(lesson_app.subprocess, "run", run)
+    assert lesson_app.synthesize("friend") == b"RIFFespeak"
+
+
+def test_voice_settings(parent, data_dir):
+    install_fake_piper(data_dir, voices=("en_US-lessac-medium", "en_US-ryan-medium"))
+    r = parent.post("/parent/voice", data={"csrf_token": csrf(parent), "voice": "en_US-ryan-medium", "speed": "1.25"})
+    assert r.status_code == 303
+    lesson_app.synthesize("hello")
+    assert "en_US-ryan-medium.onnx" in (data_dir / "piper" / "piper" / "calls.log").read_text()
+    assert parent.post("/parent/voice", data={"csrf_token": csrf(parent), "voice": "robot", "speed": "1.0"}).status_code == 400
+    assert parent.get("/parent/voice/sample.wav").content == b"RIFFpiper"
+
+
+def test_voice_routes_are_protected(client):
+    assert client.get("/parent/voice/sample.wav").status_code == 403
+    assert client.post("/parent/voice", data={}).status_code == 403
+    assert client.get("/kiosk/say?text=hi").status_code == 403  # Pi only
+
+
+def test_child_screen_learns_when_it_is_unlocked(parent):
+    before = parent.get("/child/state").json()
+    assert before["unlocked"] is False
+    parent.post("/parent/rewards", data={"action": "override", "csrf_token": csrf(parent)})
+    after = parent.get("/child/state").json()
+    assert after["unlocked"] is True and after["key"] != before["key"]
+    html = parent.get("/").text
+    assert 'data-unlocked="1"' in html and f'data-state="{after["key"]}"' in html

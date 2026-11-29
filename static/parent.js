@@ -176,6 +176,11 @@
     button.after(note);
   }));
 
+  const sample = document.getElementById('voice-sample');
+  if (sample) sample.addEventListener('click', () => {
+    new Audio('/parent/voice/sample.wav?t=' + Date.now()).play().catch(() => { sample.textContent = 'No voice available'; });
+  });
+
   const printButton = document.getElementById('print-report');
   if (printButton) printButton.addEventListener('click', () => window.print());
   open(location.hash.slice(1) || recall('lg-tab') || 'today');

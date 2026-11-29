@@ -27,6 +27,9 @@ main() {
   .venv/bin/pip install --upgrade pip
   .venv/bin/pip install -r requirements.txt
   .venv/bin/python -c "import app; app.init_db()"   # create or migrate the schema
+  if [ ! -x data/piper/piper/piper ]; then   # one-time natural voice download (optional)
+    ./scripts/install_piper.sh || echo "Natural voice not installed; the robot voice is used. Try ./scripts/install_piper.sh later."
+  fi
 
   sudo systemctl restart lesson-gate
   for _ in $(seq 1 15); do

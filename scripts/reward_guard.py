@@ -11,7 +11,9 @@ import os
 import shlex
 import shutil
 import subprocess
+import tempfile
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -37,6 +39,19 @@ STEAMLINK = os.path.basename((shlex.split(env_value("STEAMLINK_COMMAND", "steaml
 
 
 def say(text: str) -> None:
+    """Speak in the voice chosen in the dashboard (Lesson Gate makes the audio); fall back to espeak-ng."""
+    player = next((p for p in ("pw-play", "paplay", "aplay") if shutil.which(p)), None)
+    try:
+        query = urllib.parse.urlencode({"text": text})
+        with urllib.request.urlopen(f"{URL}/kiosk/say?{query}", timeout=30) as response:
+            audio = response.read()
+        if player and audio:
+            path = Path(tempfile.gettempdir()) / "lesson-gate-say.wav"
+            path.write_bytes(audio)
+            subprocess.Popen([player, str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return
+    except (OSError, ValueError):
+        pass
     if shutil.which("espeak-ng"):
         subprocess.Popen(["espeak-ng", "-s", "140", "--", text],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

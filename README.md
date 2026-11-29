@@ -37,7 +37,9 @@ Each mission is a round of questions drawn from the approved **question bank** (
 
 Help ladder: after a first miss the child sees the hint, after a second the explanation, and after a third the answer is shown and the round moves on. A question answered correctly on the first or second try counts toward passing; one answered only after the explanation does not. If the round isn't passed, the child gets a fresh set of questions. Progress is stored on the server, so a refresh or restart does not lose it.
 
-"Hear the word" uses `espeak-ng` on the Pi (installed by `install_pi.sh`), so the word is spoken from the server and never sent to the browser as text. Check that headphones work on the Pi.
+"Hear the word", "Read to me" and the spoken screen-time warnings use **Piper**, a neural text-to-speech engine that runs entirely on the Pi, when it is installed (`./scripts/install_piper.sh`, run by `install_pi.sh` and once by `update.sh`; it downloads the Piper program from its GitHub release, verified by checksum, plus three voices of about 60 MB each into `data/piper`). Choose the voice and speed in Parent > Settings > Voice, with a "Play a sample here" button. Without Piper, the older `espeak-ng` voice is used. Spoken audio is cached on the Pi by a hash of the text. The spelling word is spoken from the server and never sent to the browser as text. Check that headphones work on the Pi.
+
+His screen checks every 10 seconds whether something a parent changed affects it (unlock, lock, time, services, missions) and refreshes itself; while he is answering a question, only an unlock or lock change refreshes it, so a half-typed answer is not lost.
 
 Typing: the score counts edits (a skipped letter costs one mistake, not every letter after it), ignores extra spaces, and still counts capitals and punctuation. The sentence turns green or red as he types, paste and copying the prompt are blocked in the browser, and after a miss he is told which words to check. A parent can turn on "must fix a mistake before typing on" in Settings. Browser-side blocking is a convenience, not a security control.
 

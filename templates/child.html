@@ -7,7 +7,7 @@
   <link rel="stylesheet" href="/static/app.css?v={{ v }}">
   <link rel="stylesheet" href="/static/child.css?v={{ v }}">
 </head>
-<body>
+<body data-state="{{ state_key }}" data-unlocked="{{ '1' if state.unlocked else '0' }}">
   <header class="topbar">
     <div>
       <h1>Hi, {{ child_name }}!</h1>
