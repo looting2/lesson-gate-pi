@@ -96,5 +96,7 @@ def solve(client, kind):
 
 
 def complete_all(client):
-    for kind in lesson_app.KINDS:
+    with lesson_app.database() as c:
+        kinds = [m["kind"] for m in lesson_app.today_missions(c) if m["status"] != "complete"]
+    for kind in kinds:
         assert solve(client, kind)["complete"]

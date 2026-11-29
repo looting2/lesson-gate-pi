@@ -89,6 +89,12 @@
             <label>Title <input name="title" value="{{ c.title }}" maxlength="40" required></label>
             <label><input type="checkbox" name="active" value="1" {{ 'checked' if c.active }}> Active</label>
             <label><input type="checkbox" name="required" value="1" {{ 'checked' if c.required }}> Required for rewards</label>
+            <input type="hidden" name="days_present" value="1">
+            <p class="row">Days:
+              {% for d, name in [('0','Mon'),('1','Tue'),('2','Wed'),('3','Thu'),('4','Fri'),('5','Sat'),('6','Sun')] %}
+                <label><input type="checkbox" name="days" value="{{ d }}" {{ 'checked' if d in (c.days or '0123456') }}> {{ name }}</label>
+              {% endfor %}
+            </p>
             <button>Save {{ c.kind }}</button>
           </form>
         </article>
@@ -256,7 +262,7 @@
             <select name="subject">{% for k in kinds %}<option value="{{ k }}">{{ k|capitalize }}</option>{% endfor %}</select></label>
           <label>Type
             <select name="qtype">{% for t, label in type_labels.items() %}<option value="{{ t }}">{{ label }}</option>{% endfor %}</select></label>
-          <p><small>Allowed: Math (type, choice, order), Spelling (build the word, type, choice), Typing (type).</small></p>
+          <p><small>Allowed: Math (type, choice, order, sort), Spelling (build the word, type, choice), Typing (type), Reading (choice, type, order), Science (choice, type, order, sort).</small></p>
           <label>Question (for Build the word, a clue like "A place where you learn"; for Typing, the sentence)
             <input name="prompt" maxlength="300" required></label>
           <label>Correct answer (not used for Put in order)
@@ -265,6 +271,10 @@
             <textarea name="wrong_choices" rows="3"></textarea></label>
           <label>Items in the correct order, one per line (Put in order, 3 to 6)
             <textarea name="items" rows="3"></textarea></label>
+          <label>Sort into two groups: first group name <input name="group_a" maxlength="40" placeholder="Living"></label>
+          <label>Items in the first group, one per line <textarea name="items_a" rows="2"></textarea></label>
+          <label>Second group name <input name="group_b" maxlength="40" placeholder="Not living"></label>
+          <label>Items in the second group, one per line <textarea name="items_b" rows="2"></textarea></label>
           <label>Hint <input name="hint" maxlength="300"></label>
           <label>Explanation <input name="explanation" maxlength="600"></label>
           <button>Add question</button>

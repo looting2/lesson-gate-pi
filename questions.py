@@ -6,21 +6,25 @@ Stored payloads (they hold the correct answer and never go to the child):
     choice  {"choices": [correct, wrong, wrong, ...]}   (shuffled when served)
     letters {"word": str}                               (tiles shuffled when served)
     order   {"items": [in the correct order]}           (shuffled when served)
+    sort    {"groups": [a, b], "items": [[text, 0 or 1], ...]}  (items shuffled when served)
 """
 import difflib
 import random
 import re
 
 SUBJECT_TYPES = {
-    "math": ("entry", "choice", "order"),
+    "math": ("entry", "choice", "order", "sort"),
     "typing": ("entry",),
     "spelling": ("letters", "entry", "choice"),
+    "reading": ("choice", "entry", "order"),
+    "science": ("choice", "entry", "order", "sort"),
 }
 TYPE_LABELS = {
     "entry": "Type the answer",
     "choice": "Multiple choice",
     "letters": "Build the word",
     "order": "Put in order",
+    "sort": "Sort into two groups",
 }
 
 
@@ -122,6 +126,20 @@ def normalize(subject: str, raw: dict):
         if not re.fullmatch(r"[a-z]{2,15}", word):
             raise ValueError("the word must be 2 to 15 letters")
         payload = {"word": word}
+    elif qtype == "sort":
+        groups = [_text(g, 40) for g in (raw.get("groups") or [raw.get("group_a"), raw.get("group_b")])]
+        if len(groups) != 2 or not all(groups) or groups[0].lower() == groups[1].lower():
+            raise ValueError("a sort question needs two different group names")
+        pairs = []
+        for entry in raw.get("sort_items") or []:  # from Claude: [{"text", "group"}]
+            if isinstance(entry, dict) and str(entry.get("group")) in ("0", "1"):
+                pairs.append([_text(entry.get("text"), 60), int(entry["group"])])
+        if not pairs:  # from the parent form: one textarea per group
+            pairs = [[t, 0] for t in _lines(raw.get("items_a"))] + [[t, 1] for t in _lines(raw.get("items_b"))]
+        texts = [p[0] for p in pairs if p[0]]
+        if not 4 <= len(texts) <= 8 or len(_unique(texts)) != len(texts) or len({p[1] for p in pairs}) < 2:
+            raise ValueError("enter 4 to 8 different items, with at least one in each group")
+        payload = {"groups": groups, "items": pairs}
     else:  # order
         items = _lines(raw.get("items"))
         if not 3 <= len(items) <= 6 or len(_unique(items)) != len(items):
@@ -152,6 +170,8 @@ def client_view(qtype: str, payload: dict) -> dict:
         return {"tiles": _shuffled(list(payload["word"]))}
     if qtype == "order":
         return {"items": _shuffled(payload["items"])}
+    if qtype == "sort":
+        return {"groups": payload["groups"], "sort_items": _shuffled([p[0] for p in payload["items"]])}
     return {}
 
 
@@ -163,11 +183,16 @@ def solution(qtype: str, payload: dict, prompt: str, subject: str):
         return payload["choices"][0]
     if qtype == "letters":
         return payload["word"]
+    if qtype == "sort":
+        return [list(p) for p in payload["items"]]
     return list(payload["items"])
 
 
 def describe_solution(qtype: str, payload: dict, prompt: str, subject: str) -> str:
     value = solution(qtype, payload, prompt, subject)
+    if qtype == "sort":
+        groups = payload["groups"]
+        return "; ".join(f"{groups[g]}: " + ", ".join(t for t, gi in value if gi == g) for g in (0, 1))
     return " → ".join(value) if isinstance(value, list) else str(value)
 
 
@@ -175,6 +200,13 @@ def check(subject: str, qtype: str, payload: dict, prompt: str, submitted, accur
     """Score a submission. Returns (passed, score 0-100)."""
     if qtype == "order":
         ok = isinstance(submitted, list) and [str(s).strip() for s in submitted] == payload["items"]
+        return ok, 100 if ok else 0
+    if qtype == "sort":
+        try:
+            given = {str(text).strip(): int(group) for text, group in submitted}
+        except (TypeError, ValueError):
+            return False, 0
+        ok = given == {text: group for text, group in payload["items"]}
         return ok, 100 if ok else 0
     if not isinstance(submitted, str):
         return False, 0

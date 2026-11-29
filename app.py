@@ -34,7 +34,13 @@ import questions as qlib
 ROOT = Path(__file__).resolve().parent
 load_dotenv(ROOT / ".env")
 
-KINDS = ("math", "typing", "spelling")
+KINDS = ("math", "typing", "spelling", "reading", "science")
+PASSAGE_KINDS = ("reading", "science")  # rounds built around a passage or Learn card
+NEW_SUBJECTS = {  # off until a parent switches them on; days are Python weekdays (Mon=0)
+    "reading": ("Reading", "024"),
+    "science": ("Science", "13"),
+}
+EVERY_DAY = "0123456"
 DEFAULT_YOUTUBE_URL = "https://families.youtube.com/"
 WEAK_SECRETS = {"", "change-this", "replace-with-long-random-value"}
 DEFAULT_MISSIONS = {
@@ -132,7 +138,13 @@ def init_schema(c: sqlite3.Connection) -> None:
     # Retire the removed handwriting mission type.
     c.execute("delete from missions where kind='handwriting'")
     legacy = {r["key"]: r["value"] for r in c.execute("select key, value from settings")}
+    add_column(c, "mission_config", "days", f"text default '{EVERY_DAY}'")
     for order, kind in enumerate(KINDS):
+        if kind in NEW_SUBJECTS:
+            title, days = NEW_SUBJECTS[kind]
+            c.execute("insert or ignore into mission_config(kind, title, active, required, prompt, answer, "
+                      "sort_order, days) values(?,?,0,1,'','',?,?)", (kind, title, order, days))
+            continue
         title, prompt, answer, hint = DEFAULT_MISSIONS[kind]
         # Carry forward a question published before mission_config existed.
         prompt = legacy.get(kind + "_prompt", prompt)
@@ -159,7 +171,7 @@ def init_schema(c: sqlite3.Connection) -> None:
 def seed_question_bank(c) -> None:
     """One-time carry-over of the older single question per subject, and of old Claude drafts."""
     for kind in KINDS:
-        if get_setting(c, "bank_seeded_" + kind):
+        if get_setting(c, "bank_seeded_" + kind) or kind in NEW_SUBJECTS:
             continue
         cfg = c.execute("select * from mission_config where kind=?", (kind,)).fetchone()
         raw = {"prompt": cfg["prompt"], "answer": cfg["answer"], "hint": cfg["hint"], "explanation": cfg["explanation"]}
@@ -213,9 +225,14 @@ def log(c, message: str) -> None:
 # --------------------------------------------------------------------------
 # Missions and the daily gate
 # --------------------------------------------------------------------------
+def weekday() -> str:
+    return str(date.fromisoformat(today()).weekday())
+
+
 def ensure_today(c) -> None:
-    """Create today's mission rows for every active mission (also handles midnight rollover)."""
-    for cfg in c.execute("select kind, title from mission_config where active=1").fetchall():
+    """Create today's mission rows for every active mission scheduled today (handles midnight rollover)."""
+    for cfg in c.execute("select kind, title from mission_config where active=1 and instr(days, ?) > 0",
+                         (weekday(),)).fetchall():
         exists = c.execute("select 1 from missions where day=? and kind=?", (today(), cfg["kind"])).fetchone()
         if not exists:
             c.execute("insert into missions(day,kind,title) values(?,?,?)", (today(), cfg["kind"], cfg["title"]))
@@ -227,8 +244,8 @@ def today_missions(c) -> list:
     rows = c.execute(
         """select m.id, m.kind, m.status, m.score, g.title, g.required
            from missions m join mission_config g on g.kind = m.kind
-           where m.day=? and g.active=1 order by g.sort_order, m.id""",
-        (today(),),
+           where m.day=? and g.active=1 and instr(g.days, ?) > 0 order by g.sort_order, m.id""",
+        (today(), weekday()),
     )
     return [dict(r) for r in rows]
 
@@ -621,8 +638,8 @@ def active_mission(c, kind: str):
     ensure_today(c)
     return c.execute(
         """select m.id, m.status from missions m join mission_config g on g.kind = m.kind
-           where m.day=? and m.kind=? and g.active=1""",
-        (today(), kind),
+           where m.day=? and m.kind=? and g.active=1 and instr(g.days, ?) > 0""",
+        (today(), kind, weekday()),
     ).fetchone()
 
 
@@ -685,6 +702,13 @@ def record_result(c, question_id: int, result: str) -> None:
     )
 
 
+def pass_mark(c, total: int) -> int:
+    """Correct answers needed: the parent's ratio (default 4 of 5) applied to the round's real size."""
+    size = int(get_setting(c, "round_size", "5"))
+    wanted = int(get_setting(c, "round_pass", "4"))
+    return min(total, max(1, int(total * wanted / size + 0.5)))
+
+
 def round_progress(rnd) -> dict:
     return {"position": rnd["position"], "total": len(json.loads(rnd["question_ids"])),
             "results": json.loads(rnd["results"])}
@@ -730,7 +754,8 @@ async def round_answer(kind: str, request: Request):
     if isinstance(submitted, str):
         submitted = submitted[:500]
     elif isinstance(submitted, list):
-        submitted = [str(x)[:100] for x in submitted[:12]]
+        submitted = [[str(x[0])[:100], x[1]] if isinstance(x, list) and len(x) == 2 else str(x)[:100]
+                     for x in submitted[:12]]
     else:
         raise HTTPException(400, "Invalid answer")
     with database() as c:
@@ -783,7 +808,7 @@ async def round_answer(kind: str, request: Request):
                       (position, json.dumps(results), mission["id"]))
         else:
             right = sum(r in ("first", "second") for r in results)
-            needed = min(int(get_setting(c, "round_pass", "4")), total)
+            needed = pass_mark(c, total)
             if right >= needed:
                 pct = round(right / total * 100)
                 c.execute("update missions set status='complete', score=? where id=?", (pct, mission["id"]))
@@ -1088,7 +1113,8 @@ def save_settings(
 
 
 @app.post("/parent/mission/{kind}", dependencies=[Depends(parent_post)])
-def save_mission(kind: str, title: str = Form(...), active: str = Form(""), required: str = Form("")):
+def save_mission(kind: str, title: str = Form(...), active: str = Form(""), required: str = Form(""),
+                 days: list[str] = Form(default=[]), days_present: str = Form("")):
     if kind not in KINDS:
         raise HTTPException(404)
     title = clean(title, 40)
@@ -1097,6 +1123,11 @@ def save_mission(kind: str, title: str = Form(...), active: str = Form(""), requ
     with database() as c:
         c.execute("update mission_config set title=?, active=?, required=? where kind=?",
                   (title, int(bool(active)), int(bool(required)), kind))
+        if days_present:
+            chosen = "".join(sorted({d for d in days if d in EVERY_DAY and len(d) == 1}))
+            if not chosen:
+                raise HTTPException(400, "Pick at least one day (or untick Active to turn the mission off)")
+            c.execute("update mission_config set days=? where kind=?", (chosen, kind))
         log(c, f"{kind} mission settings saved")
     return back("missions")
 
@@ -1270,10 +1301,15 @@ QUESTION_SCHEMA = {
         "answer": {"type": "string"},
         "wrong_choices": {"type": "array", "items": {"type": "string"}},
         "items": {"type": "array", "items": {"type": "string"}},
+        "groups": {"type": "array", "items": {"type": "string"}},
+        "sort_items": {"type": "array", "items": {
+            "type": "object", "properties": {"text": {"type": "string"}, "group": {"type": "integer"}},
+            "required": ["text", "group"], "additionalProperties": False}},
         "hint": {"type": "string"},
         "explanation": {"type": "string"},
     },
-    "required": ["qtype", "prompt", "answer", "wrong_choices", "items", "hint", "explanation"],
+    "required": ["qtype", "prompt", "answer", "wrong_choices", "items", "groups", "sort_items", "hint",
+                 "explanation"],
     "additionalProperties": False,
 }
 BATCH_SCHEMA = {
@@ -1287,6 +1323,7 @@ TYPE_RULES = {
     "choice": "choice: multiple choice. 'answer' is the correct option; 'wrong_choices' has 3 plausible wrong options.",
     "letters": "letters: the child builds a word from scrambled letters. 'prompt' is a clue (never the word itself); 'answer' is one lowercase word of letters only.",
     "order": "order: the child puts 3 to 6 items in order. 'items' lists them in the correct order; 'prompt' says how to order them.",
+    "sort": "sort: the child sorts 4 to 8 items into two groups. 'groups' has the two group names; 'sort_items' lists each item with its group (0 or 1).",
 }
 MAX_IMAGES = 5
 
@@ -1374,9 +1411,11 @@ async def ai_homework(
 def add_manual_question(
     subject: str = Form(...), qtype: str = Form("entry"), prompt: str = Form(...), answer: str = Form(""),
     wrong_choices: str = Form(""), items: str = Form(""), hint: str = Form(""), explanation: str = Form(""),
+    group_a: str = Form(""), group_b: str = Form(""), items_a: str = Form(""), items_b: str = Form(""),
 ):
     raw = {"qtype": qtype, "prompt": prompt, "answer": answer, "wrong_choices": wrong_choices,
-           "items": items, "hint": hint, "explanation": explanation}
+           "items": items, "hint": hint, "explanation": explanation,
+           "group_a": group_a, "group_b": group_b, "items_a": items_a, "items_b": items_b}
     try:
         qlib.normalize(subject, raw)
     except ValueError as error:

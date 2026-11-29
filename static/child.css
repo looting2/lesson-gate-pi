@@ -68,3 +68,12 @@ blockquote{margin:0 0 16px;padding:15px;background:#eff6ff;border-left:5px solid
 .typing-target .cur{background:#fde68a;border-radius:3px}
 .shake{animation:shake .3s}
 @keyframes shake{25%{transform:translateX(-6px)}75%{transform:translateX(6px)}}
+
+/* Sort into two groups */
+.chip.picked{outline:4px solid #fbbf24;outline-offset:2px}
+.sort-boxes{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin:6px 0 18px}
+.sort-box{min-height:130px;border:3px dashed #cbd5e1;border-radius:16px;padding:10px;display:flex;flex-wrap:wrap;gap:8px;align-content:flex-start;justify-content:center}
+.sort-box.ready{border-color:#2563eb;background:#eff6ff}
+.sort-head{width:100%;background:#475569;font-size:20px}
+.sort-box.ready .sort-head{background:#2563eb}
+@media(max-width:560px){.sort-boxes{grid-template-columns:1fr}}

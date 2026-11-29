@@ -947,3 +947,80 @@ def test_missing_policy_file_is_reported_not_fatal(parent, monkeypatch, tmp_path
 
 def test_browser_lock_requires_parent(client):
     assert client.post("/parent/browser-lock", data={}).status_code == 403
+
+
+# ---- new subjects, weekday schedule, sort type ---------------------------
+def mission_form(client, kind, **fields):
+    data = {"csrf_token": csrf(client), "title": kind.title(), "active": "1", "required": "1", **fields}
+    return client.post(f"/parent/mission/{kind}", data=data)
+
+
+def test_reading_and_science_start_switched_off(client):
+    html = client.get("/").text
+    assert "Reading" not in html and "Science" not in html
+    with lesson_app.database() as c:
+        days = dict(c.execute("select kind, days from mission_config").fetchall())
+    assert days["reading"] == "024" and days["science"] == "13" and days["math"] == "0123456"
+
+
+def test_weekday_schedule(parent, monkeypatch):
+    monkeypatch.setattr(lesson_app, "today", lambda: "2030-01-07")  # a Monday
+    r = parent.post("/parent/mission/math", data={"csrf_token": csrf(parent), "title": "Math", "active": "1",
+                                                  "required": "1", "days_present": "1", "days": ["1", "3"]})
+    assert r.status_code == 303
+    assert "Math" not in parent.get("/").text.split('class="sidebar"')[1].split("</nav>")[0]
+    monkeypatch.setattr(lesson_app, "today", lambda: "2030-01-08")  # Tuesday
+    assert "Math" in parent.get("/").text.split('class="sidebar"')[1].split("</nav>")[0]
+    with lesson_app.database() as c:
+        assert "math" in [m["kind"] for m in lesson_app.today_missions(c)]
+
+
+def test_unscheduled_required_mission_does_not_block_rewards(parent, monkeypatch):
+    monkeypatch.setattr(lesson_app, "today", lambda: "2030-01-07")  # Monday
+    parent.post("/parent/mission/spelling", data={"csrf_token": csrf(parent), "title": "Spelling", "active": "1",
+                                                  "required": "1", "days_present": "1", "days": ["5"]})
+    complete_all(parent)
+    assert parent.get("/youtube-kids").status_code == 302
+
+
+def test_no_days_rejected(parent):
+    r = parent.post("/parent/mission/math", data={"csrf_token": csrf(parent), "title": "Math", "active": "1",
+                                                  "days_present": "1"})
+    assert r.status_code == 400
+
+
+def test_sort_question(parent):
+    retire_seed_questions(parent)
+    r = add_question(parent, "math", "Even or odd?", qtype="sort", group_a="Even", group_b="Odd",
+                     items_a="2\n8", items_b="3\n7\n9")
+    assert r.status_code == 303
+    q = current(parent, "math")["question"]
+    assert q["groups"] == ["Even", "Odd"] and sorted(q["sort_items"]) == ["2", "3", "7", "8", "9"]
+    assert "Even" in json.dumps(q) and not any(isinstance(x, list) for x in q["sort_items"])
+    wrong = [["2", 1], ["8", 0], ["3", 1], ["7", 1], ["9", 1]]
+    assert not post_answer(parent, "math", q["id"], wrong).json()["correct"]
+    right = [["2", 0], ["8", 0], ["3", 1], ["7", 1], ["9", 1]]
+    assert post_answer(parent, "math", q["id"], right).json()["complete"]
+
+
+@pytest.mark.parametrize("fields", [
+    {"group_a": "A", "group_b": "A", "items_a": "1\n2", "items_b": "3\n4"},   # same group names
+    {"group_a": "A", "group_b": "B", "items_a": "1\n2\n3\n4", "items_b": ""},  # one group empty
+    {"group_a": "A", "group_b": "B", "items_a": "1", "items_b": "2"},         # too few items
+])
+def test_invalid_sort_rejected(parent, fields):
+    assert add_question(parent, "math", "Sort", qtype="sort", **fields).status_code == 400
+
+
+def test_sort_from_claude_shape():
+    qtype, payload, *_ = qlib.normalize("science", {
+        "qtype": "sort", "prompt": "Living or not?", "groups": ["Living", "Not living"],
+        "sort_items": [{"text": "tree", "group": 0}, {"text": "rock", "group": 1},
+                       {"text": "dog", "group": 0}, {"text": "cloud", "group": 1}]})
+    assert payload["items"] == [["tree", 0], ["rock", 1], ["dog", 0], ["cloud", 1]]
+    assert qlib.describe_solution(qtype, payload, "", "science") == "Living: tree, dog; Not living: rock, cloud"
+
+
+def test_pass_mark_scales_with_round_size(parent):
+    with lesson_app.database() as c:
+        assert [lesson_app.pass_mark(c, n) for n in (1, 2, 3, 4, 5)] == [1, 2, 2, 3, 4]

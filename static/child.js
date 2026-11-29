@@ -85,7 +85,7 @@
   function render() {
     clearKeys();
     body.replaceChildren();
-    ({entry: buildEntry, choice: buildChoice, letters: buildLetters, order: buildOrder})[current.qtype]();
+    ({entry: buildEntry, choice: buildChoice, letters: buildLetters, order: buildOrder, sort: buildSort})[current.qtype]();
   }
 
   async function submit(value) {
@@ -100,7 +100,7 @@
       if (data.complete) { setTimeout(() => window.location.replace('/'), 1800); return; }
       if (data.advance || data.round_failed) { setTimeout(load, data.revealed ? 3200 : 1400); return; }
       busy = false;
-      if (current.qtype === 'letters' || current.qtype === 'order') render();  // clear tiles for another try
+      if (['letters', 'order', 'sort'].includes(current.qtype)) render();  // clear tiles for another try
     } catch (e) {
       show('Could not reach Lesson Gate. Ask a parent for help.', 'try');
       busy = false;
@@ -238,6 +238,47 @@
     check.type = 'button';
     check.addEventListener('click', () => { if (chosen.length === items.length) submit(chosen.map((t) => t.text)); else show('Place every item first.', 'try'); });
     body.append(seq, pool, check);
+    draw();
+  }
+
+  // Sort: click an item, then the group it belongs to. Click a placed item to take it back.
+  function buildSort() {
+    const items = current.sort_items.map((text) => ({text, group: null}));
+    let picked = null;
+    const pool = el('div', 'tiles-row');
+    const boxes = el('div', 'sort-boxes');
+    const draw = () => {
+      pool.replaceChildren();
+      items.filter((t) => t.group === null).forEach((t) => {
+        const b = el('button', 'chip' + (picked === t ? ' picked' : ''), t.text);
+        b.type = 'button';
+        b.addEventListener('click', () => { picked = picked === t ? null : t; draw(); });
+        pool.appendChild(b);
+      });
+      if (!items.some((t) => t.group === null)) pool.appendChild(el('span', 'hintline', 'All sorted! Check your work.'));
+      boxes.replaceChildren();
+      current.groups.forEach((name, g) => {
+        const box = el('div', 'sort-box' + (picked ? ' ready' : ''));
+        const head = el('button', 'sort-head', name);
+        head.type = 'button';
+        head.addEventListener('click', () => { if (picked) { picked.group = g; picked = null; draw(); } });
+        box.appendChild(head);
+        items.filter((t) => t.group === g).forEach((t) => {
+          const b = el('button', 'chip placed', t.text);
+          b.type = 'button';
+          b.addEventListener('click', () => { t.group = null; draw(); });
+          box.appendChild(b);
+        });
+        boxes.appendChild(box);
+      });
+    };
+    const check = el('button', 'submit', 'Check My Work');
+    check.type = 'button';
+    check.addEventListener('click', () => {
+      if (items.some((t) => t.group === null)) { show('Put every item in a group first.', 'try'); return; }
+      submit(items.map((t) => [t.text, t.group]));
+    });
+    body.append(pool, boxes, check);
     draw();
   }
 
