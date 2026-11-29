@@ -1009,7 +1009,19 @@ def open_steam_link() -> None:
     command = shlex.split(os.getenv("STEAMLINK_COMMAND", "steamlink"))
     if not command or not shutil.which(command[0]):
         raise HTTPException(500, "Steam Link is not installed on this Pi.")
-    _steamlink_process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    _steamlink_process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                          env=desktop_env())
+
+
+def desktop_env() -> dict:
+    """Environment that puts a program on the Pi's monitor. Lesson Gate runs as a background service
+    with no display of its own, so point programs at the desktop session (Wayland, plus Xwayland)."""
+    runtime, display = wayland_session()
+    env = {**os.environ, "XDG_RUNTIME_DIR": runtime}
+    if display:
+        env["WAYLAND_DISPLAY"] = display
+    env.setdefault("DISPLAY", ":0")
+    return env
 
 
 def steam_app_id(value: str):
@@ -2553,7 +2565,7 @@ def capture_screen() -> bytes:
     runtime, display = wayland_session()
     if not display:
         raise ValueError("The Pi's desktop does not seem to be running.")
-    env = {**os.environ, "XDG_RUNTIME_DIR": runtime, "WAYLAND_DISPLAY": display}
+    env = desktop_env()
     try:
         return subprocess.run([grim, "-t", "png", "-"], capture_output=True, timeout=15, env=env, check=True).stdout
     except (subprocess.SubprocessError, OSError):

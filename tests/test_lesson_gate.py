@@ -1703,3 +1703,27 @@ def test_test_key_reports_results(parent, monkeypatch):
 def test_claude_settings_require_parent(client):
     for path in ("/parent/claude", "/parent/claude/test", "/parent/claude/remove-key"):
         assert client.post(path, data={}).status_code == 403
+
+
+def test_steam_link_starts_on_the_desktop(monkeypatch, tmp_path):
+    (tmp_path / "wayland-0").touch()
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.setattr(lesson_app.shutil, "which", lambda name: "/usr/bin/steamlink")
+    monkeypatch.setattr(lesson_app, "_steamlink_process", None)
+    seen = {}
+
+    class Proc:
+        def poll(self):
+            return None
+
+    def fake_popen(cmd, **kwargs):
+        seen.update(cmd=cmd, env=kwargs["env"])
+        return Proc()
+
+    monkeypatch.setattr(lesson_app.subprocess, "Popen", fake_popen)
+    lesson_app.open_steam_link()
+    assert seen["cmd"] == ["steamlink"]
+    assert seen["env"]["WAYLAND_DISPLAY"] == "wayland-0" and seen["env"]["DISPLAY"] == ":0"
+    assert seen["env"]["XDG_RUNTIME_DIR"] == str(tmp_path)
