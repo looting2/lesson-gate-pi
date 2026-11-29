@@ -346,7 +346,8 @@
           {% endif %}
           {% for d in items %}
             <hr>
-            <p><span class="badge">{{ d.type_label }}</span> {{ d.prompt }}<br>
+            {% if d.has_visual %}<img class="q-thumb" src="/parent/questions/{{ d.id }}/visual.svg?v={{ v }}" alt="Question picture">{% endif %}
+            <p><span class="badge">{{ d.type_label }}</span>{% if d.standard %} <span class="badge std">{{ d.standard.split(' ')[0] }}</span>{% endif %} {{ d.prompt }}<br>
               <b>Answer:</b> {{ d.answer_text }}{% if d.wrong_text %}<br><b>Wrong choices:</b> {{ d.wrong_text }}{% endif %}
               {% if d.hint %}<br><b>Hint:</b> {{ d.hint }}{% endif %}{% if d.explanation %}<br><b>Explanation:</b> {{ d.explanation }}{% endif %}
               {% if d.flag %}<br><span class="error">{{ d.flag }}</span>{% endif %}
@@ -436,7 +437,7 @@
             <select name="subject">{% for k in kinds %}<option value="{{ k }}">{{ k|capitalize }}</option>{% endfor %}</select></label>
           <label>Type
             <select name="qtype">{% for t, label in type_labels.items() %}<option value="{{ t }}">{{ label }}</option>{% endfor %}</select></label>
-          <p><small>Allowed: Math (type, choice, order, sort), Spelling (build the word, type, choice), Typing (type), Reading (choice, type, order), Science (choice, type, order, sort).</small></p>
+          <p><small>Allowed: Math (type, choice, order, sort, set the clock, shade the fraction), Spelling (build the word, type, choice), Typing (type), Reading (choice, type, order), Science (choice, type, order, sort).</small></p>
           <label>Question (for Build the word, a clue like "A place where you learn"; for Typing, the sentence)
             <input name="prompt" maxlength="300" required></label>
           <label>Correct answer (not used for Put in order)
@@ -449,6 +450,18 @@
           <label>Items in the first group, one per line <textarea name="items_a" rows="2"></textarea></label>
           <label>Second group name <input name="group_b" maxlength="40" placeholder="Not living"></label>
           <label>Items in the second group, one per line <textarea name="items_b" rows="2"></textarea></label>
+          <fieldset class="picture-fields">
+            <legend>Picture (math and science, optional)</legend>
+            <label>Picture <select name="picture_type" style="width:auto">
+              <option value="">No picture</option>
+              {% for t, label in picture_labels.items() %}<option value="{{ t }}">{{ label }}</option>{% endfor %}
+            </select></label>
+            <label>Picture details <input name="picture_text" maxlength="200" data-examples='{{ picture_examples|tojson }}'></label>
+            <p class="hintline picture-example"></p>
+            <p class="hintline">For <b>Set the clock</b>, put the time in Correct answer (like 4:30). For <b>Shade the fraction</b>, put the fraction in Correct answer (like 3/4) and optionally the number of parts and the shape here:
+              <input name="parts" maxlength="2" placeholder="parts, e.g. 8" style="width:140px;display:inline-block">
+              <select name="shape" style="width:auto;display:inline-block"><option value="bar">bar</option><option value="circle">circle</option></select></p>
+          </fieldset>
           <label>Hint <input name="hint" maxlength="300"></label>
           <label>Explanation <input name="explanation" maxlength="600"></label>
           <button>Add question</button>
@@ -494,7 +507,8 @@
             <summary>{{ k|capitalize }} ({{ counts[k] }} approved)</summary>
             {% for d in bank if d.subject == k %}
               <div class="bank-item">
-                <p><span class="badge {{ 'ok' if d.status == 'approved' }}">{{ d.status }}</span> <span class="badge">{{ d.type_label }}</span>
+                {% if d.has_visual %}<img class="q-thumb" src="/parent/questions/{{ d.id }}/visual.svg?v={{ v }}" alt="Question picture">{% endif %}
+                <p><span class="badge {{ 'ok' if d.status == 'approved' }}">{{ d.status }}</span> <span class="badge">{{ d.type_label }}</span>{% if d.standard %} <span class="badge std" title="{{ d.standard }}">{{ d.standard.split(' ')[0] }}</span>{% endif %}
                   {{ d.prompt }} <b>→</b> {{ d.answer_text }}{% if d.flag %} <span class="error">{{ d.flag }}</span>{% endif %}</p>
                 <div class="row">
                   {% if d.status == 'approved' %}

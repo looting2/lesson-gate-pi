@@ -2145,3 +2145,152 @@ def test_child_screen_button_keeps_a_remote_parent_signed_in(parent):
     assert "Parent Control Center" in parent.get("/parent").text
     parent.post("/logout", data={"sign_out": "1"})
     assert "Parent access" in parent.get("/parent").text
+
+
+# ---- curriculum pictures ---------------------------------------------------------
+import visuals
+
+PICTURES = [
+    ({"type": "clock", "hour": 3, "minute": 45}, "3:45"),
+    ({"type": "fraction", "shape": "bar", "parts": 8, "shaded": 3}, "3/8"),
+    ({"type": "fraction", "shape": "circle", "parts": 4, "shaded": 1}, "1/4"),
+    ({"type": "array", "rows": 3, "cols": 4, "item": "star"}, "12"),
+    ({"type": "number_line", "start": 0, "end": 2, "ticks_per_unit": 4, "mark": 3}, "3/4"),
+    ({"type": "number_line", "start": 0, "end": 10, "mark": 7}, "7"),
+    ({"type": "area", "rects": [[0, 0, 4, 3]]}, "12"),
+    ({"type": "perimeter", "rects": [[0, 0, 4, 3]]}, "14"),
+    ({"type": "area", "rects": [[0, 0, 3, 2], [0, 2, 1, 2]]}, "8"),       # an L shape
+    ({"type": "perimeter", "rects": [[0, 0, 3, 2], [0, 2, 1, 2]]}, "14"),
+    ({"type": "money", "coins": {"quarter": 2, "dime": 1, "penny": 3}, "bills": {"one": 1}}, "$1.63"),
+    ({"type": "base_ten", "hundreds": 2, "tens": 3, "ones": 5}, "235"),
+]
+
+
+@pytest.mark.parametrize("picture,answer", PICTURES)
+def test_pictures_draw_and_know_their_answer(picture, answer):
+    clean = visuals.validate(picture)
+    svg = visuals.render(clean)
+    assert svg.startswith("<svg") and 'width="' in svg and "<script" not in svg
+    kind, value = visuals.shown(clean)
+    assert visuals.answer_matches(kind, value, answer)
+
+
+@pytest.mark.parametrize("kind,value,good,bad", [
+    ("time", (3, 45), ["3:45", "03:45", "3:45 pm"], ["3:40", "4:45"]),
+    ("fraction", visuals.Fraction(3, 4), ["3/4", "6/8", "0.75"], ["3/8", "4/3"]),
+    ("fraction", visuals.Fraction(7, 4), ["1 3/4", "7/4"], ["1 1/4"]),
+    ("money", 163, ["$1.63", "1.63", "163¢", "163 cents"], ["$1.36", "63¢"]),
+    ("number", visuals.Fraction(12), ["12"], ["13", "twelve"]),
+])
+def test_equivalent_answers_accepted(kind, value, good, bad):
+    assert all(visuals.answer_matches(kind, value, g) for g in good)
+    assert not any(visuals.answer_matches(kind, value, b) for b in bad)
+
+
+@pytest.mark.parametrize("picture", [
+    {"type": "clock", "hour": 13, "minute": 0},
+    {"type": "fraction", "parts": 4, "shaded": 5},
+    {"type": "array", "rows": 0, "cols": 3},
+    {"type": "number_line", "start": 0, "end": 50, "ticks_per_unit": 4, "mark": 1},
+    {"type": "bar_graph", "categories": [{"label": "A", "value": 3}]},
+    {"type": "area", "rects": [[0, 0, 2, 2], [5, 5, 2, 2]]},   # two separate pieces
+    {"type": "money", "coins": {}, "bills": {}},
+    {"type": "dragon"},
+])
+def test_bad_pictures_rejected(picture):
+    with pytest.raises(ValueError):
+        visuals.validate(picture)
+
+
+def test_graph_labels_are_escaped():
+    svg = visuals.render(visuals.validate({"type": "bar_graph", "title": "<b>x</b>",
+                                           "categories": [{"label": "<i>Cats</i>", "value": 3},
+                                                          {"label": "Dogs", "value": 5}]}))
+    assert "<i>" not in svg and "&lt;i&gt;" in svg
+
+
+def test_answer_that_does_not_match_the_picture_is_rejected():
+    with pytest.raises(ValueError, match="does not match the picture"):
+        qlib.normalize("math", {"qtype": "entry", "prompt": "What time is it?", "answer": "3:40",
+                                "visual": {"type": "clock", "hour": 3, "minute": 45}})
+    with pytest.raises(ValueError, match="wrong choice also matches"):
+        qlib.normalize("math", {"qtype": "choice", "prompt": "What fraction is shaded?", "answer": "1/2",
+                                "wrong_choices": ["2/4", "1/3"], "visual": {"type": "fraction", "parts": 4, "shaded": 2}})
+    with pytest.raises(ValueError):
+        qlib.normalize("spelling", {"qtype": "entry", "prompt": "x", "answer": "x",
+                                    "visual": {"type": "clock", "hour": 3, "minute": 0}})
+
+
+def test_graph_question_is_flagged_when_the_number_is_not_on_the_graph():
+    graph = {"type": "bar_graph", "categories": [{"label": "Cats", "value": 5}, {"label": "Dogs", "value": 3}]}
+    _, ok, *_ = qlib.normalize("math", {"qtype": "entry", "prompt": "How many more cats?", "answer": "2", "visual": graph})
+    _, off, *_ = qlib.normalize("math", {"qtype": "entry", "prompt": "How many more cats?", "answer": "4", "visual": graph})
+    assert "flag" not in ok and "flag" in off
+
+
+def test_picture_question_round_trip(parent):
+    retire_seed_questions(parent)
+    r = add_question(parent, "math", "How much money is shown?", "$1.35", picture_type="money",
+                     picture_text="5 quarters, 1 dime")
+    assert r.status_code == 303
+    q = current(parent, "math")["question"]
+    assert q["has_visual"] is True and "1.35" not in json.dumps(q)
+    pic = parent.get("/round/math/visual.svg")
+    assert pic.status_code == 200 and pic.headers["content-type"].startswith("image/svg+xml")
+    assert "default-src 'none'" in pic.headers["content-security-policy"]
+    assert post_answer(parent, "math", q["id"], "135¢").json()["complete"]  # equivalent form accepted
+
+
+def test_set_the_clock(parent):
+    retire_seed_questions(parent)
+    assert add_question(parent, "math", "Show 4:30 on the clock.", "4:30", qtype="set_clock").status_code == 303
+    assert add_question(parent, "math", "Show 4:32", "4:32", qtype="set_clock").status_code == 400  # 5-minute steps
+    q = current(parent, "math")["question"]
+    assert q["qtype"] == "set_clock" and set(q) == {"id", "qtype", "prompt", "can_speak", "strict"}
+    assert not post_answer(parent, "math", q["id"], "6:20").json()["correct"]
+    assert post_answer(parent, "math", q["id"], "4:30").json()["complete"]
+
+
+def test_shade_the_fraction(parent):
+    retire_seed_questions(parent)
+    assert add_question(parent, "math", "Shade 1/2 of the bar.", "1/2", qtype="shade_fraction", parts="8").status_code == 303
+    assert add_question(parent, "math", "Shade 1/3", "1/3", qtype="shade_fraction", parts="8").status_code == 400
+    q = current(parent, "math")["question"]
+    assert q["parts"] == 8 and q["shape"] == "bar" and "shaded" not in q
+    assert not post_answer(parent, "math", q["id"], "3").json()["correct"]
+    assert post_answer(parent, "math", q["id"], "4").json()["complete"]
+
+
+@pytest.mark.parametrize("kind,text,expected", [
+    ("clock", "3:45", {"hour": 3, "minute": 45}),
+    ("fraction", "circle 1/4", {"shape": "circle", "parts": 4, "shaded": 1}),
+    ("array", "3 x 4 stars", {"rows": 3, "cols": 4, "item": "star"}),
+    ("number_line", "0-2 step 1/4 at 3/4", {"start": 0, "end": 2, "ticks_per_unit": 4, "mark": 3}),
+    ("bar_graph", "Cats 5, Dogs 3, Fish 2", {"scale": 1}),
+    ("area", "4 x 3", {"rects": [[0, 0, 4, 3]]}),
+    ("money", "2 quarters, 1 dime, 3 pennies, 1 one-dollar bill",
+     {"coins": {"quarter": 2, "dime": 1, "nickel": 0, "penny": 3}, "bills": {"one": 1, "five": 0}}),
+    ("base_ten", "235", {"hundreds": 2, "tens": 3, "ones": 5}),
+])
+def test_parent_picture_details(kind, text, expected):
+    picture = visuals.from_text(kind, text)
+    assert {k: picture[k] for k in expected} == expected
+
+
+def test_claude_picture_questions_checked(parent, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    base = {"wrong_choices": [], "items": [], "groups": [], "sort_items": [], "standard": "", "hint": "", "explanation": ""}
+    monkeypatch.setattr(lesson_app, "call_claude_batch", lambda *a: [
+        {**base, "qtype": "entry", "prompt": "What time is it?", "answer": "2:15",
+         "visual_json": '{"type": "clock", "hour": 2, "minute": 15}', "standard": "3.MD.A.1"},
+        {**base, "qtype": "entry", "prompt": "How many stars?", "answer": "13",          # wrong: 3 x 4 = 12
+         "visual_json": '{"type": "array", "rows": 3, "cols": 4, "item": "star"}'},
+        {**base, "qtype": "set_clock", "prompt": "Show 7:05", "answer": "7:05", "visual_json": ""},
+    ])
+    retire_seed_questions(parent)
+    upload(parent)
+    with lesson_app.database() as c:
+        prompts = [r[0] for r in c.execute("select prompt from questions where status='draft'")]
+    assert sorted(prompts) == ["Show 7:05", "What time is it?"]  # the mismatched array was dropped
+    page = parent.get("/parent").text
+    assert "visual.svg" in page and "3.MD.A.1" in page

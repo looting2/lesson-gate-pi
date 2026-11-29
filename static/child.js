@@ -119,7 +119,14 @@
   function render() {
     clearKeys();
     body.replaceChildren();
-    ({entry: buildEntry, choice: buildChoice, letters: buildLetters, order: buildOrder, sort: buildSort})[current.qtype]();
+    if (current.has_visual) {
+      const picture = el('img', 'q-visual');
+      picture.alt = 'Picture for this question';
+      picture.src = '/round/' + kind + '/visual.svg?q=' + current.id;
+      body.appendChild(picture);
+    }
+    ({entry: buildEntry, choice: buildChoice, letters: buildLetters, order: buildOrder, sort: buildSort,
+      set_clock: buildSetClock, shade_fraction: buildShadeFraction})[current.qtype]();
   }
 
   async function submit(value) {
@@ -134,7 +141,7 @@
       if (data.complete) { setTimeout(() => window.location.replace('/'), 1800); return; }
       if (data.advance || data.round_failed) { setTimeout(load, data.revealed ? 3200 : 1400); return; }
       busy = false;
-      if (['letters', 'order', 'sort'].includes(current.qtype)) render();  // clear tiles for another try
+      if (['letters', 'order', 'sort', 'shade_fraction'].includes(current.qtype)) render();  // fresh try
     } catch (e) {
       show('Could not reach Lesson Gate. Ask a parent for help.', 'try');
       busy = false;
@@ -314,6 +321,112 @@
     });
     body.append(pool, boxes, check);
     draw();
+  }
+
+  // ---- curriculum pictures he can work with --------------------------------
+  const SVG = 'http://www.w3.org/2000/svg';
+  function svgEl(tag, attrs) {
+    const node = document.createElementNS(SVG, tag);
+    Object.entries(attrs || {}).forEach(([k, v]) => node.setAttribute(k, v));
+    return node;
+  }
+
+  // Set the clock: drag either hand (or use the buttons). Minutes snap to 5; no digital read-out,
+  // so he has to read the clock face.
+  function buildSetClock() {
+    let hour = 12, minute = 0;
+    const size = 260, c = size / 2, r = size / 2 - 14;
+    const svg = svgEl('svg', {width: size, height: size, viewBox: `0 0 ${size} ${size}`, class: 'clock-set', role: 'img',
+                              'aria-label': 'A clock you can set'});
+    svg.appendChild(svgEl('circle', {cx: c, cy: c, r, fill: '#f8fafc', stroke: '#172554', 'stroke-width': 5}));
+    for (let i = 0; i < 60; i++) {
+      const a = i * 6 * Math.PI / 180, inner = r - (i % 5 === 0 ? 14 : 7);
+      svg.appendChild(svgEl('line', {x1: c + inner * Math.sin(a), y1: c - inner * Math.cos(a), x2: c + (r - 2) * Math.sin(a),
+        y2: c - (r - 2) * Math.cos(a), stroke: '#172554', 'stroke-width': i % 5 === 0 ? 3 : 1.5}));
+    }
+    for (let n = 1; n <= 12; n++) {
+      const a = n * 30 * Math.PI / 180;
+      const t = svgEl('text', {x: c + (r - 34) * Math.sin(a), y: c - (r - 34) * Math.cos(a) + 8, 'text-anchor': 'middle',
+        'font-size': 22, 'font-weight': 700, fill: '#172554', 'font-family': 'system-ui, sans-serif'});
+      t.textContent = n;
+      svg.appendChild(t);
+    }
+    const hourHand = svgEl('line', {x1: c, y1: c, stroke: '#172554', 'stroke-width': 10, 'stroke-linecap': 'round'});
+    const minuteHand = svgEl('line', {x1: c, y1: c, stroke: '#2563eb', 'stroke-width': 6, 'stroke-linecap': 'round'});
+    svg.append(hourHand, minuteHand, svgEl('circle', {cx: c, cy: c, r: 8, fill: '#172554'}));
+    const draw = () => {
+      const ha = ((hour % 12) + minute / 60) * 30 * Math.PI / 180, ma = minute * 6 * Math.PI / 180;
+      hourHand.setAttribute('x2', c + r * 0.5 * Math.sin(ha)); hourHand.setAttribute('y2', c - r * 0.5 * Math.cos(ha));
+      minuteHand.setAttribute('x2', c + r * 0.8 * Math.sin(ma)); minuteHand.setAttribute('y2', c - r * 0.8 * Math.cos(ma));
+    };
+    const angleAt = (event) => {
+      const box = svg.getBoundingClientRect();
+      const x = (event.clientX - box.left) * size / box.width - c, y = (event.clientY - box.top) * size / box.height - c;
+      return (Math.atan2(x, -y) * 180 / Math.PI + 360) % 360;
+    };
+    let dragging = null;
+    svg.addEventListener('pointerdown', (e) => {
+      const a = angleAt(e);
+      const gap = (target) => Math.min(Math.abs(a - target), 360 - Math.abs(a - target));
+      dragging = gap(minute * 6) <= gap(((hour % 12) + minute / 60) * 30) ? 'minute' : 'hour';
+      svg.setPointerCapture(e.pointerId);
+      move(e);
+    });
+    const move = (e) => {
+      if (!dragging) return;
+      const a = angleAt(e);
+      if (dragging === 'minute') minute = Math.round(a / 30) * 5 % 60;
+      else hour = (Math.round(a / 30 - minute / 60) + 12) % 12 || 12;
+      draw();
+    };
+    svg.addEventListener('pointermove', move);
+    svg.addEventListener('pointerup', () => { dragging = null; });
+    const buttons = el('div', 'row-actions');
+    [['Hour −', () => { hour = (hour + 10) % 12 + 1; }], ['Hour +', () => { hour = hour % 12 + 1; }],
+     ['Minutes −5', () => { minute = (minute + 55) % 60; }], ['Minutes +5', () => { minute = (minute + 5) % 60; }]]
+      .forEach(([label, action]) => {
+        const b = el('button', 'secondary', label);
+        b.type = 'button';
+        b.addEventListener('click', () => { action(); draw(); });
+        buttons.appendChild(b);
+      });
+    const check = el('button', 'submit', 'Check My Work');
+    check.type = 'button';
+    check.addEventListener('click', () => submit(hour + ':' + String(minute).padStart(2, '0')));
+    body.append(svg, buttons, check);
+    draw();
+  }
+
+  // Shade the fraction: click parts of the bar or circle to shade or unshade them.
+  function buildShadeFraction() {
+    const parts = current.parts, shaded = new Set();
+    const svg = current.shape === 'circle'
+      ? svgEl('svg', {width: 240, height: 240, viewBox: '0 0 240 240', class: 'shade-pic'})
+      : svgEl('svg', {width: 440, height: 120, viewBox: '0 0 440 120', class: 'shade-pic'});
+    const pieces = [];
+    for (let i = 0; i < parts; i++) {
+      let piece;
+      if (current.shape === 'circle') {
+        const c = 120, r = 105, a0 = 2 * Math.PI * i / parts, a1 = 2 * Math.PI * (i + 1) / parts;
+        piece = svgEl('path', {d: `M${c},${c} L${c + r * Math.sin(a0)},${c - r * Math.cos(a0)} A${r},${r} 0 0 1 ` +
+                                  `${c + r * Math.sin(a1)},${c - r * Math.cos(a1)} Z`});
+      } else {
+        const w = 420 / parts;
+        piece = svgEl('rect', {x: 10 + i * w, y: 20, width: w, height: 80});
+      }
+      piece.setAttribute('stroke', '#172554');
+      piece.setAttribute('stroke-width', 3);
+      piece.setAttribute('class', 'shade-part');
+      piece.addEventListener('click', () => { shaded.has(i) ? shaded.delete(i) : shaded.add(i); paint(); });
+      pieces.push(piece);
+      svg.appendChild(piece);
+    }
+    const paint = () => pieces.forEach((p, i) => p.setAttribute('fill', shaded.has(i) ? '#60a5fa' : '#ffffff'));
+    const check = el('button', 'submit', 'Check My Work');
+    check.type = 'button';
+    check.addEventListener('click', () => submit(String(shaded.size)));
+    body.append(svg, el('p', 'hintline', 'Click the parts to shade them.'), check);
+    paint();
   }
 
   load().catch(() => show('Could not reach Lesson Gate. Ask a parent for help.', 'try'));

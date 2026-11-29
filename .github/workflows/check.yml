@@ -14,6 +14,6 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install -r requirements-dev.txt
-      - run: python -m py_compile app.py questions.py sources.py
+      - run: python -m py_compile app.py questions.py sources.py visuals.py
       - run: bash -n install_pi.sh update.sh check_update.sh run.sh kiosk_loop.sh scripts/*.sh
       - run: pytest -q

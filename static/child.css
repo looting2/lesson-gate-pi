@@ -83,3 +83,9 @@ blockquote{margin:0 0 16px;padding:15px;background:#eff6ff;border-left:5px solid
 .passage h3{margin:0 0 8px;font-size:22px}
 .passage p{font-size:20px;line-height:1.6;margin:0 0 10px}
 .passage .credit{font-size:14px;color:#64748b}
+
+/* Curriculum pictures */
+.q-visual{display:block;max-width:100%;height:auto;margin:0 auto 16px;border-radius:12px}
+.clock-set{display:block;margin:0 auto 12px;touch-action:none;cursor:pointer;max-width:100%;height:auto}
+.shade-pic{display:block;margin:0 auto 6px;max-width:100%;height:auto}
+.shade-part{cursor:pointer}

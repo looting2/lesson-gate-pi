@@ -8,6 +8,7 @@ app.py            routes, scoring, database, Claude integration
 templates/        child.html, parent.html, login.html
 static/           app.css, child.css, child.js, parent.js, icons/
 questions.py      question types, validation and scoring
+visuals.py        curriculum pictures: validation, answer checks and SVG drawings
 sources.py        quote and copying checks for sourced passages
 scripts/          steam_host_helper.py (runs on the gaming PC), kiosk.sh, install_kiosk.sh, lesson-gate.service, hash_password.py
 tests/            pytest suite
@@ -33,6 +34,9 @@ Sign-in: on your own phone or PC you can tick "Keep me signed in on this device"
 Today's status and reward lock/unlock, mission questions (active / required), Claude question drafts, reward services and websites, allowed games, settings (child name, typing accuracy, YouTube address), weekly report and activity history. The demo answers are math `63`, spelling `school`, and the exact typing sentence; replace them with real questions.
 
 Rewards appear only when every required mission for today is complete, the parent has not locked rewards, and at least one mission is required. Completion is checked and stored on the server; completed missions cannot be reopened by the child (a parent can reopen one).
+
+## Curriculum pictures (math)
+Questions can show a picture tied to a Common Core Grade 3 standard: a clock (3.MD.A.1), a fraction bar or circle (3.NF.A.1), an array (3.OA.A.1), a number line with whole numbers or fractions (3.NF.A.2), a bar or picture graph (3.MD.B.3), area or perimeter on a grid (3.MD.C.6, 3.MD.D.8), coins and bills (2.MD.C.8 review) and base-ten blocks (3.NBT). There are also two hands-on types: **Set the clock** (drag the hands, or use the buttons; 5-minute steps, no digital read-out) and **Shade the fraction** (click the parts). Lesson Gate draws every picture itself from a few numbers (`visuals.py`); no AI image service is used and nothing is copied from published curricula. Because it knows the numbers behind a picture, it rejects any question whose answer doesn't match it (for Claude's drafts and your own), and it accepts equivalent answers such as 6/8 for 3/4, 135¢ for $1.35, or 04:30 for 4:30. Claude includes pictures and the standard code in homework sets and manager drafts; "Write one yourself" has a picture choice with plain details such as "3:45", "bar 3/8" or "2 quarters, 1 dime". The review screen shows each picture and its standard.
 
 ## Missions are short rounds
 Each mission is a round of questions drawn from the approved **question bank** (default 5 questions, 4 correct to pass; both are set in Settings). Question types: type the answer, multiple choice, build the word from letter tiles (with a "Hear the word" button), and put items in order. Everything works with clicks or the keyboard.

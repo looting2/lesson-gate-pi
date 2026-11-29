@@ -184,6 +184,20 @@
     new Audio('/parent/voice/sample.wav?' + query).play().catch(() => { sample.textContent = 'No voice available'; });
   });
 
+  // "Write one yourself": show an example of the picture details for the chosen picture type.
+  document.querySelectorAll('.picture-fields').forEach((box) => {
+    const select = box.querySelector('[name="picture_type"]');
+    const input = box.querySelector('[name="picture_text"]');
+    const example = box.querySelector('.picture-example');
+    const examples = JSON.parse(input.dataset.examples || '{}');
+    const update = () => {
+      example.textContent = select.value ? 'Example: ' + examples[select.value] : '';
+      input.placeholder = select.value ? examples[select.value] : '';
+    };
+    select.addEventListener('change', update);
+    update();
+  });
+
   const printButton = document.getElementById('print-report');
   if (printButton) printButton.addEventListener('click', () => window.print());
   open(location.hash.slice(1) || recall('lg-tab') || 'today');

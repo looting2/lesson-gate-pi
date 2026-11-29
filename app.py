@@ -32,6 +32,7 @@ from starlette.middleware.sessions import SessionMiddleware
 
 import questions as qlib
 import sources
+import visuals
 
 ROOT = Path(__file__).resolve().parent
 load_dotenv(ROOT / ".env")
@@ -989,6 +990,40 @@ async def round_answer(kind: str, request: Request):
         return reply
 
 
+SVG_HEADERS = {"Cache-Control": "no-store", "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'"}
+
+
+def picture_response(payload: dict) -> Response:
+    if not payload.get("visual"):
+        raise HTTPException(404)
+    return Response(visuals.render(payload["visual"]), media_type="image/svg+xml", headers=SVG_HEADERS)
+
+
+@app.get("/round/{kind}/visual.svg")
+def round_picture(kind: str):
+    """The current question's picture, drawn on the Pi from its numbers (shown as an image)."""
+    if kind not in KINDS:
+        raise HTTPException(404)
+    with database() as c:
+        mission = active_mission(c, kind)
+        rnd = get_round(c, mission["id"], kind) if mission and mission["status"] != "complete" else None
+        q = current_question(c, rnd) if rnd else None
+    if not q:
+        raise HTTPException(404)
+    return picture_response(json.loads(q["payload"]))
+
+
+@app.get("/parent/questions/{question_id}/visual.svg")
+def parent_question_picture(request: Request, question_id: int):
+    if not is_parent(request):
+        raise HTTPException(403)
+    with database() as c:
+        row = c.execute("select payload from questions where id=?", (question_id,)).fetchone()
+    if not row:
+        raise HTTPException(404)
+    return picture_response(json.loads(row["payload"]))
+
+
 @app.get("/round/{kind}/speak-passage")
 def round_speak_passage(kind: str):
     """Read the current passage aloud on the Pi."""
@@ -1225,6 +1260,8 @@ def parent(request: Request):
             item["type_label"] = qlib.TYPE_LABELS.get(row["qtype"], row["qtype"])
             item["answer_text"] = qlib.describe_solution(row["qtype"], payload, row["prompt"], row["subject"])
             item["wrong_text"] = ", ".join(payload.get("choices", [])[1:])
+            item["standard"] = payload.get("standard", "")
+            item["has_visual"] = bool(payload.get("visual"))
             bank.append(item)
         drafts = [q for q in bank if q["status"] == "draft"]
         passages = [dict(r) for r in c.execute("select * from passages order by id desc limit 200")]
@@ -1282,6 +1319,8 @@ def parent(request: Request):
             "screen": screen_time_summary(c),
             "kinds": KINDS,
             "type_labels": qlib.TYPE_LABELS,
+            "picture_labels": visuals.LABELS,
+            "picture_examples": visuals.EXAMPLES,
             "subject_types": qlib.SUBJECT_TYPES,
             "activity": [dict(r) for r in c.execute("select * from activity order by id desc limit 200")],
             "report": weekly_report(c),
@@ -1598,14 +1637,16 @@ QUESTION_SCHEMA = {
         "wrong_choices": {"type": "array", "items": {"type": "string"}},
         "items": {"type": "array", "items": {"type": "string"}},
         "groups": {"type": "array", "items": {"type": "string"}},
+        "visual_json": {"type": "string"},
+        "standard": {"type": "string"},
         "sort_items": {"type": "array", "items": {
             "type": "object", "properties": {"text": {"type": "string"}, "group": {"type": "integer"}},
             "required": ["text", "group"], "additionalProperties": False}},
         "hint": {"type": "string"},
         "explanation": {"type": "string"},
     },
-    "required": ["qtype", "prompt", "answer", "wrong_choices", "items", "groups", "sort_items", "hint",
-                 "explanation"],
+    "required": ["qtype", "prompt", "answer", "wrong_choices", "items", "groups", "sort_items", "visual_json",
+                 "standard", "hint", "explanation"],
     "additionalProperties": False,
 }
 BATCH_SCHEMA = {
@@ -1620,7 +1661,24 @@ TYPE_RULES = {
     "letters": "letters: the child builds a word from scrambled letters. 'prompt' is a clue (never the word itself); 'answer' is one lowercase word of letters only.",
     "order": "order: the child puts 3 to 6 items in order. 'items' lists them in the correct order; 'prompt' says how to order them.",
     "sort": "sort: the child sorts 4 to 8 items into two groups. 'groups' has the two group names; 'sort_items' lists each item with its group (0 or 1).",
+    "set_clock": "set_clock: the child drags the hands of a clock. 'prompt' says what to show (e.g. 'Show 4:30 on the clock'); 'answer' is the time like 4:30, in 5-minute steps.",
+    "shade_fraction": "shade_fraction: the child clicks parts of a picture to shade a fraction. 'answer' is the fraction like 3/4; 'visual_json' may give {\"shape\": \"bar\" or \"circle\", \"parts\": N} (N must split evenly into the fraction).",
 }
+PICTURE_RULES = (
+    "Any 'entry' or 'choice' math or science question may show a picture: put ONE JSON object in "
+    "'visual_json' (or an empty string for no picture). Lesson Gate draws it exactly and checks your answer "
+    "against it, so the answer must be what the picture shows. Picture types: "
+    '{"type":"clock","hour":1-12,"minute":0-59}; '
+    '{"type":"fraction","shape":"bar"|"circle","parts":2-12,"shaded":0-parts}; '
+    '{"type":"array","rows":1-10,"cols":1-10,"item":"dot"|"star"|"square"|"apple"}; '
+    '{"type":"number_line","start":0-100,"end":start+1..start+20,"ticks_per_unit":1-8,"mark":tick index}; '
+    '{"type":"bar_graph","style":"bar"|"picture","scale":1|2|5|10,"title":"...","categories":[{"label":"...","value":0-50}, 2-6 of them]}; '
+    '{"type":"area"|"perimeter","rects":[[x,y,width,height], 1-3 touching rectangles on a 12x12 grid]}; '
+    '{"type":"money","coins":{"quarter":n,"dime":n,"nickel":n,"penny":n},"bills":{"one":n,"five":n}}; '
+    '{"type":"base_ten","hundreds":0-9,"tens":0-9,"ones":0-9}. '
+    "Never write the answer inside the prompt. In 'standard', give the Common Core Grade 3 standard code the "
+    "question practices (e.g. 3.MD.A.1), aligned to the 3rd grade curriculum."
+)
 MAX_IMAGES = 5
 
 
@@ -1747,7 +1805,7 @@ def call_claude_batch(subject: str, notes: str, images: list, count: int) -> lis
     """Ask Claude for a set of original practice questions. images: [(bytes, media_type)]."""
     content = [{"type": "image", "source": {
         "type": "base64", "media_type": media, "data": base64.b64encode(raw).decode()}} for raw, media in images]
-    rules = "\n".join(TYPE_RULES[t] for t in qlib.SUBJECT_TYPES[subject])
+    rules = question_rules(subject)
     content.append({"type": "text", "text": (
         f"You write {subject} practice for a 3rd grade child (about 8 years old). "
         + ("The attached photos are the child's homework or class material. " if images else "")
@@ -1819,11 +1877,15 @@ def add_manual_question(
     subject: str = Form(...), qtype: str = Form("entry"), prompt: str = Form(...), answer: str = Form(""),
     wrong_choices: str = Form(""), items: str = Form(""), hint: str = Form(""), explanation: str = Form(""),
     group_a: str = Form(""), group_b: str = Form(""), items_a: str = Form(""), items_b: str = Form(""),
+    picture_type: str = Form(""), picture_text: str = Form(""), parts: str = Form(""), shape: str = Form("bar"),
 ):
     raw = {"qtype": qtype, "prompt": prompt, "answer": answer, "wrong_choices": wrong_choices,
            "items": items, "hint": hint, "explanation": explanation,
-           "group_a": group_a, "group_b": group_b, "items_a": items_a, "items_b": items_b}
+           "group_a": group_a, "group_b": group_b, "items_a": items_a, "items_b": items_b,
+           "parts": parts, "shape": shape}
     try:
+        if picture_type and qtype not in ("set_clock", "shade_fraction"):
+            raw["visual"] = visuals.from_text(picture_type, picture_text)
         qlib.normalize(subject, raw)
     except ValueError as error:
         raise HTTPException(400, str(error))
@@ -2045,7 +2107,8 @@ PASSAGE_SET_SCHEMA = {
 
 
 def question_rules(subject: str) -> str:
-    return "\n".join(TYPE_RULES[t] for t in qlib.SUBJECT_TYPES[subject])
+    rules = "\n".join(TYPE_RULES[t] for t in qlib.SUBJECT_TYPES[subject])
+    return rules + ("\n" + PICTURE_RULES if subject in qlib.PICTURE_SUBJECTS else "")
 
 
 def save_passage_set(c, subject, kind, title, body, source_title, source_url, raw_questions, pages, count):

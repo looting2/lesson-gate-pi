@@ -9,22 +9,29 @@ Stored payloads (they hold the correct answer and never go to the child):
     sort    {"groups": [a, b], "items": [[text, 0 or 1], ...]}  (items shuffled when served)
 """
 import difflib
+import json
 import random
 import re
+from fractions import Fraction
+
+import visuals
 
 SUBJECT_TYPES = {
-    "math": ("entry", "choice", "order", "sort"),
+    "math": ("entry", "choice", "order", "sort", "set_clock", "shade_fraction"),
     "typing": ("entry",),
     "spelling": ("letters", "entry", "choice"),
     "reading": ("choice", "entry", "order"),
     "science": ("choice", "entry", "order", "sort"),
 }
+PICTURE_SUBJECTS = ("math", "science")
 TYPE_LABELS = {
     "entry": "Type the answer",
     "choice": "Multiple choice",
     "letters": "Build the word",
     "order": "Put in order",
     "sort": "Sort into two groups",
+    "set_clock": "Set the clock",
+    "shade_fraction": "Shade the fraction",
 }
 
 
@@ -126,6 +133,31 @@ def normalize(subject: str, raw: dict):
         if not re.fullmatch(r"[a-z]{2,15}", word):
             raise ValueError("the word must be 2 to 15 letters")
         payload = {"word": word}
+    elif qtype == "set_clock":
+        time = visuals.parse_answer("time", answer)
+        if not time or time[1] % 5:
+            raise ValueError("the time to set must be like 4:30, in 5-minute steps")
+        payload = {"hour": time[0] or 12, "minute": time[1], "standard": visuals.STANDARDS["set_clock"]}
+    elif qtype == "shade_fraction":
+        target = visuals.parse_answer("fraction", answer)
+        picture = raw.get("visual") or {}
+        if not picture and raw.get("visual_json"):
+            try:
+                picture = json.loads(str(raw["visual_json"]))
+            except ValueError:
+                picture = {}
+        shape = picture.get("shape") or raw.get("shape") or "bar"
+        if target is None or not 0 < target <= 1 or shape not in ("bar", "circle"):
+            raise ValueError("the fraction to shade must be like 3/4 (between 0 and 1)")
+        try:
+            parts = int(picture.get("parts") or raw.get("parts") or target.denominator)
+        except (TypeError, ValueError):
+            raise ValueError("parts must be a whole number")
+        shaded = target * parts
+        if not 2 <= parts <= 12 or shaded.denominator != 1:
+            raise ValueError("the picture's parts must split evenly into that fraction (2 to 12 parts)")
+        payload = {"shape": shape, "parts": parts, "shaded": int(shaded),
+                   "standard": visuals.STANDARDS["shade_fraction"]}
     elif qtype == "sort":
         groups = [_text(g, 40) for g in (raw.get("groups") or [raw.get("group_a"), raw.get("group_b")])]
         if len(groups) != 2 or not all(groups) or groups[0].lower() == groups[1].lower():
@@ -150,7 +182,55 @@ def normalize(subject: str, raw: dict):
         warning = verify_arithmetic(prompt, answer)
         if warning:
             payload["flag"] = warning
+    picture = read_picture(raw)
+    if picture:
+        if subject not in PICTURE_SUBJECTS or qtype not in ("entry", "choice"):
+            raise ValueError("pictures can be added to typed-answer or multiple-choice math and science questions")
+        attach_picture(payload, qtype, answer, picture)
+    standard = _text(raw.get("standard"), 80)
+    if standard and "standard" not in payload:
+        payload["standard"] = standard
     return qtype, payload, prompt, _text(raw.get("hint"), 300), _text(raw.get("explanation"), 600)
+
+
+def read_picture(raw: dict):
+    """A picture from Claude ('visual_json' text) or a form/test ('visual' object). None if there isn't one."""
+    picture = raw.get("visual")
+    if not picture and raw.get("visual_json"):
+        try:
+            picture = json.loads(str(raw["visual_json"]))
+        except ValueError:
+            raise ValueError("the picture description is not valid JSON")
+    if not picture or (isinstance(picture, dict) and picture.get("type") in (None, "", "none")):
+        return None
+    return visuals.validate(picture)
+
+
+def attach_picture(payload: dict, qtype: str, answer: str, picture: dict) -> None:
+    """Store the picture and make sure the correct answer is what the picture actually shows."""
+    payload["visual"] = picture
+    payload["standard"] = visuals.STANDARDS.get(picture["type"], "")
+    found = visuals.shown(picture)
+    if found:
+        kind, value = found
+        if not visuals.answer_matches(kind, value, answer):
+            raise ValueError(f"the answer does not match the picture, which shows {visuals.canonical(kind, value)}")
+        if qtype == "choice" and any(visuals.answer_matches(kind, value, w) for w in payload["choices"][1:]):
+            raise ValueError("a wrong choice also matches the picture")
+        payload["visual_answer"] = [kind, list(value) if kind == "time" else str(value)]
+    elif picture["type"] == "bar_graph":
+        number = visuals.parse_answer("number", answer)
+        if number is not None and number not in visuals.graph_numbers(picture):
+            payload["flag"] = "Check this answer against the graph."
+
+
+def stored_answer(payload: dict):
+    kind, value = payload["visual_answer"]
+    if kind == "time":
+        return kind, tuple(value)
+    if kind == "money":
+        return kind, int(value)
+    return kind, Fraction(value)
 
 
 def _shuffled(values: list) -> list:
@@ -164,6 +244,13 @@ def _shuffled(values: list) -> list:
 
 def client_view(qtype: str, payload: dict) -> dict:
     """What the child's browser may see. Never contains the answer as a field."""
+    view = _client_view(qtype, payload)
+    if payload.get("visual"):
+        view["has_visual"] = True  # the picture itself is fetched as an image
+    return view
+
+
+def _client_view(qtype: str, payload: dict) -> dict:
     if qtype == "choice":
         return {"choices": _shuffled(payload["choices"])}
     if qtype == "letters":
@@ -172,6 +259,8 @@ def client_view(qtype: str, payload: dict) -> dict:
         return {"items": _shuffled(payload["items"])}
     if qtype == "sort":
         return {"groups": payload["groups"], "sort_items": _shuffled([p[0] for p in payload["items"]])}
+    if qtype == "shade_fraction":
+        return {"shape": payload["shape"], "parts": payload["parts"]}
     return {}
 
 
@@ -185,11 +274,17 @@ def solution(qtype: str, payload: dict, prompt: str, subject: str):
         return payload["word"]
     if qtype == "sort":
         return [list(p) for p in payload["items"]]
+    if qtype == "set_clock":
+        return f"{payload['hour']}:{payload['minute']:02d}"
+    if qtype == "shade_fraction":
+        return str(payload["shaded"])
     return list(payload["items"])
 
 
 def describe_solution(qtype: str, payload: dict, prompt: str, subject: str) -> str:
     value = solution(qtype, payload, prompt, subject)
+    if qtype == "shade_fraction":
+        return f"shade {payload['shaded']} of {payload['parts']} parts ({payload['shaded']}/{payload['parts']})"
     if qtype == "sort":
         groups = payload["groups"]
         return "; ".join(f"{groups[g]}: " + ", ".join(t for t, gi in value if gi == g) for g in (0, 1))
@@ -211,6 +306,16 @@ def check(subject: str, qtype: str, payload: dict, prompt: str, submitted, accur
     if not isinstance(submitted, str):
         return False, 0
     submitted = submitted.strip()
+    if qtype == "set_clock":
+        ok = visuals.answer_matches("time", (payload["hour"] % 12, payload["minute"]), submitted)
+        return ok, 100 if ok else 0
+    if qtype == "shade_fraction":
+        ok = submitted.isdigit() and int(submitted) == payload["shaded"]
+        return ok, 100 if ok else 0
+    if qtype == "entry" and payload.get("visual_answer"):
+        kind, value = stored_answer(payload)
+        ok = visuals.answer_matches(kind, value, submitted)
+        return ok, 100 if ok else 0
     if qtype == "letters":
         ok = submitted.lower() == payload["word"]
         return ok, 100 if ok else 0
