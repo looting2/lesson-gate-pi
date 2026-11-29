@@ -57,7 +57,7 @@ def heartbeat(steam: bool) -> dict:
 
 
 def stop(reply: dict) -> None:
-    say("Time is up. Great job today!")
+    say(reply.get("say") or "Time is up. Great job today!")
     time.sleep(float(reply.get("delay") or 0))  # lets the game's pause key land first
     if reply.get("service") == "games":
         subprocess.run(["pkill", "-f", "-i", "--", STEAMLINK])

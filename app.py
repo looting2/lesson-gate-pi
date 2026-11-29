@@ -540,6 +540,17 @@ def pause_game_on_pc(key: str) -> None:
         pass
 
 
+def reward_paused_reason(c, session) -> str:
+    """Why an open reward must close now even though time is left: the parent locked rewards (or the
+    day's unlock ended), or switched that service off."""
+    if not gate(c)["unlocked"]:
+        return "rewards locked"
+    service = {"games": "games", "youtube": "youtube"}.get(session["service"])
+    if service and not service_on(c, service):
+        return f"{service} turned off"
+    return ""
+
+
 @app.post("/kiosk/heartbeat")
 async def kiosk_heartbeat(request: Request):
     """Called every 15 s by scripts/reward_guard.py on the Pi. Counts reward time and says when to stop."""
@@ -565,11 +576,14 @@ async def kiosk_heartbeat(request: Request):
                       (gap, now_ts(), session["id"]))
             remaining = remaining_seconds(c)
             reply.update(active=True, service=session["service"], remaining=remaining)
-            if remaining is not None and remaining <= 0:
-                end_session(c, "time_up")
-                log(c, f"Reward time used up ({session['label']})")
+            paused = reward_paused_reason(c, session)
+            if paused or (remaining is not None and remaining <= 0):
+                end_session(c, "parent_paused" if paused else "time_up")
+                log(c, f"Reward closed: {paused} ({session['label']})" if paused
+                    else f"Reward time used up ({session['label']})")
                 pause_key = session["pause_key"] if session["service"] == "games" else ""
-                reply.update(action="stop", delay=2 if pause_key else 0)
+                reply.update(action="stop", delay=2 if pause_key else 0,
+                             say="Rewards are paused by a parent." if paused else "Time is up. Great job today!")
             elif remaining is not None and remaining <= WARN_SECONDS and not session["warned"]:
                 c.execute("update reward_sessions set warned=1 where id=?", (session["id"],))
                 reply["action"] = "warn"

@@ -1803,3 +1803,46 @@ def test_guard_matches_steam_link_by_command_line():
     guard.STEAMLINK = "steamlink"
     guard.stop({"service": "games", "delay": 0})
     assert seen[-1] == ["pkill", "-f", "-i", "--", "steamlink"]
+
+
+# ---- a parent lock closes a reward that is already open ----------------------
+def test_lock_closes_open_youtube(parent, clock):
+    complete_all(parent)
+    assert parent.get("/youtube-kids").status_code == 302
+    assert beat(parent, clock)["action"] == "none"
+    parent.post("/parent/rewards", data={"action": "lock", "csrf_token": csrf(parent)})
+    reply = beat(parent, clock)
+    assert reply["action"] == "stop" and reply["say"] == "Rewards are paused by a parent."
+    assert beat(parent, clock)["active"] is False  # session ended, time no longer counted
+
+
+def test_lock_pauses_and_closes_a_game(parent, clock, steam, monkeypatch):
+    pressed = []
+    monkeypatch.setattr(lesson_app, "pause_game_on_pc", lambda key: pressed.append(key))
+    add_game(parent)
+    parent.post("/parent/games/1/pause-key", data={"csrf_token": csrf(parent), "pause_key": "esc"})
+    complete_all(parent)
+    parent.post("/play/1")
+    beat(parent, clock, steam=True)
+    parent.post("/parent/rewards", data={"action": "lock", "csrf_token": csrf(parent)})
+    reply = beat(parent, clock, steam=True)
+    assert reply["action"] == "stop" and reply["service"] == "games" and pressed == ["esc"]
+
+
+def test_switching_a_service_off_closes_it(parent, clock):
+    complete_all(parent)
+    parent.get("/youtube-kids")
+    toggle(parent, "/parent/services/youtube/toggle")
+    assert beat(parent, clock)["action"] == "stop"
+
+
+def test_time_up_still_says_time_is_up(parent, clock):
+    complete_all(parent)
+    set_minutes(parent, 1)
+    parent.get("/youtube-kids")
+    reply = {}
+    for _ in range(6):
+        reply = beat(parent, clock)
+        if reply["action"] == "stop":
+            break
+    assert reply["say"] == "Time is up. Great job today!"
