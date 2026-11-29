@@ -105,12 +105,31 @@
         </div>
       </article>
       <article class="card">
+        <h2>Browser lock</h2>
+        {% if not browser.installed %}
+          <p class="error">Not active: the policy file {{ browser.path }} is missing or not writable. On the Pi run ./scripts/install_kiosk.sh once.</p>
+        {% endif %}
+        <p>Chromium only opens the addresses below. Before missions are done, or once time is up, only Lesson Gate itself is allowed.</p>
+        <form action="/parent/browser-lock" method="post">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          <label><input type="checkbox" name="enforce" value="1" {{ 'checked' if browser.enforce }}> Block every site that is not allowed</label>
+          <label><input type="checkbox" name="google_signin" value="1" {{ 'checked' if browser.google_signin }}> Allow Google sign-in pages (needed when YouTube asks you to sign in again)</label>
+          <label>Extra allowed addresses (space or one per line; e.g. a login site one of the websites needs)
+            <textarea name="extra_hosts" rows="2">{{ browser.extra_hosts }}</textarea></label>
+          <button>Save browser lock</button>
+        </form>
+        <p><b>Allowed right now:</b> {{ browser.now|join(', ') }}</p>
+        <p><b>Allowed while rewards are open:</b> {{ browser.rewards|join(', ') }}</p>
+      </article>
+      <article class="card">
         <h2>Allowed websites</h2>
         <p>Each website you add becomes a tile for your child. The child can browse that site once it opens, so add sites you trust.</p>
         <form action="/parent/websites" method="post" class="row">
           <input type="hidden" name="csrf_token" value="{{ csrf }}">
           <label>Name <input name="name" maxlength="30" required placeholder="Khan Academy Kids"></label>
           <label>Address <input name="url" maxlength="500" required placeholder="https://www.khanacademy.org/"></label>
+          <label>Allow
+            <select name="scope"><option value="domain">The whole site (all its sub-sites)</option><option value="host">Only this exact address</option></select></label>
           <button>Add website</button>
         </form>
       </article>

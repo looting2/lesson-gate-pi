@@ -869,3 +869,81 @@ def test_parent_sees_guard_warning(parent):
 def test_time_routes_require_parent(client):
     for path in ("/parent/time/add", "/parent/games/1/pause-key"):
         assert client.post(path, data={}).status_code == 403
+
+
+# ---- browser allow-list ------------------------------------------------
+@pytest.fixture
+def policy(tmp_path, monkeypatch):
+    path = tmp_path / "lesson-gate-urls.json"
+    path.write_text("{}")
+    monkeypatch.setenv("CHROMIUM_URL_POLICY", str(path))
+    return lambda: json.loads(path.read_text())
+
+
+def test_only_lesson_gate_allowed_before_missions(parent, policy):
+    add_site(parent)
+    doc = policy()
+    assert doc["URLBlocklist"] == ["*", "chrome://*"]
+    assert doc["URLAllowlist"] == ["127.0.0.1", "localhost"]
+    assert doc["DeveloperToolsAvailability"] == 2 and doc["DownloadRestrictions"] == 3
+
+
+def test_rewards_open_after_missions_and_follow_switches(parent, policy):
+    add_site(parent, "Khan", "https://www.khanacademy.org/")
+    parent.post("/parent/websites", data={"csrf_token": csrf(parent), "name": "PBS",
+                                          "url": "https://pbskids.org/games", "scope": "host"})
+    complete_all(parent)
+    allowed = policy()["URLAllowlist"]
+    assert {"khanacademy.org", ".pbskids.org", "youtube.com", ".accounts.google.com"} <= set(allowed)
+    toggle(parent, "/parent/services/youtube/toggle")
+    allowed = policy()["URLAllowlist"]
+    assert "youtube.com" not in allowed and ".accounts.google.com" not in allowed
+    toggle(parent, "/parent/websites/1/toggle")
+    assert "khanacademy.org" not in policy()["URLAllowlist"]
+
+
+def test_time_up_closes_the_allow_list(parent, policy, clock):
+    complete_all(parent)
+    set_minutes(parent, 1)
+    assert "youtube.com" in policy()["URLAllowlist"]
+    parent.get("/youtube-kids")
+    for _ in range(6):
+        if beat(parent, clock)["action"] == "stop":
+            break
+    assert policy()["URLAllowlist"] == ["127.0.0.1", "localhost"]
+
+
+def test_manual_lock_closes_the_allow_list(parent, policy):
+    complete_all(parent)
+    parent.post("/parent/rewards", data={"action": "lock", "csrf_token": csrf(parent)})
+    assert policy()["URLAllowlist"] == ["127.0.0.1", "localhost"]
+
+
+def test_browser_lock_settings(parent, policy):
+    base = {"csrf_token": csrf(parent), "enforce": "1", "google_signin": ""}
+    assert parent.post("/parent/browser-lock", data={**base, "extra_hosts": "login.example.org\nhttps://cdn.example.net/x"}).status_code == 303
+    complete_all(parent)
+    allowed = policy()["URLAllowlist"]
+    assert "login.example.org" in allowed and "cdn.example.net" in allowed and ".accounts.google.com" not in allowed
+    assert parent.post("/parent/browser-lock", data={**base, "extra_hosts": "not a host!"}).status_code == 400
+    parent.post("/parent/browser-lock", data={"csrf_token": csrf(parent)})  # enforcement off
+    doc = policy()
+    assert "URLBlocklist" not in doc and doc["IncognitoModeAvailability"] == 1
+
+
+def test_site_patterns():
+    assert lesson_app.site_pattern("https://www.khanacademy.org/x", "domain") == "khanacademy.org"
+    assert lesson_app.site_pattern("https://kids.nationalgeographic.com/", "domain") == "nationalgeographic.com"
+    assert lesson_app.site_pattern("https://www.bbc.co.uk/cbbc", "domain") == "bbc.co.uk"
+    assert lesson_app.site_pattern("https://pbskids.org/games", "host") == ".pbskids.org"
+
+
+def test_missing_policy_file_is_reported_not_fatal(parent, monkeypatch, tmp_path):
+    monkeypatch.setenv("CHROMIUM_URL_POLICY", str(tmp_path / "absent.json"))
+    complete_all(parent)
+    assert "Not active: the policy file" in parent.get("/parent").text
+    assert not (tmp_path / "absent.json").exists()
+
+
+def test_browser_lock_requires_parent(client):
+    assert client.post("/parent/browser-lock", data={}).status_code == 403

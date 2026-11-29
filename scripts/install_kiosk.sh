@@ -27,4 +27,10 @@ sudo tee /etc/chromium/policies/managed/lesson-gate.json >/dev/null <<'EOT'
   "DefaultBrowserSettingEnabled": false
 }
 EOT
+# URL allow-list policy, rewritten by Lesson Gate as rewards open and close.
+# Owned by this user so the app can update it without root (see README: Browser lock).
+URL_POLICY=/etc/chromium/policies/managed/lesson-gate-urls.json
+[ -f "$URL_POLICY" ] || echo '{}' | sudo tee "$URL_POLICY" >/dev/null
+sudo chown "$USER" "$URL_POLICY"
+sudo chmod 644 "$URL_POLICY"
 echo "Kiosk autostart installed in $AUTOSTART"

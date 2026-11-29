@@ -54,6 +54,13 @@ One shared daily budget (Settings, default 45 minutes, 0 = no limit) covers game
 ## Services and websites
 Parent > Services has an on/off switch for **Play Games** and **YouTube Kids**, and lets you add websites. Each enabled website becomes a tile that opens through the gated `/site/<id>` route, so its address is never in the child page and it cannot be opened before the missions are done. Individual games and websites also have their own switches. Anything switched off disappears from the child screen and its route is blocked. Once a website opens, the child can click around inside it, so only add sites you trust; Alt+F4 closes the window and the kiosk reopens Lesson Gate.
 
+## Browser lock (website allow-list)
+`./scripts/install_kiosk.sh` creates `/etc/chromium/policies/managed/lesson-gate-urls.json` once (with sudo) and gives it to the Pi user, so Lesson Gate can rewrite it without root. Lesson Gate keeps it in sync: before the missions are done, after a manual lock, or once reward time is used up, Chromium may only open Lesson Gate; while rewards are open it may also open YouTube (and Google sign-in pages, if allowed) when that service is on, and every enabled website ("whole site" or "only this address"), plus any extra addresses you add in Parent > Services > Browser lock. The same policy turns off developer tools, incognito and guest windows, and downloads.
+
+Tradeoff: because the Pi user owns the policy file, anything running as that user could edit it. It stops a child wandering off in the kiosk; it is not protection against someone with a shell on the Pi.
+
+Check on the Pi after installing: open `chrome://policy` in the kiosk profile (from SSH: temporarily via a desktop session) and confirm `URLBlocklist`/`URLAllowlist` are listed; try a site that is not allowed and confirm Chromium shows a blocked page; finish the missions and confirm YouTube opens within a few seconds. If YouTube Kids needs another domain, add it under Extra allowed addresses.
+
 ## Steam games
 Parent > Games holds the allowed list: add a game by name plus its Steam App ID (or paste its `store.steampowered.com/app/...` link), turn it on or off, or remove it. After the missions are done, **Play Games** shows only the enabled games.
 

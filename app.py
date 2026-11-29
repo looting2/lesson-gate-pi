@@ -128,6 +128,7 @@ def init_schema(c: sqlite3.Connection) -> None:
     )
     add_column(c, "questions", "list_tag", "text")
     add_column(c, "games", "pause_key", "text default ''")
+    add_column(c, "websites", "scope", "text default 'domain'")
     # Retire the removed handwriting mission type.
     c.execute("delete from missions where kind='handwriting'")
     legacy = {r["key"]: r["value"] for r in c.execute("select key, value from settings")}
@@ -491,9 +492,85 @@ async def kiosk_heartbeat(request: Request):
             elif remaining is not None and remaining <= WARN_SECONDS and not session["warned"]:
                 c.execute("update reward_sessions set warned=1 where id=?", (session["id"],))
                 reply["action"] = "warn"
+        sync_url_policy(c)
     if pause_key:
         pause_game_on_pc(pause_key)  # outside the database transaction; may take a few seconds
     return reply
+
+
+# --------------------------------------------------------------------------
+# Browser allow-list: a Chromium policy file that Lesson Gate keeps in sync
+# --------------------------------------------------------------------------
+LESSON_GATE_HOSTS = ["127.0.0.1", "localhost"]
+YOUTUBE_HOSTS = ["youtube.com", "youtubekids.com", "youtube-nocookie.com", "googlevideo.com", "ytimg.com", "ggpht.com"]
+GOOGLE_SIGNIN_HOSTS = [".accounts.google.com", ".accounts.youtube.com", "gstatic.com"]
+TWO_PART_SUFFIXES = {"co", "com", "org", "net", "gov", "ac", "edu"}
+BROWSER_LOCKDOWN = {
+    "DeveloperToolsAvailability": 2,   # no developer tools
+    "IncognitoModeAvailability": 1,    # no incognito windows
+    "BrowserGuestModeEnabled": False,
+    "BrowserAddPersonEnabled": False,
+    "DownloadRestrictions": 3,         # no downloads
+}
+
+
+def policy_path() -> Path:
+    return Path(os.getenv("CHROMIUM_URL_POLICY", "/etc/chromium/policies/managed/lesson-gate-urls.json"))
+
+
+def policy_installed() -> bool:
+    path = policy_path()
+    return path.is_file() and os.access(path, os.W_OK)
+
+
+def site_pattern(url: str, scope: str) -> str:
+    """Chromium URL filter: 'example.org' covers subdomains, '.example.org' is that host only."""
+    host = (urlparse(url).hostname or "").lower()
+    if scope == "host":
+        return "." + host
+    labels = host.removeprefix("www.").split(".")
+    keep = 3 if len(labels) >= 3 and len(labels[-1]) == 2 and labels[-2] in TWO_PART_SUFFIXES else 2
+    return ".".join(labels[-keep:])
+
+
+def allowed_patterns(c, rewards_open: bool) -> list:
+    patterns = list(LESSON_GATE_HOSTS)
+    if rewards_open:
+        if service_on(c, "youtube"):
+            patterns += [site_pattern(youtube_destination(c), "domain")] + YOUTUBE_HOSTS
+            if get_setting(c, "allow_google_signin", "1") == "1":
+                patterns += GOOGLE_SIGNIN_HOSTS
+        for site in c.execute("select url, scope from websites where enabled=1"):
+            if valid_url(site["url"]):
+                patterns.append(site_pattern(site["url"], site["scope"] or "domain"))
+        patterns += [h for h in (get_setting(c, "extra_hosts") or "").split()]
+    return sorted(set(p for p in patterns if p and p != "."))
+
+
+def rewards_open(c) -> bool:
+    return gate(c)["unlocked"] and time_left(c)
+
+
+def policy_document(c) -> dict:
+    if get_setting(c, "enforce_allowlist", "1") != "1":
+        return dict(BROWSER_LOCKDOWN)
+    return {**BROWSER_LOCKDOWN, "URLBlocklist": ["*", "chrome://*"],
+            "URLAllowlist": allowed_patterns(c, rewards_open(c))}
+
+
+def sync_url_policy(c) -> None:
+    """Rewrite the policy file when what the child may open has changed. Chromium watches the file."""
+    if not policy_installed():
+        return
+    text = json.dumps(policy_document(c), indent=2, sort_keys=True)
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    if get_setting(c, "policy_hash") == digest:
+        return
+    try:
+        policy_path().write_text(text + "\n")
+    except OSError:
+        return
+    set_setting(c, "policy_hash", digest)
 
 
 # --------------------------------------------------------------------------
@@ -508,6 +585,7 @@ def child(request: Request, m: str = ""):
         state = gate(c)
         name = get_setting(c, "child_name", "Buddy")
         remaining = remaining_seconds(c)
+        sync_url_policy(c)
     missions = state["missions"]
     pending = [x for x in missions if x["status"] != "complete"]
     selected = None
@@ -711,6 +789,7 @@ async def round_answer(kind: str, request: Request):
                 c.execute("update missions set status='complete', score=? where id=?", (pct, mission["id"]))
                 c.execute("delete from rounds where mission_id=?", (mission["id"],))
                 log(c, f"{kind} completed ({right}/{total})")
+                sync_url_policy(c)  # rewards may now be open
                 reply.update(complete=True, message=f"Mission complete! You got {right} of {total}.")
             else:
                 c.execute("delete from rounds where mission_id=?", (mission["id"],))
@@ -907,6 +986,15 @@ def parent(request: Request):
             "needs_practice": needs_practice,
             "speech_available": bool(shutil.which("espeak-ng")),
             "pause_keys": PAUSE_KEYS,
+            "browser": {
+                "installed": policy_installed(),
+                "path": str(policy_path()),
+                "enforce": get_setting(c, "enforce_allowlist", "1") == "1",
+                "google_signin": get_setting(c, "allow_google_signin", "1") == "1",
+                "extra_hosts": get_setting(c, "extra_hosts"),
+                "now": allowed_patterns(c, rewards_open(c)),
+                "rewards": allowed_patterns(c, True),
+            },
             "screen": screen_time_summary(c),
             "kinds": KINDS,
             "type_labels": qlib.TYPE_LABELS,
@@ -958,6 +1046,8 @@ def logout(request: Request):
 
 
 def back(tab: str) -> RedirectResponse:
+    with database() as c:  # every parent change may change what the browser may open
+        sync_url_policy(c)
     return RedirectResponse(f"/parent#{tab}", 303)
 
 
@@ -1109,7 +1199,9 @@ def toggle_service(service: str):
 
 
 @app.post("/parent/websites", dependencies=[Depends(parent_post)])
-def add_website(name: str = Form(...), url: str = Form(...)):
+def add_website(name: str = Form(...), url: str = Form(...), scope: str = Form("domain")):
+    if scope not in ("domain", "host"):
+        raise HTTPException(400, "Unknown scope")
     name, url = clean(name, 30), clean(url, 500)
     if url and "://" not in url and not re.match(r"[^/:@]+(:\d+)?(/|$)", url):
         raise HTTPException(400, "Enter a website address like https://example.org")
@@ -1121,8 +1213,28 @@ def add_website(name: str = Form(...), url: str = Form(...)):
         if c.execute("select 1 from websites where url=?", (url,)).fetchone():
             raise HTTPException(409, "That website is already in the list")
         order = c.execute("select coalesce(max(sort_order), 0) + 1 from websites").fetchone()[0]
-        c.execute("insert into websites(name, url, sort_order) values(?,?,?)", (name, url, order))
+        c.execute("insert into websites(name, url, sort_order, scope) values(?,?,?,?)", (name, url, order, scope))
         log(c, f"Website added: {name}")
+    return back("services")
+
+
+@app.post("/parent/browser-lock", dependencies=[Depends(parent_post)])
+def browser_lock_settings(enforce: str = Form(""), google_signin: str = Form(""), extra_hosts: str = Form("")):
+    hosts = []
+    for item in extra_hosts.replace(",", " ").split():
+        item = item.strip().lower()
+        if "://" in item:
+            item = urlparse(item).hostname or ""
+        if not re.fullmatch(r"\.?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+", item):
+            raise HTTPException(400, f"Not a website address: {item[:60]}")
+        hosts.append(item)
+    if len(hosts) > 40:
+        raise HTTPException(400, "Use at most 40 extra addresses")
+    with database() as c:
+        set_setting(c, "enforce_allowlist", "1" if enforce else "0")
+        set_setting(c, "allow_google_signin", "1" if google_signin else "0")
+        set_setting(c, "extra_hosts", " ".join(hosts))
+        log(c, "Browser lock settings saved")
     return back("services")
 
 
