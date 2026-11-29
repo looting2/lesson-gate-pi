@@ -2004,3 +2004,22 @@ def test_child_screen_learns_when_it_is_unlocked(parent):
     assert after["unlocked"] is True and after["key"] != before["key"]
     html = parent.get("/").text
     assert 'data-unlocked="1"' in html and f'data-state="{after["key"]}"' in html
+
+
+def test_piper_failure_is_shown_not_silent(parent, data_dir, monkeypatch):
+    install_fake_piper(data_dir)
+    script = data_dir / "piper" / "piper" / "piper"
+    script.write_text("#!/bin/sh\necho 'error while loading shared libraries: libfoo.so' >&2\nexit 127\n")
+    monkeypatch.setattr(lesson_app.shutil, "which", lambda name: None)  # no espeak either
+    with pytest.raises(ValueError):
+        lesson_app.synthesize("hello")
+    page = parent.get("/parent").text
+    assert "The natural voice failed" in page and "exit code 127" in page and "libfoo.so" in page
+    install_fake_piper(data_dir)  # a working Piper clears the message
+    lesson_app.synthesize("hello again")
+    assert "The natural voice failed" not in parent.get("/parent").text
+
+
+def test_voice_card_shows_where_it_looks(parent, data_dir):
+    page = parent.get("/parent").text
+    assert str(data_dir / "piper") in page and "program not found" in page

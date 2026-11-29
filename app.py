@@ -2885,6 +2885,15 @@ def speech_engine(c) -> str:
         "espeak" if shutil.which("espeak-ng") else "")
 
 
+def record_piper_error(message: str) -> None:
+    """Remember why Piper last failed (shown on the Voice card), so a silent fall-back is visible."""
+    message = message.strip()[-500:]
+    with database() as c:
+        if message and get_setting(c, "piper_error") != message:
+            log(c, "Piper voice failed; the robot voice was used instead")
+        set_setting(c, "piper_error", message)
+
+
 def speech_available() -> bool:
     with database() as c:
         return bool(speech_engine(c))
@@ -2914,8 +2923,15 @@ def synthesize(text: str, slow: bool = False) -> bytes:
                             "--length_scale", f"{scale:.3f}", "--output_file", str(partial)],
                            input=text.encode(), capture_output=True, timeout=120, check=True)
             audio = partial.read_bytes()
-        except (subprocess.SubprocessError, OSError):
+            if not audio:
+                raise OSError("Piper produced an empty file")
+            record_piper_error("")
+        except subprocess.CalledProcessError as error:
+            record_piper_error(f"exit code {error.returncode}: " + (error.stderr or b"").decode(errors="replace"))
             audio = None  # fall back to espeak below
+        except (subprocess.SubprocessError, OSError) as error:
+            record_piper_error(f"{type(error).__name__}: {error}")
+            audio = None
         finally:
             partial.unlink(missing_ok=True)
     if not audio:
@@ -2964,6 +2980,7 @@ def voice_sample(request: Request):
 
 def voice_summary(c) -> dict:
     return {**voice_settings(c), "engine": speech_engine(c), "installed": installed_voices(),
+            "error": get_setting(c, "piper_error"), "piper_path": str(data_dir() / "piper"),
             "piper": bool(piper_binary()), "voices": VOICES, "speeds": VOICE_SPEEDS}
 
 

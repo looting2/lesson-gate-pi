@@ -517,7 +517,13 @@
           {% if voice.engine == 'piper' %}<span class="badge ok">natural voice (Piper)</span>
           {% elif voice.engine == 'espeak' %}<span class="badge warn">robot voice (espeak)</span>
           {% else %}<span class="badge warn">no voice installed</span>{% endif %}</p>
+        {% if voice.engine == 'piper' and voice.error %}
+          <p class="error">The natural voice failed the last time it was used, so the robot voice played instead.
+            Reason: <code>{{ voice.error }}</code></p>
+        {% endif %}
         {% if not voice.piper or not voice.installed %}
+          <p class="hintline">Lesson Gate looks for Piper in <code>{{ voice.piper_path }}</code>:
+            program {{ 'found' if voice.piper else 'not found' }}, voices found: {{ voice.installed|join(', ') or 'none' }}.</p>
           <p class="hintline">To get the natural voice, run this once on the Pi: <code>./scripts/install_piper.sh</code> (downloads about 200 MB). Until then the robot voice is used.</p>
         {% endif %}
         <p class="hintline">Used for "Hear the word", "Read to me" and the spoken screen-time warnings. Everything runs on the Pi; nothing is sent anywhere.</p>
