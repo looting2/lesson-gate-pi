@@ -2512,3 +2512,43 @@ def test_gaming_pc(request: Request):
         message = "Could not reach the gaming PC. Is it on, is the helper running, and is the address right?"
     request.session["flash"] = message
     return back("games")
+
+
+# --------------------------------------------------------------------------
+# Screenshot of the Pi's monitor for the parent (Wayland desktop via grim). Never stored on the Pi.
+# --------------------------------------------------------------------------
+def wayland_session():
+    """The desktop's runtime dir and Wayland socket. The service runs as the desktop user, so it may use them."""
+    runtime = os.getenv("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    display = os.getenv("WAYLAND_DISPLAY")
+    if not display:
+        sockets = sorted(p.name for p in Path(runtime).glob("wayland-*") if not p.name.endswith(".lock"))
+        display = sockets[0] if sockets else None
+    return runtime, display
+
+
+def capture_screen() -> bytes:
+    grim = shutil.which("grim")
+    if not grim:
+        raise ValueError("The screenshot tool is not installed. On the Pi run: sudo apt install -y grim")
+    runtime, display = wayland_session()
+    if not display:
+        raise ValueError("The Pi's desktop does not seem to be running.")
+    env = {**os.environ, "XDG_RUNTIME_DIR": runtime, "WAYLAND_DISPLAY": display}
+    try:
+        return subprocess.run([grim, "-t", "png", "-"], capture_output=True, timeout=15, env=env, check=True).stdout
+    except (subprocess.SubprocessError, OSError):
+        raise ValueError("The screenshot failed. The desktop may be locked or restarting.")
+
+
+@app.get("/parent/screen.png")
+def parent_screenshot(request: Request):
+    if not is_parent(request):
+        raise HTTPException(403, "Parent login required")
+    try:
+        image = capture_screen()
+    except ValueError as error:
+        raise HTTPException(503, str(error))
+    with database() as c:
+        log(c, "Parent viewed a screenshot of the screen")
+    return Response(image, media_type="image/png", headers={"Cache-Control": "no-store"})

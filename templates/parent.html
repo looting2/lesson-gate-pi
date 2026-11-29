@@ -47,6 +47,15 @@
           </article>
         {% endfor %}
       </div>
+      <article class="card" id="screen-card">
+        <div class="switch-row">
+          <h2>Screen</h2>
+          <button type="button" id="take-screenshot">Take screenshot</button>
+        </div>
+        <p class="hintline" id="screen-status">See what is on his monitor right now. Screenshots are not saved on the Pi.</p>
+        <img id="screen-image" alt="Screenshot of the Lesson Gate monitor" hidden>
+        <a id="screen-save" class="button secondary" download hidden>Save image</a>
+      </article>
       <article class="card">
         <h2>Screen time</h2>
         <p>Used today: <b>{{ screen.used }} min</b>.

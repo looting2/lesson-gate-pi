@@ -109,6 +109,41 @@
     panel.querySelector('.show-drafts').addEventListener('click', () => location.reload());
   });
 
+  // Screenshot of the Pi's monitor, fetched fresh each time and never stored on the Pi.
+  const shotButton = document.getElementById('take-screenshot');
+  if (shotButton) {
+    const img = document.getElementById('screen-image');
+    const save = document.getElementById('screen-save');
+    const status = document.getElementById('screen-status');
+    let lastUrl = null;
+    shotButton.addEventListener('click', async () => {
+      shotButton.disabled = true;
+      status.textContent = 'Taking a screenshot…';
+      try {
+        const response = await fetch('/parent/screen.png?t=' + Date.now(), {cache: 'no-store'});
+        if (!response.ok) {
+          let detail = 'The screenshot failed.';
+          try { detail = (await response.json()).detail || detail; } catch (e) { /* ignore */ }
+          status.textContent = detail;
+          return;
+        }
+        if (lastUrl) URL.revokeObjectURL(lastUrl);
+        lastUrl = URL.createObjectURL(await response.blob());
+        const when = new Date();
+        img.src = lastUrl;
+        img.hidden = false;
+        save.href = lastUrl;
+        save.download = 'lesson-gate-screen-' + when.toISOString().slice(0, 16).replace(':', '') + '.png';
+        save.hidden = false;
+        status.textContent = 'Taken at ' + when.toLocaleTimeString() + '.';
+      } catch (e) {
+        status.textContent = 'Could not reach Lesson Gate.';
+      } finally {
+        shotButton.disabled = false;
+      }
+    });
+  }
+
   const printButton = document.getElementById('print-report');
   if (printButton) printButton.addEventListener('click', () => window.print());
   open(location.hash.slice(1) || 'today');

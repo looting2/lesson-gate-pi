@@ -1592,3 +1592,37 @@ def test_gaming_pc_routes_require_parent(client):
     for path in ("/parent/gaming-pc", "/parent/gaming-pc/toggle", "/parent/gaming-pc/test",
                  "/parent/gaming-pc/new-token"):
         assert client.post(path, data={}).status_code == 403
+
+
+# ---- screenshot ------------------------------------------------------------
+def test_screenshot_requires_parent(client):
+    assert client.get("/parent/screen.png").status_code == 403
+
+
+def test_screenshot_uses_the_desktop_session(parent, monkeypatch, tmp_path):
+    (tmp_path / "wayland-0").touch()
+    (tmp_path / "wayland-0.lock").touch()
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    monkeypatch.setattr(lesson_app.shutil, "which", lambda name: "/usr/bin/grim")
+    seen = {}
+
+    class Done:
+        stdout = b"\\x89PNG fake"
+
+    def fake_run(cmd, **kwargs):
+        seen.update(cmd=cmd, env=kwargs["env"])
+        return Done()
+
+    monkeypatch.setattr(lesson_app.subprocess, "run", fake_run)
+    r = parent.get("/parent/screen.png")
+    assert r.status_code == 200 and r.headers["content-type"] == "image/png" and r.content == b"\\x89PNG fake"
+    assert r.headers["cache-control"] == "no-store"
+    assert seen["cmd"][0] == "/usr/bin/grim" and seen["env"]["WAYLAND_DISPLAY"] == "wayland-0"
+    assert "Parent viewed a screenshot" in parent.get("/parent").text
+
+
+def test_screenshot_reports_missing_tool(parent, monkeypatch):
+    monkeypatch.setattr(lesson_app.shutil, "which", lambda name: None)
+    r = parent.get("/parent/screen.png")
+    assert r.status_code == 503 and "apt install -y grim" in r.json()["detail"]
