@@ -1,13 +1,13 @@
 # Lesson Gate
 
-A parent-managed learning gate for a Raspberry Pi. The Pi boots into a full-screen Chromium kiosk. The child completes the day's missions (math, typing, spelling) before choosing **My Computer** (a Windows VM over FreeRDP) or **YouTube Kids**.
+A parent-managed learning gate for a Raspberry Pi. The Pi boots into a full-screen Chromium kiosk. The child completes the day's missions (math, typing, spelling) before choosing **Play Games** (Steam games streamed from a PC with Steam Link) or **YouTube Kids**.
 
 ## Layout
 ```
 app.py            routes, scoring, database, Claude integration
 templates/        child.html, parent.html, login.html
 static/           app.css, child.css, child.js, parent.js, icons/
-scripts/          kiosk.sh, install_kiosk.sh, lesson-gate.service, hash_password.py
+scripts/          steam_host_helper.py (runs on the gaming PC), kiosk.sh, install_kiosk.sh, lesson-gate.service, hash_password.py
 tests/            pytest suite
 data/             runtime database and backups (not in Git)
 ```
@@ -16,7 +16,7 @@ data/             runtime database and backups (not in Git)
 ```bash
 cd ~ && git clone https://github.com/YOUR-USERNAME/lesson-gate-pi.git && cd lesson-gate-pi
 ./install_pi.sh
-nano .env            # set PARENT_PASSWORD, PARENT_PIN, YOUTUBE_DESTINATION_URL, VM_*
+nano .env            # set PARENT_PASSWORD, PARENT_PIN, YOUTUBE_DESTINATION_URL, STEAM_*
 sudo systemctl restart lesson-gate
 sudo reboot
 ```
@@ -26,12 +26,26 @@ sudo reboot
 Do not forward port 8000 on your router. Keep SSH enabled so you can recover the Pi.
 
 ## Parent dashboard
-Today's status and reward lock/unlock, mission questions (active / required), Claude question drafts, settings (child name, typing accuracy, VM details, YouTube address), weekly report and activity history. The demo answers are math `63`, spelling `school`, and the exact typing sentence; replace them with real questions.
+Today's status and reward lock/unlock, mission questions (active / required), Claude question drafts, reward services and websites, allowed games, settings (child name, typing accuracy, YouTube address), weekly report and activity history. The demo answers are math `63`, spelling `school`, and the exact typing sentence; replace them with real questions.
 
 Rewards appear only when every required mission for today is complete, the parent has not locked rewards, and at least one mission is required. Completion is checked and stored on the server; completed missions cannot be reopened by the child (a parent can reopen one).
 
 ## Claude-generated questions
 Set `ANTHROPIC_API_KEY` in `.env` (server only). In Parent > Claude Questions choose a subject, describe the topic, optionally add a JPG/PNG homework photo (sent to Claude, not stored). The result is a draft; the child sees nothing until you click **Approve and publish**, which also reopens that subject's mission.
+
+## Services and websites
+Parent > Services has an on/off switch for **Play Games** and **YouTube Kids**, and lets you add websites. Each enabled website becomes a tile that opens through the gated `/site/<id>` route, so its address is never in the child page and it cannot be opened before the missions are done. Individual games and websites also have their own switches. Anything switched off disappears from the child screen and its route is blocked. Once a website opens, the child can click around inside it, so only add sites you trust; Alt+F4 closes the window and the kiosk reopens Lesson Gate.
+
+## Steam games
+Parent > Games holds the allowed list: add a game by name plus its Steam App ID (or paste its `store.steampowered.com/app/...` link), turn it on or off, or remove it. After the missions are done, **Play Games** shows only the enabled games.
+
+Starting a game needs two pieces:
+1. **On the gaming PC** (Steam signed in and Steam Remote Play enabled): run `scripts/steam_host_helper.py` inside the logged-in desktop session, e.g. a Startup shortcut. Set `STEAM_HOST_TOKEN` to a long random value first.
+2. **On the Pi**: install Steam Link, then in `.env` set `STEAM_HOST_URL` (for example `http://PC-IP:8765`), the same `STEAM_HOST_TOKEN`, `STEAMLINK_COMMAND` if the command is not `steamlink`, and `ALLOW_STEAM_LAUNCH=true`. Restart the service.
+
+Choosing a game asks the PC helper to start that App ID, then opens Steam Link on the Pi. Only digits are ever sent; the token stays on the server.
+
+Limits: Steam Link itself can show the whole Steam library, so Lesson Gate cannot stop a child from starting other games once streaming. To limit this, use Steam Family View or a child Steam account that owns only approved games. The Pi 4/5 Steam Link client's availability on 64-bit Raspberry Pi OS is outside this app, so test it first. The helper uses plain HTTP; keep it on your home network.
 
 ## YouTube destination
 `/youtube-kids` is the single backend route and checks the gate before redirecting. The destination comes from the parent Settings page, else `YOUTUBE_DESTINATION_URL` in `.env`, else `https://families.youtube.com/`.
@@ -58,5 +72,4 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
 
 ## Known limits
 - Parent login is a shared password/PIN from `.env` with basic throttling, over plain HTTP on the LAN.
-- The Windows password is never passed to FreeRDP by Lesson Gate; FreeRDP or Windows asks for it.
-- `VM minutes` is stored but not yet enforced.
+- Game launching has not been tested against real Steam Link hardware.

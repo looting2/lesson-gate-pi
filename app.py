@@ -9,10 +9,13 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import sqlite3
 import subprocess
 import time
+import urllib.error
+import urllib.request
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -92,6 +95,12 @@ def init_schema(c: sqlite3.Connection) -> None:
         create table if not exists ai_drafts(
             id integer primary key, subject text, topic text, content text,
             status text default 'draft', created_at text);
+        create table if not exists games(
+            id integer primary key, name text not null, app_id text not null unique,
+            enabled integer default 1, sort_order integer default 0);
+        create table if not exists websites(
+            id integer primary key, name text not null, url text not null,
+            enabled integer default 1, sort_order integer default 0);
         create table if not exists mission_config(
             kind text primary key, title text, active integer default 1,
             required integer default 1, prompt text, answer text,
@@ -115,7 +124,6 @@ def init_schema(c: sqlite3.Connection) -> None:
     defaults = {
         "child_name": os.getenv("CHILD_NAME", "Buddy"),
         "typing_accuracy": "90",
-        "vm_minutes": os.getenv("VM_MINUTES", "60"),
     }
     for key, value in defaults.items():
         c.execute("insert or ignore into settings values(?,?)", (key, value))
@@ -211,6 +219,11 @@ def publish_question(c, kind, prompt, answer, hint="", explanation="") -> None:
     c.execute("update missions set status='pending', score=0 where day=? and kind=?", (today(), kind))
 
 
+def service_on(c, key: str) -> bool:
+    """Parent on/off switch for a built-in reward service ('games' or 'youtube')."""
+    return get_setting(c, "service_" + key, "1") == "1"
+
+
 def youtube_destination(c) -> str:
     for candidate in (get_setting(c, "youtube_url"), os.getenv("YOUTUBE_DESTINATION_URL", "")):
         if valid_url(candidate):
@@ -219,8 +232,14 @@ def youtube_destination(c) -> str:
 
 
 def valid_url(value: str) -> bool:
-    parsed = urlparse(value or "")
-    return parsed.scheme in ("http", "https") and bool(parsed.netloc) and len(value) <= 500
+    if not value or len(value) > 500:
+        return False
+    try:
+        parsed = urlparse(value)
+        parsed.port  # raises ValueError for a malformed port
+    except ValueError:
+        return False
+    return parsed.scheme in ("http", "https") and bool(parsed.hostname) and not parsed.username
 
 
 # --------------------------------------------------------------------------
@@ -326,10 +345,22 @@ def child(request: Request, m: str = ""):
     selected = None
     if not state["unlocked"] and pending:
         selected = next((x for x in pending if x["kind"] == m), pending[0])
+    games, sites = [], []
+    with database() as c:
+        games_on, youtube_on = service_on(c, "games"), service_on(c, "youtube")
+        if state["unlocked"]:
+            sites = [dict(r) for r in c.execute(
+                "select id, name from websites where enabled=1 order by sort_order, id")]
+            if games_on and m == "games":
+                games = [dict(r) for r in c.execute(
+                    "select id, name from games where enabled=1 order by sort_order, id")]
+    show_games = state["unlocked"] and games_on and m == "games"
     response = templates.TemplateResponse(
         request,
         "child.html",
-        {"child_name": name, "missions": missions, "selected": selected, "state": state},
+        {"child_name": name, "missions": missions, "selected": selected, "state": state,
+         "show_games": show_games, "games": games, "sites": sites,
+         "games_on": games_on, "youtube_on": youtube_on},
     )
     response.headers["Cache-Control"] = "no-store"
     return response
@@ -372,46 +403,79 @@ def youtube_kids():
     with database() as c:
         if not gate(c)["unlocked"]:
             raise HTTPException(403, "Complete all learning missions first")
+        if not service_on(c, "youtube"):
+            raise HTTPException(403, "YouTube is turned off")
         log(c, "YouTube opened")
         return RedirectResponse(youtube_destination(c), status_code=302)
 
 
-_rdp_process = None
-
-
-@app.post("/connect")
-def connect():
-    global _rdp_process
+@app.get("/site/{site_id}")
+def open_site(site_id: int):
+    """Parent-approved website reward. The address never appears in the child page."""
     with database() as c:
         if not gate(c)["unlocked"]:
             raise HTTPException(403, "Complete all learning missions first")
-        host = get_setting(c, "vm_host") or os.getenv("VM_HOST", "")
-        port = get_setting(c, "vm_port") or os.getenv("VM_PORT", "3389")
-        user = get_setting(c, "vm_username") or os.getenv("VM_USERNAME", "")
-        if os.getenv("ALLOW_RDP_LAUNCH", "false").lower() != "true":
-            return {"message": "Safe test mode. A parent can enable computer access in the settings file."}
-        binary = os.getenv("RDP_BINARY", "xfreerdp3")
-        if not (shutil.which(binary) and valid_host(host) and port.isdigit() and valid_user(user)):
-            raise HTTPException(500, "Computer settings need a parent's attention.")
-        if _rdp_process and _rdp_process.poll() is None:
-            return {"message": "Your computer is already open."}
-        # Argument list, no shell. The Windows password is never passed here;
-        # FreeRDP or the Windows sign-in screen asks for it.
-        _rdp_process = subprocess.Popen(
-            [binary, f"/v:{host}:{port}", f"/u:{user}", "/f", "/cert:tofu", "+clipboard"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        log(c, "VM launched")
-    return {"message": "Connecting to your computer..."}
+        site = c.execute("select * from websites where id=? and enabled=1", (site_id,)).fetchone()
+        if not site or not valid_url(site["url"]):
+            raise HTTPException(404, "That website is not available.")
+        log(c, f"Website opened: {site['name']}")
+        return RedirectResponse(site["url"], status_code=302)
 
 
-def valid_host(value: str) -> bool:
-    return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.\-]{0,252}", value or ""))
+_steamlink_process = None
 
 
-def valid_user(value: str) -> bool:
-    return bool(re.fullmatch(r"[A-Za-z0-9._\\@\- ]{1,64}", value or ""))
+def notify_gaming_pc(app_id: str) -> None:
+    """Ask the helper on the gaming PC to start one Steam game. Token stays server-side."""
+    base = os.getenv("STEAM_HOST_URL", "").rstrip("/")
+    if not valid_url(base):
+        raise HTTPException(500, "The gaming PC address needs a parent's attention.")
+    request = urllib.request.Request(
+        base + "/launch",
+        data=json.dumps({"app_id": app_id}).encode(),
+        headers={"Content-Type": "application/json", "Authorization": "Bearer " + os.getenv("STEAM_HOST_TOKEN", "")},
+        method="POST",
+    )
+    try:
+        urllib.request.urlopen(request, timeout=8).close()
+    except (urllib.error.URLError, OSError):
+        raise HTTPException(502, "Could not reach the gaming PC. Is it on, and do the address and token match?")
+
+
+def open_steam_link() -> None:
+    """Start the Steam Link client once; argument list, no shell."""
+    global _steamlink_process
+    if _steamlink_process and _steamlink_process.poll() is None:
+        return
+    command = shlex.split(os.getenv("STEAMLINK_COMMAND", "steamlink"))
+    if not command or not shutil.which(command[0]):
+        raise HTTPException(500, "Steam Link is not installed on this Pi.")
+    _steamlink_process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def steam_app_id(value: str):
+    """Accept a numeric App ID or a store.steampowered.com/app/<id> link."""
+    value = (value or "").strip()
+    match = re.fullmatch(r"\d{1,10}", value) or re.search(r"steampowered\.com/app/(\d{1,10})", value)
+    return (match.group(1) if match.groups() else match.group(0)) if match else None
+
+
+@app.post("/play/{game_id}")
+def play(game_id: int):
+    with database() as c:
+        if not gate(c)["unlocked"]:
+            raise HTTPException(403, "Complete all learning missions first")
+        if not service_on(c, "games"):
+            raise HTTPException(403, "Games are turned off")
+        game = c.execute("select * from games where id=? and enabled=1", (game_id,)).fetchone()
+        if not game:
+            raise HTTPException(404, "That game is not available.")
+        if os.getenv("ALLOW_STEAM_LAUNCH", "false").lower() != "true":
+            return {"message": "Safe test mode. A parent can turn on game launching in the settings file."}
+        notify_gaming_pc(game["app_id"])
+        open_steam_link()
+        log(c, f"Game started: {game['name']}")
+    return {"message": f"Starting {game['name']}..."}
 
 
 # --------------------------------------------------------------------------
@@ -468,14 +532,15 @@ def parent(request: Request):
             "s": {
                 "child_name": get_setting(c, "child_name"),
                 "typing_accuracy": get_setting(c, "typing_accuracy", "90"),
-                "vm_minutes": get_setting(c, "vm_minutes", "60"),
-                "vm_host": get_setting(c, "vm_host") or os.getenv("VM_HOST", ""),
-                "vm_port": get_setting(c, "vm_port") or os.getenv("VM_PORT", "3389"),
-                "vm_username": get_setting(c, "vm_username") or os.getenv("VM_USERNAME", ""),
                 "youtube_url": get_setting(c, "youtube_url"),
             },
             "youtube_effective": youtube_destination(c),
-            "rdp_enabled": os.getenv("ALLOW_RDP_LAUNCH", "false").lower() == "true",
+            "games": [dict(r) for r in c.execute("select * from games order by sort_order, id")],
+            "websites": [dict(r) for r in c.execute("select * from websites order by sort_order, id")],
+            "games_on": service_on(c, "games"),
+            "youtube_on": service_on(c, "youtube"),
+            "steam_enabled": os.getenv("ALLOW_STEAM_LAUNCH", "false").lower() == "true",
+            "steam_configured": valid_url(os.getenv("STEAM_HOST_URL", "")) and bool(os.getenv("STEAM_HOST_TOKEN")),
             "default_credentials": using_default_credentials(),
             "ai_enabled": bool(os.getenv("ANTHROPIC_API_KEY")),
         }
@@ -516,27 +581,18 @@ def clean(value: str, limit: int) -> str:
 def save_settings(
     child_name: str = Form(...),
     typing_accuracy: int = Form(...),
-    vm_minutes: int = Form(...),
-    vm_host: str = Form(""),
-    vm_port: int = Form(3389),
-    vm_username: str = Form(""),
     youtube_url: str = Form(""),
 ):
-    child_name, vm_host, vm_username, youtube_url = (
-        clean(child_name, 40), clean(vm_host, 253), clean(vm_username, 64), clean(youtube_url, 500)
-    )
+    child_name, youtube_url = clean(child_name, 40), clean(youtube_url, 500)
     if not child_name:
         raise HTTPException(400, "Child name is required")
-    if not (1 <= typing_accuracy <= 100 and 1 <= vm_minutes <= 240 and 1 <= vm_port <= 65535):
-        raise HTTPException(400, "A number is outside its allowed range")
-    if (vm_host and not valid_host(vm_host)) or (vm_username and not valid_user(vm_username)):
-        raise HTTPException(400, "Invalid computer host or username")
+    if not 1 <= typing_accuracy <= 100:
+        raise HTTPException(400, "Typing accuracy must be 1 to 100")
     if youtube_url and not valid_url(youtube_url):
         raise HTTPException(400, "The YouTube address must start with http:// or https://")
     with database() as c:
         for key, value in {
-            "child_name": child_name, "typing_accuracy": typing_accuracy, "vm_minutes": vm_minutes,
-            "vm_host": vm_host, "vm_port": vm_port, "vm_username": vm_username, "youtube_url": youtube_url,
+            "child_name": child_name, "typing_accuracy": typing_accuracy, "youtube_url": youtube_url,
         }.items():
             set_setting(c, key, str(value))
         log(c, "Settings saved")
@@ -598,6 +654,91 @@ def rewards_control(action: str = Form(...)):
             raise HTTPException(400, "Unknown action")
         log(c, f"Rewards control: {action}")
     return back("today")
+
+
+@app.post("/parent/games", dependencies=[Depends(parent_post)])
+def add_game(name: str = Form(...), app_id: str = Form(...)):
+    name, parsed = clean(name, 60), steam_app_id(app_id)
+    if not name or not parsed:
+        raise HTTPException(400, "Enter a game name and a Steam App ID (or a store.steampowered.com/app/... link)")
+    with database() as c:
+        if c.execute("select 1 from games where app_id=?", (parsed,)).fetchone():
+            raise HTTPException(409, "That game is already in the list")
+        order = c.execute("select coalesce(max(sort_order), 0) + 1 from games").fetchone()[0]
+        c.execute("insert into games(name, app_id, sort_order) values(?,?,?)", (name, parsed, order))
+        log(c, f"Game added: {name}")
+    return back("games")
+
+
+@app.post("/parent/games/{game_id}/toggle", dependencies=[Depends(parent_post)])
+def toggle_game(game_id: int):
+    with database() as c:
+        row = c.execute("select name, enabled from games where id=?", (game_id,)).fetchone()
+        if not row:
+            raise HTTPException(404)
+        c.execute("update games set enabled=? where id=?", (0 if row["enabled"] else 1, game_id))
+        log(c, f"Game {'disabled' if row['enabled'] else 'enabled'}: {row['name']}")
+    return back("games")
+
+
+@app.post("/parent/games/{game_id}/delete", dependencies=[Depends(parent_post)])
+def delete_game(game_id: int):
+    with database() as c:
+        row = c.execute("select name from games where id=?", (game_id,)).fetchone()
+        if row:
+            c.execute("delete from games where id=?", (game_id,))
+            log(c, f"Game removed: {row['name']}")
+    return back("games")
+
+
+@app.post("/parent/services/{service}/toggle", dependencies=[Depends(parent_post)])
+def toggle_service(service: str):
+    if service not in ("games", "youtube"):
+        raise HTTPException(404)
+    with database() as c:
+        now = not service_on(c, service)
+        set_setting(c, "service_" + service, "1" if now else "0")
+        log(c, f"Service {service} turned {'on' if now else 'off'}")
+    return back("services")
+
+
+@app.post("/parent/websites", dependencies=[Depends(parent_post)])
+def add_website(name: str = Form(...), url: str = Form(...)):
+    name, url = clean(name, 30), clean(url, 500)
+    if url and "://" not in url and not re.match(r"[^/:@]+(:\d+)?(/|$)", url):
+        raise HTTPException(400, "Enter a website address like https://example.org")
+    if url and "://" not in url:
+        url = "https://" + url
+    if not name or not valid_url(url):
+        raise HTTPException(400, "Enter a name and a website address (https://...)")
+    with database() as c:
+        if c.execute("select 1 from websites where url=?", (url,)).fetchone():
+            raise HTTPException(409, "That website is already in the list")
+        order = c.execute("select coalesce(max(sort_order), 0) + 1 from websites").fetchone()[0]
+        c.execute("insert into websites(name, url, sort_order) values(?,?,?)", (name, url, order))
+        log(c, f"Website added: {name}")
+    return back("services")
+
+
+@app.post("/parent/websites/{site_id}/toggle", dependencies=[Depends(parent_post)])
+def toggle_website(site_id: int):
+    with database() as c:
+        row = c.execute("select name, enabled from websites where id=?", (site_id,)).fetchone()
+        if not row:
+            raise HTTPException(404)
+        c.execute("update websites set enabled=? where id=?", (0 if row["enabled"] else 1, site_id))
+        log(c, f"Website {'disabled' if row['enabled'] else 'enabled'}: {row['name']}")
+    return back("services")
+
+
+@app.post("/parent/websites/{site_id}/delete", dependencies=[Depends(parent_post)])
+def delete_website(site_id: int):
+    with database() as c:
+        row = c.execute("select name from websites where id=?", (site_id,)).fetchone()
+        if row:
+            c.execute("delete from websites where id=?", (site_id,))
+            log(c, f"Website removed: {row['name']}")
+    return back("services")
 
 
 # --------------------------------------------------------------------------

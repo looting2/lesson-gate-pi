@@ -7,6 +7,12 @@
   <link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
+{% macro switch(action, on, label, token) %}
+<form action="{{ action }}" method="post" class="inline">
+  <input type="hidden" name="csrf_token" value="{{ token }}">
+  <button class="switch" role="switch" aria-checked="{{ 'true' if on else 'false' }}"><span class="track"></span><span>{{ label }}</span></button>
+</form>
+{% endmacro %}
   <header class="parent-header">
     <h1>Parent Control Center</h1>
     <form action="/logout" method="post"><button>Child screen</button></form>
@@ -17,6 +23,8 @@
   <nav class="tabs">
     <button data-tab="today">Today</button>
     <button data-tab="missions" class="secondary">Missions</button>
+    <button data-tab="services" class="secondary">Services</button>
+    <button data-tab="games" class="secondary">Games</button>
     <button data-tab="ai" class="secondary">Claude Questions</button>
     <button data-tab="settings" class="secondary">Settings</button>
     <button data-tab="reports" class="secondary">Weekly Report</button>
@@ -80,6 +88,68 @@
       {% endfor %}
     </section>
 
+    <section class="tab stack" id="services" hidden>
+      <article class="card">
+        <h2>Reward services</h2>
+        <p>Switch each service on or off. Only services that are on appear after the missions are done.</p>
+        <div class="stack">
+          <div class="switch-row"><b>Play Games</b> {{ switch('/parent/services/games/toggle', games_on, 'On' if games_on else 'Off', csrf) }}</div>
+          <div class="switch-row"><b>YouTube Kids</b> {{ switch('/parent/services/youtube/toggle', youtube_on, 'On' if youtube_on else 'Off', csrf) }}</div>
+        </div>
+      </article>
+      <article class="card">
+        <h2>Allowed websites</h2>
+        <p>Each website you add becomes a tile for your child. The child can browse that site once it opens, so add sites you trust.</p>
+        <form action="/parent/websites" method="post" class="row">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          <label>Name <input name="name" maxlength="30" required placeholder="Khan Academy Kids"></label>
+          <label>Address <input name="url" maxlength="500" required placeholder="https://www.khanacademy.org/"></label>
+          <button>Add website</button>
+        </form>
+      </article>
+      {% for w in websites %}
+        <article class="card">
+          <div class="switch-row">
+            <div><h3>{{ w.name }}</h3><p>{{ w.url }}</p></div>
+            <div class="row">
+              {{ switch('/parent/websites/%d/toggle' % w.id, w.enabled, 'Allowed', csrf) }}
+              <form action="/parent/websites/{{ w.id }}/delete" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger">Remove</button></form>
+            </div>
+          </div>
+        </article>
+      {% else %}
+        <p>No websites added yet.</p>
+      {% endfor %}
+    </section>
+
+    <section class="tab stack" id="games" hidden>
+      <article class="card">
+        <h2>Allowed games</h2>
+        <p>Only enabled games appear for your child, and only after the missions are done.
+           Game launching is {{ 'ON' if steam_enabled else 'in safe test mode' }};
+           gaming PC {{ 'configured' if steam_configured else 'not configured' }} (see .env: ALLOW_STEAM_LAUNCH, STEAM_HOST_URL, STEAM_HOST_TOKEN).</p>
+        <form action="/parent/games" method="post" class="row">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          <label>Game name <input name="name" maxlength="60" required></label>
+          <label>Steam App ID or store link <input name="app_id" maxlength="200" required placeholder="440 or https://store.steampowered.com/app/440/"></label>
+          <button>Add game</button>
+        </form>
+      </article>
+      {% for g in games %}
+        <article class="card">
+          <h3>{{ g.name }} <span class="badge {{ 'ok' if g.enabled }}">{{ 'on' if g.enabled else 'off' }}</span></h3>
+          <p>Steam App ID {{ g.app_id }}</p>
+          <div class="row">
+            {{ switch('/parent/games/%d/toggle' % g.id, g.enabled, 'Allowed', csrf) }}
+            <form action="/parent/games/{{ g.id }}/delete" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}">
+              <button class="danger">Remove</button></form>
+          </div>
+        </article>
+      {% else %}
+        <p>No games yet.</p>
+      {% endfor %}
+    </section>
+
     <section class="tab stack" id="ai" hidden>
       <article class="card">
         <h2>Generate questions with Claude</h2>
@@ -120,13 +190,8 @@
           <input type="hidden" name="csrf_token" value="{{ csrf }}">
           <label>Child display name <input name="child_name" value="{{ s.child_name }}" maxlength="40" required></label>
           <label>Typing accuracy to pass (%) <input type="number" min="1" max="100" name="typing_accuracy" value="{{ s.typing_accuracy }}"></label>
-          <label>Computer minutes <input type="number" min="1" max="240" name="vm_minutes" value="{{ s.vm_minutes }}"></label>
-          <label>Computer (VM) host <input name="vm_host" value="{{ s.vm_host }}" maxlength="253"></label>
-          <label>Computer (VM) port <input type="number" min="1" max="65535" name="vm_port" value="{{ s.vm_port }}"></label>
-          <label>Computer (VM) username <input name="vm_username" value="{{ s.vm_username }}" maxlength="64"></label>
           <label>YouTube destination (blank uses {{ youtube_effective }})
             <input name="youtube_url" value="{{ s.youtube_url }}" maxlength="500" placeholder="https://families.youtube.com/"></label>
-          <p>Remote desktop launching is {{ 'enabled' if rdp_enabled else 'in safe test mode' }} (set ALLOW_RDP_LAUNCH in .env).</p>
           <button>Save</button>
         </form>
       </article>

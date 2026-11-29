@@ -28,3 +28,12 @@ th,td{text-align:left;padding:8px;border-bottom:1px solid #e2e8f0}
 .row{display:flex;gap:10px;flex-wrap:wrap}
 .inline{display:inline}
 @media print{.parent-header,.tabs,button{display:none}}
+
+/* On/off switch (a submit button so it works without JavaScript) */
+.switch{display:inline-flex;align-items:center;gap:10px;padding:0;background:none;color:inherit;font-weight:600}
+.switch .track{position:relative;width:48px;height:28px;border-radius:99px;background:#94a3b8;transition:background .15s}
+.switch .track::after{content:"";position:absolute;top:3px;left:3px;width:22px;height:22px;border-radius:50%;background:#fff;transition:transform .15s}
+.switch[aria-checked=true] .track{background:#16a34a}
+.switch[aria-checked=true] .track::after{transform:translateX(20px)}
+.switch:focus-visible{outline:3px solid #fbbf24;outline-offset:3px}
+.switch-row{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}

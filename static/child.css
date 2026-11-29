@@ -16,13 +16,20 @@
 blockquote{margin:0 0 16px;padding:15px;background:#eff6ff;border-left:5px solid #60a5fa;border-radius:6px}
 .mission-form{max-width:560px;width:100%;margin:0 auto}
 .mission-form .submit{font-size:18px;padding:14px 26px}
-.tiles{display:flex;justify-content:center;gap:28px;margin:20px 0}
-.tile{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;width:208px;height:208px;border:0;border-radius:24px;color:#fff;text-decoration:none;font:inherit;font-size:22px;font-weight:800;cursor:pointer;box-shadow:0 12px 26px rgba(15,23,42,.2);transition:transform .15s}
+.tiles{display:flex;flex-wrap:wrap;justify-content:center;gap:28px;margin:20px 0}
+.tile{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;width:208px;height:208px;border:0;border-radius:24px;color:#fff;text-decoration:none;font:inherit;font-size:20px;font-weight:800;cursor:pointer;box-shadow:0 12px 26px rgba(15,23,42,.2);transition:transform .15s}
 .tile:hover,.tile:focus-visible{transform:translateY(-4px)}
 .tile:focus-visible{outline:5px solid #fbbf24;outline-offset:4px}
 .tile img{display:block;flex:none;width:96px;height:96px}
-.tile-computer{background:#2563eb}
+.tile-games{background:#2563eb}
+.tile-site{background:#0f766e}
+.tile span{padding:0 12px;text-align:center;overflow-wrap:anywhere;line-height:1.2}
 .tile-youtube{background:#dc2626}
+.game-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:16px;margin:10px 0}
+.game-btn{padding:22px 16px;font-size:20px;border-radius:16px;background:#2563eb}
+.game-btn:disabled{opacity:.6;cursor:wait}
 .spacer{flex:1}
 @media(max-width:700px){.shell{grid-template-columns:1fr}.sidebar{flex-direction:row;flex-wrap:wrap}.mission-btn{width:auto}}
 @media(max-width:560px){.tiles{flex-direction:column;align-items:center}}
+
+.workspace .lead a{color:#2563eb;font-weight:700;text-decoration:none;padding:8px 16px;border-radius:10px;background:#eff6ff}

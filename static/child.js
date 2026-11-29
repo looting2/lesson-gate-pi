@@ -40,16 +40,17 @@
     });
   }
 
-  const computer = document.getElementById('tile-computer');
-  if (computer) {
-    computer.addEventListener('click', async () => {
-      show('Connecting...');
+  document.querySelectorAll('[data-game-id]').forEach((button) => {
+    button.addEventListener('click', async () => {
+      document.querySelectorAll('[data-game-id]').forEach((b) => { b.disabled = true; });
+      show('Starting your game...');
       try {
-        const {ok, data} = await post('/connect');
-        show(data.message || data.detail || (ok ? 'Connecting...' : 'Unable to open the computer.'), ok ? 'good' : 'try');
+        const {ok, data} = await post('/play/' + button.dataset.gameId);
+        show(data.message || data.detail || (ok ? 'Starting...' : 'Could not start the game.'), ok ? 'good' : 'try');
       } catch (e) {
-        show('Unable to open the computer. Ask a parent for help.', 'try');
+        show('Could not start the game. Ask a parent for help.', 'try');
       }
+      setTimeout(() => document.querySelectorAll('[data-game-id]').forEach((b) => { b.disabled = false; }), 4000);
     });
-  }
+  });
 })();

@@ -30,24 +30,51 @@
         {% endif %}
       {% endfor %}
       {% if state.unlocked %}
-        <a class="mission-btn selected" aria-current="page" href="/">My Computer</a>
+        <a class="mission-btn selected" aria-current="page" href="/">Rewards</a>
       {% endif %}
     </nav>
 
     <main class="workspace">
-      {% if state.unlocked %}
+      {% if show_games %}
+        <h2>Pick a Game</h2>
+        <p class="lead">Tap a game to start it.</p>
+        {% if games %}
+          <div class="game-list">
+            {% for g in games %}
+              <button type="button" class="game-btn" data-game-id="{{ g.id }}">{{ g.name }}</button>
+            {% endfor %}
+          </div>
+        {% else %}
+          <p class="lead">No games yet. Ask a parent to add some.</p>
+        {% endif %}
+        <p class="lead"><a href="/">Back</a></p>
+      {% elif state.unlocked %}
         <h2>Choose What You Want to Do</h2>
         <p class="lead">Great work! Pick one.</p>
+        {% if games_on or youtube_on or sites %}
         <div class="tiles">
-          <button type="button" class="tile tile-computer" id="tile-computer" data-reward-tile>
-            <img src="/static/icons/computer.svg" width="96" height="96" alt="">
-            <span>My Computer</span>
-          </button>
+          {% if games_on %}
+          <a class="tile tile-games" id="tile-games" href="/?m=games" data-reward-tile>
+            <img src="/static/icons/games.svg" width="96" height="96" alt="">
+            <span>Play Games</span>
+          </a>
+          {% endif %}
+          {% if youtube_on %}
           <a class="tile tile-youtube" id="tile-youtube" href="/youtube-kids" data-reward-tile>
             <img src="/static/icons/youtube.svg" width="96" height="96" alt="">
             <span>YouTube Kids</span>
           </a>
+          {% endif %}
+          {% for site in sites %}
+          <a class="tile tile-site" href="/site/{{ site.id }}" data-reward-tile>
+            <img src="/static/icons/website.svg" width="96" height="96" alt="">
+            <span>{{ site.name }}</span>
+          </a>
+          {% endfor %}
         </div>
+        {% else %}
+          <p class="lead">No rewards are turned on right now. Ask a parent.</p>
+        {% endif %}
       {% elif selected %}
         <h2>{{ selected.title }}</h2>
         <div class="mission-form" id="mission-form" data-kind="{{ selected.kind }}">

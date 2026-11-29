@@ -25,14 +25,14 @@ def test_complete_shows_dashboard_reward_workspace(client):
     assert 'class="sidebar"' in html and 'class="workspace"' in html
     assert "Choose What You Want to Do" in html and "Great work! Pick one." in html
     assert html.count("mission-btn done") == 3
-    assert "My Computer" in html
+    assert "Rewards" in html
 
 
-def test_complete_shows_exactly_two_tiles_computer_first(client):
+def test_complete_shows_exactly_two_tiles_games_first(client):
     complete_all(client)
     html = client.get("/").text
     assert tiles(html) == 2
-    assert html.index('id="tile-computer"') < html.index('id="tile-youtube"')
+    assert html.index('id="tile-games"') < html.index('id="tile-youtube"')
     assert 'width="96" height="96"' in html
 
 
@@ -40,7 +40,7 @@ def test_rewards_hidden_before_completion(client):
     answer(client, "math", "63")
     html = client.get("/").text
     assert tiles(html) == 0
-    assert "tile-computer" not in html and "/youtube-kids" not in html
+    assert "tile-games" not in html and "/youtube-kids" not in html
 
 
 def test_completed_mission_cannot_be_reopened(client):
@@ -116,8 +116,72 @@ def test_youtube_redirects_after_completion(client, monkeypatch):
     assert client.get("/youtube-kids").headers["location"] == "https://example.test/kids"
 
 
-def test_connect_requires_completion(client):
-    assert client.post("/connect").status_code == 403
+# ---- Steam games ------------------------------------------------------
+def add_game(client, name="Test Game", app_id="440"):
+    return client.post("/parent/games", data={"csrf_token": csrf(client), "name": name, "app_id": app_id})
+
+
+@pytest.fixture
+def steam(monkeypatch):
+    calls = []
+    monkeypatch.setenv("ALLOW_STEAM_LAUNCH", "true")
+    monkeypatch.setattr(lesson_app, "notify_gaming_pc", lambda app_id: calls.append(("pc", app_id)))
+    monkeypatch.setattr(lesson_app, "open_steam_link", lambda: calls.append(("link",)))
+    return calls
+
+
+def test_play_requires_completion(parent, steam):
+    add_game(parent)
+    assert parent.post("/play/1").status_code == 403
+    assert steam == []
+
+
+def test_game_picker_lists_only_enabled_games(parent):
+    add_game(parent, "Visible Game", "440")
+    add_game(parent, "Hidden Game", "570")
+    parent.post("/parent/games/2/toggle", data={"csrf_token": csrf(parent)})
+    complete_all(parent)
+    html = parent.get("/?m=games").text
+    assert "Visible Game" in html and "Hidden Game" not in html
+    assert "440" not in html
+
+
+def test_play_starts_enabled_game_after_completion(parent, steam):
+    add_game(parent, "Test Game", "https://store.steampowered.com/app/440/Team_Fortress_2/")
+    complete_all(parent)
+    assert parent.post("/play/1").status_code == 200
+    assert steam == [("pc", "440"), ("link",)]
+
+
+def test_disabled_game_cannot_be_played(parent, steam):
+    add_game(parent)
+    complete_all(parent)
+    parent.post("/parent/games/1/toggle", data={"csrf_token": csrf(parent)})
+    assert parent.post("/play/1").status_code == 404
+    assert steam == []
+
+
+def test_safe_mode_does_not_launch(parent, monkeypatch):
+    calls = []
+    monkeypatch.setattr(lesson_app, "notify_gaming_pc", lambda a: calls.append(a))
+    add_game(parent)
+    complete_all(parent)
+    assert "Safe test mode" in parent.post("/play/1").json()["message"]
+    assert calls == []
+
+
+def test_games_can_be_added_removed_and_validated(parent):
+    assert add_game(parent, "A", "440").status_code == 303
+    assert add_game(parent, "Dup", "440").status_code == 409
+    assert add_game(parent, "Bad", "not-a-number").status_code == 400
+    assert add_game(parent, "Bad", "440; rm -rf /").status_code == 400
+    assert parent.post("/parent/games/1/delete", data={"csrf_token": csrf(parent)}).status_code == 303
+    assert "No games yet" in parent.get("/parent").text
+
+
+def test_game_management_requires_parent(client):
+    for path in ("/parent/games", "/parent/games/1/toggle", "/parent/games/1/delete"):
+        assert client.post(path, data={}).status_code == 403
 
 
 # ---- parent auth ------------------------------------------------------
@@ -156,7 +220,7 @@ def test_manual_lock_blocks_rewards(parent):
 
 def test_parent_output_is_escaped(parent):
     parent.post("/parent/settings", data={
-        "csrf_token": csrf(parent), "child_name": "<script>x</script>", "typing_accuracy": 90, "vm_minutes": 60})
+        "csrf_token": csrf(parent), "child_name": "<script>x</script>", "typing_accuracy": 90})
     assert "<script>x</script>" not in parent.get("/parent").text
     assert "<script>x</script>" not in parent.get("/").text
 
@@ -204,3 +268,78 @@ def test_weekly_report_renders(parent):
     complete_all(parent)
     html = parent.get("/parent").text
     assert "Weekly Progress" in html and "3/3" in html
+
+
+# ---- services and websites --------------------------------------------
+def add_site(client, name="Khan Kids", url="https://www.khanacademy.org/"):
+    return client.post("/parent/websites", data={"csrf_token": csrf(client), "name": name, "url": url})
+
+
+def toggle(client, path):
+    return client.post(path, data={"csrf_token": csrf(client)})
+
+
+def test_website_becomes_tile_and_redirects_after_completion(parent):
+    add_site(parent)
+    assert parent.get("/site/1").status_code == 403
+    complete_all(parent)
+    html = parent.get("/").text
+    assert tiles(html) == 3 and 'href="/site/1"' in html
+    assert "khanacademy.org" not in html
+    r = parent.get("/site/1")
+    assert r.status_code == 302 and r.headers["location"] == "https://www.khanacademy.org/"
+
+
+def test_website_without_scheme_gets_https_and_bad_urls_rejected(parent):
+    add_site(parent, "Plain", "example.org")
+    assert "https://example.org" in parent.get("/parent").text
+    assert add_site(parent, "Bad", "javascript:alert(1)").status_code == 400
+    assert add_site(parent, "Bad", "ftp://example.org").status_code == 400
+
+
+def test_disabled_website_hidden_and_blocked(parent):
+    add_site(parent)
+    complete_all(parent)
+    toggle(parent, "/parent/websites/1/toggle")
+    assert tiles(parent.get("/").text) == 2
+    assert parent.get("/site/1").status_code == 404
+
+
+def test_youtube_switch_turns_service_off(parent):
+    complete_all(parent)
+    toggle(parent, "/parent/services/youtube/toggle")
+    html = parent.get("/").text
+    assert "tile-youtube" not in html and tiles(html) == 1
+    assert parent.get("/youtube-kids").status_code == 403
+    toggle(parent, "/parent/services/youtube/toggle")
+    assert parent.get("/youtube-kids").status_code == 302
+
+
+def test_games_switch_turns_service_off(parent, steam):
+    add_game(parent)
+    complete_all(parent)
+    toggle(parent, "/parent/services/games/toggle")
+    assert "tile-games" not in parent.get("/").text
+    assert "Pick a Game" not in parent.get("/?m=games").text
+    assert parent.post("/play/1").status_code == 403
+
+
+def test_all_services_off_shows_message(parent):
+    complete_all(parent)
+    toggle(parent, "/parent/services/games/toggle")
+    toggle(parent, "/parent/services/youtube/toggle")
+    html = parent.get("/").text
+    assert tiles(html) == 0 and "No rewards are turned on" in html
+
+
+def test_service_and_website_routes_require_parent(client):
+    for path in ("/parent/services/games/toggle", "/parent/websites",
+                 "/parent/websites/1/toggle", "/parent/websites/1/delete"):
+        assert client.post(path, data={}).status_code == 403
+    assert client.get("/site/1").status_code == 403
+
+
+def test_website_name_is_escaped(parent):
+    add_site(parent, "<b>x</b>", "https://example.org")
+    complete_all(parent)
+    assert "<b>x</b>" not in parent.get("/").text
