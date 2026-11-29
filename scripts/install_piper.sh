@@ -25,6 +25,7 @@ if [ ! -x "$DEST/piper/piper" ]; then
   rm -f "$DEST/piper.tar.gz"
 fi
 
+FAILED=""
 for v in $VOICES; do
   if ! [[ "$v" =~ ^[a-z]{2}_[A-Z]{2}-[a-z_]+-(x_low|low|medium|high)$ ]]; then
     echo "Skipping unknown voice name: $v"; continue
@@ -34,13 +35,35 @@ for v in $VOICES; do
   for ext in onnx onnx.json; do
     if [ ! -s "$DEST/voices/$v.$ext" ]; then
       echo "Downloading voice $v.$ext..."
-      curl -fL --retry 3 -o "$DEST/voices/$v.$ext.part" "$base.$ext" && mv "$DEST/voices/$v.$ext.part" "$DEST/voices/$v.$ext"
+      if curl -fL --retry 3 -o "$DEST/voices/$v.$ext.part" "$base.$ext"; then
+        mv "$DEST/voices/$v.$ext.part" "$DEST/voices/$v.$ext"
+      else
+        rm -f "$DEST/voices/$v.$ext.part"
+        FAILED="$FAILED $v"
+        break
+      fi
     fi
   done
 done
 
-echo "Testing the voice..."
-echo "Hello! Piper is ready." | "$DEST/piper/piper" --model "$DEST/voices/${VOICES%% *}.onnx" \
-  --output_file "$DEST/test.wav" >/dev/null 2>&1 && echo "Piper works. Choose a voice in Parent > Settings > Voice." \
-  || echo "Piper was downloaded but the test failed; the robot voice will be used. Run: $DEST/piper/piper --help"
+echo
+for v in $VOICES; do
+  if [ -s "$DEST/voices/$v.onnx" ] && [ -s "$DEST/voices/$v.onnx.json" ]; then
+    if echo "Hello! This is the $v voice." | "$DEST/piper/piper" --model "$DEST/voices/$v.onnx" \
+         --output_file "$DEST/test.wav" >/dev/null 2>&1; then
+      echo "  OK      $v"
+    else
+      echo "  BROKEN  $v (it downloaded but does not play; delete data/piper/voices/$v.* and run this again)"
+    fi
+  else
+    echo "  MISSING $v (download failed)"
+  fi
+done
 rm -f "$DEST/test.wav"
+if [ -n "$FAILED" ]; then
+  echo
+  echo "Some voices did not download:$FAILED"
+  echo "Check the Pi's internet connection, then retry just those with:"
+  echo "  ./scripts/install_piper.sh$FAILED"
+fi
+echo "Choose a voice in Parent > Settings > Voice."

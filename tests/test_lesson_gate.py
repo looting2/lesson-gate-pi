@@ -2023,3 +2023,24 @@ def test_piper_failure_is_shown_not_silent(parent, data_dir, monkeypatch):
 def test_voice_card_shows_where_it_looks(parent, data_dir):
     page = parent.get("/parent").text
     assert str(data_dir / "piper") in page and "program not found" in page
+
+
+def test_missing_voice_uses_another_natural_voice(parent, data_dir):
+    log_file = install_fake_piper(data_dir, voices=("en_US-lessac-medium",))
+    parent.post("/parent/voice", data={"csrf_token": csrf(parent), "voice": "en_US-amy-medium", "speed": "1.0"})
+    assert lesson_app.synthesize("hello") == b"RIFFpiper"
+    assert "en_US-lessac-medium.onnx" in log_file.read_text()
+    page = parent.get("/parent").text
+    assert "Amy is not downloaded; using Lessac" in page
+
+
+def test_sample_plays_the_selected_voice_before_saving(parent, data_dir):
+    log_file = install_fake_piper(data_dir, voices=("en_US-lessac-medium", "en_US-amy-medium", "en_US-ryan-medium"))
+    for voice in ("en_US-amy-medium", "en_US-ryan-medium"):
+        r = parent.get(f"/parent/voice/sample.wav?voice={voice}&speed=0.85")
+        assert r.status_code == 200
+        assert f"{voice}.onnx" in log_file.read_text().splitlines()[-1]
+        assert "--length_scale 0.850" in log_file.read_text().splitlines()[-1]
+    assert parent.get("/parent/voice/sample.wav?voice=robot").status_code == 400
+    with lesson_app.database() as c:
+        assert lesson_app.voice_settings(c)["voice"] == "en_US-lessac-medium"  # nothing was saved

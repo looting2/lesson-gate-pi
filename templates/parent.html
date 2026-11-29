@@ -514,7 +514,8 @@
       <article class="card">
         <h2>Voice</h2>
         <p>Status:
-          {% if voice.engine == 'piper' %}<span class="badge ok">natural voice (Piper)</span>
+          {% if voice.engine == 'piper' %}<span class="badge ok">natural voice (Piper): {{ voice.voices[voice.using].split(':')[0] }}</span>
+            {% if voice.using != voice.voice %}<span class="badge warn">{{ voice.voices[voice.voice].split(':')[0] }} is not downloaded; using {{ voice.voices[voice.using].split(':')[0] }}</span>{% endif %}
           {% elif voice.engine == 'espeak' %}<span class="badge warn">robot voice (espeak)</span>
           {% else %}<span class="badge warn">no voice installed</span>{% endif %}</p>
         {% if voice.engine == 'piper' and voice.error %}
@@ -538,7 +539,7 @@
           <button>Save</button>
         </form>
         <p><button type="button" class="secondary" id="voice-sample">Play a sample here</button>
-          <small>(plays on this device, so you can compare voices)</small></p>
+          <small>(plays the voice selected above on this device, so you can compare before saving)</small></p>
       </article>
       <article class="card">
         <h2>Claude</h2>

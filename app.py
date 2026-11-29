@@ -2880,9 +2880,14 @@ def voice_settings(c) -> dict:
             "speed": speed if speed in VOICE_SPEEDS else "1.0"}
 
 
+def active_voice(c) -> str:
+    """The chosen voice if it is downloaded, otherwise another downloaded natural voice."""
+    chosen, available = voice_settings(c)["voice"], installed_voices()
+    return chosen if chosen in available else (available[0] if available else "")
+
+
 def speech_engine(c) -> str:
-    return "piper" if piper_binary() and voice_settings(c)["voice"] in installed_voices() else (
-        "espeak" if shutil.which("espeak-ng") else "")
+    return "piper" if piper_binary() and active_voice(c) else ("espeak" if shutil.which("espeak-ng") else "")
 
 
 def record_piper_error(message: str) -> None:
@@ -2899,13 +2904,17 @@ def speech_available() -> bool:
         return bool(speech_engine(c))
 
 
-def synthesize(text: str, slow: bool = False) -> bytes:
-    """Speak text into WAV bytes with the best voice available. Raises ValueError if there is none."""
+def synthesize(text: str, slow: bool = False, voice: str = None, speed: str = None) -> bytes:
+    """Speak text into WAV bytes with the best voice available. Raises ValueError if there is none.
+    voice/speed override the saved choice (used by the parent's 'Play a sample here')."""
     text = (text or "").strip()[:4000]
     if not text:
         raise ValueError("nothing to say")
     with database() as c:
-        settings, engine = voice_settings(c), speech_engine(c)
+        settings, engine, chosen = voice_settings(c), speech_engine(c), active_voice(c)
+    if voice in installed_voices():
+        chosen = voice
+    settings = {"voice": chosen or settings["voice"], "speed": speed if speed in VOICE_SPEEDS else settings["speed"]}
     if not engine:
         raise ValueError("no speech engine installed")
     scale = float(settings["speed"]) * (1.15 if slow else 1.0)
@@ -2972,15 +2981,24 @@ def save_voice(request: Request, voice: str = Form(...), speed: str = Form("1.0"
 
 
 @app.get("/parent/voice/sample.wav")
-def voice_sample(request: Request):
+def voice_sample(request: Request, voice: str = "", speed: str = ""):
+    """Plays the voice and speed currently selected on the page, even before Save."""
     if not is_parent(request):
         raise HTTPException(403, "Parent login required")
-    return speech_response("Hi! Let's practice. Spell the word: because. Great job!", slow=False)
+    if voice and voice not in VOICES or speed and speed not in VOICE_SPEEDS:
+        raise HTTPException(400, "Unknown voice or speed")
+    try:
+        audio = synthesize("Hi! Let's practice. Spell the word: because. Great job!",
+                           voice=voice or None, speed=speed or None)
+    except ValueError:
+        raise HTTPException(503, "Speech is not available")
+    return Response(audio, media_type="audio/wav", headers={"Cache-Control": "no-store"})
 
 
 def voice_summary(c) -> dict:
     return {**voice_settings(c), "engine": speech_engine(c), "installed": installed_voices(),
             "error": get_setting(c, "piper_error"), "piper_path": str(data_dir() / "piper"),
+            "using": active_voice(c),
             "piper": bool(piper_binary()), "voices": VOICES, "speeds": VOICE_SPEEDS}
 
 

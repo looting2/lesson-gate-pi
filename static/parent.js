@@ -178,7 +178,10 @@
 
   const sample = document.getElementById('voice-sample');
   if (sample) sample.addEventListener('click', () => {
-    new Audio('/parent/voice/sample.wav?t=' + Date.now()).play().catch(() => { sample.textContent = 'No voice available'; });
+    // Play what is selected right now, even if it hasn't been saved yet.
+    const form = sample.closest('article').querySelector('form[action="/parent/voice"]');
+    const query = new URLSearchParams({voice: form.voice.value, speed: form.speed.value, t: Date.now()});
+    new Audio('/parent/voice/sample.wav?' + query).play().catch(() => { sample.textContent = 'No voice available'; });
   });
 
   const printButton = document.getElementById('print-report');
