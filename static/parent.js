@@ -144,6 +144,15 @@
     });
   }
 
+  // Gaming PC: show that the test is running, and bring the result into view afterwards.
+  document.querySelectorAll('.pc-test-form').forEach((form) => form.addEventListener('submit', () => {
+    const button = form.querySelector('button');
+    button.disabled = true;
+    button.textContent = 'Testing… (up to 10 seconds)';
+  }));
+  const testResult = document.getElementById('pc-test-result');
+  if (testResult) testResult.scrollIntoView({block: 'center'});
+
   const printButton = document.getElementById('print-report');
   if (printButton) printButton.addEventListener('click', () => window.print());
   open(location.hash.slice(1) || 'today');

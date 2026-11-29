@@ -1571,7 +1571,8 @@ def test_connection_test_against_the_real_helper(parent, monkeypatch):
         port = server.server_address[1]
         pc_settings(parent, url=f"http://127.0.0.1:{port}", token="x" * 20)
         toggle(parent, "/parent/gaming-pc/test")
-        assert "Connected to the gaming PC" in parent.get("/parent").text
+        page = parent.get("/parent").text
+        assert "Connected to the gaming PC" in page and 'class="test-result ok"' in page
         pc_settings(parent, url=f"http://127.0.0.1:{port}", token="y" * 20)
         toggle(parent, "/parent/gaming-pc/test")
         assert "refused" in parent.get("/parent").text

@@ -204,9 +204,12 @@
           </div>
         </form>
         <div class="row" style="margin-top:10px">
-          <form action="/parent/gaming-pc/test" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Test connection</button></form>
+          <form action="/parent/gaming-pc/test" method="post" class="pc-test-form"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Test connection</button></form>
           <form action="/parent/gaming-pc/new-token" method="post" onsubmit="return confirm('Make a new token? The PC will need the new one.')"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Generate a new token</button></form>
         </div>
+        {% if pc_test %}
+          <p class="test-result {{ 'ok' if pc_test.ok else 'bad' }}" role="status" id="pc-test-result">{{ pc_test.message }} <small>({{ pc_test.at }})</small></p>
+        {% endif %}
         <p><small>Steam Link command on the Pi: <code>{{ pc.steamlink_command }}</code> (set in .env for safety).</small></p>
       </article>
       <article class="card">

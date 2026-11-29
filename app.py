@@ -1190,6 +1190,7 @@ def parent(request: Request):
             "pc": gaming_pc_summary(),
             "flash": request.session.pop("flash", ""),
             "new_token": request.session.pop("new_token", ""),
+            "pc_test": request.session.pop("pc_test", None),
             "default_credentials": using_default_credentials(),
             "ai_enabled": bool(anthropic_key()),
             "claude": claude_settings_summary(c),
@@ -2541,7 +2542,8 @@ def test_gaming_pc(request: Request):
                    if error.code in (403, 404) else f"The gaming PC answered with an error ({error.code}).")
     except (urllib.error.URLError, OSError):
         message = "Could not reach the gaming PC. Is it on, is the helper running, and is the address right?"
-    request.session["flash"] = message
+    request.session["pc_test"] = {"message": message, "ok": message.startswith("Connected"),
+                                  "at": datetime.now().strftime("%H:%M:%S")}
     return back("games")
 
 
