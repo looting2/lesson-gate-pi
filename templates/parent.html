@@ -161,10 +161,34 @@
         </form>
       </article>
 
+      <article class="card">
+        <h2>This week's spelling words</h2>
+        <p>Paste the list from school, one word per line (or separated by commas). You can add your own clue as <code>word: clue</code>.</p>
+        {% if not speech_available %}<p class="error">"Hear the word" needs espeak-ng on the Pi (sudo apt install espeak-ng). Without it, words with no clue can't be heard.</p>{% endif %}
+        <form action="/parent/spelling-list" method="post">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          <label>Words <textarea name="words" rows="6" required placeholder="because&#10;friend&#10;school"></textarea></label>
+          <label><input type="checkbox" name="use_claude" value="1" {{ 'checked' if ai_enabled }}> Use Claude to write a clue sentence for each word and some typing practice (you review it first)</label>
+          <label><input type="checkbox" name="retire_old" value="1" checked> Retire previous spelling lists</label>
+          <button>Add spelling list</button>
+        </form>
+      </article>
+
+      {% if needs_practice %}
+      <article class="card">
+        <h2>Needs practice</h2>
+        <p>Questions he missed recently. They come back in his rounds until he gets them right.</p>
+        {% for n in needs_practice %}
+          <p><span class="badge">{{ n.subject }}</span> {{ n.prompt }} <b>→</b> {{ n.answer_text }}
+             <small>(missed {{ n.misses }}×, right first time {{ n.right_first }}×)</small></p>
+        {% endfor %}
+      </article>
+      {% endif %}
+
       {% for batch_id, items in batches.items() %}
         <article class="card">
           <h3>Draft set to review <span class="badge">{{ items|length }} questions</span></h3>
-          <p>Publishing reopens today's {{ items[0].subject }} mission so your child gets the new questions.</p>
+          <p>Publishing reopens today's mission for {{ items|map(attribute='subject')|unique|join(' and ') }} so your child gets the new questions.</p>
           <div class="row">
             <form action="/parent/batches/{{ batch_id }}/approve" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button>Approve all and publish</button></form>
             <form action="/parent/batches/{{ batch_id }}/discard" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Discard set</button></form>
@@ -251,6 +275,8 @@
         <article class="card"><h3>{{ report.completed }}/{{ report.assigned }}</h3><p>Completed</p></article>
         <article class="card"><h3>{{ report.average }}%</h3><p>Average score</p></article>
         <article class="card"><h3>{{ report.period }}</h3><p>Report period</p></article>
+        <article class="card"><h3>{{ report.mastered }}</h3><p>Questions mastered</p></article>
+        <article class="card"><h3>{{ report.struggling }}</h3><p>Need more practice</p></article>
       </div>
       <article class="card">
         <table>

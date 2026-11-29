@@ -40,6 +40,11 @@ Help ladder: after a first miss the child sees the hint, after a second the expl
 
 Typing: the score counts edits (a skipped letter costs one mistake, not every letter after it), ignores extra spaces, and still counts capitals and punctuation. The sentence turns green or red as he types, paste and copying the prompt are blocked in the browser, and after a miss he is told which words to check. A parent can turn on "must fix a mistake before typing on" in Settings. Browser-side blocking is a convenience, not a security control.
 
+## Spelling lists and review
+Parent > Questions > "This week's spelling words": paste the school list (one per line or comma-separated; `word: clue` adds your own clue). Without Claude, each word becomes a build-the-word question with "Hear the word". With "Use Claude" ticked, Claude writes a fill-in-the-blank clue per word (the word itself is always blanked out) and a few typing sentences using the words, as a draft set you approve. "Retire previous spelling lists" swaps last week's words out (on approval, for Claude drafts).
+
+Review: every answered question is scheduled. Anything not right first time comes back the next day; first-try successes come back after 3, 7 and 14 days, after which the question counts as mastered and is picked last. Each round includes up to two due review questions. Parent > Questions shows "Needs practice", and the weekly report counts mastered and struggling questions.
+
 ## Claude-generated questions (homework to assignments)
 Set `ANTHROPIC_API_KEY` in `.env` (server only). In Parent > Questions choose a subject, upload up to 5 homework photos (JPG or PNG, under 5 MB each) and/or describe the topic, and pick how many questions (3 to 12). Claude writes **new** 3rd-grade questions on the same skills in mixed types, returned as structured JSON. The server validates every question and drops malformed ones; for simple arithmetic it also flags answers that look wrong. The result is a draft set you review: approve all, approve or discard single questions, or discard the set. Only approved questions are ever shown to the child. Publishing reopens that subject's mission for today. Photos are sent to Anthropic for that one request and are not saved on the Pi. You can also add questions by hand in the same tab.
 

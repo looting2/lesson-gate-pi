@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import json
 import os
+import random
 import re
 import secrets
 import shlex
@@ -108,6 +109,10 @@ def init_schema(c: sqlite3.Connection) -> None:
             payload text not null, hint text default '', explanation text default '',
             status text default 'draft', source text default 'parent', batch_id integer,
             last_used_day text, created_at text);
+        create table if not exists question_stats(
+            question_id integer primary key, box integer default 0, due_day text,
+            seen integer default 0, right_first integer default 0, misses integer default 0,
+            last_result text, last_day text);
         create table if not exists rounds(
             mission_id integer primary key, question_ids text not null, position integer default 0,
             results text default '[]', misses integer default 0);
@@ -117,6 +122,7 @@ def init_schema(c: sqlite3.Connection) -> None:
             hint text default '', explanation text default '', sort_order integer default 0);
         """
     )
+    add_column(c, "questions", "list_tag", "text")
     # Retire the removed handwriting mission type.
     c.execute("delete from missions where kind='handwriting'")
     legacy = {r["key"]: r["value"] for r in c.execute("select key, value from settings")}
@@ -167,6 +173,12 @@ def seed_question_bank(c) -> None:
             except (ValueError, KeyError):
                 continue
         set_setting(c, "drafts_migrated", "1")
+
+
+def add_column(c, table: str, column: str, decl: str) -> None:
+    """Add a column to an existing table if an older database lacks it."""
+    if column not in {r["name"] for r in c.execute(f"pragma table_info({table})")}:
+        c.execute(f"alter table {table} add column {column} {decl}")
 
 
 def init_db() -> None:
@@ -229,13 +241,14 @@ def gate(c) -> dict:
     }
 
 
-def add_question(c, subject, raw, status, source="parent", batch_id=None) -> int:
+def add_question(c, subject, raw, status, source="parent", batch_id=None, list_tag=None) -> int:
     """Validate and store one question. Raises ValueError for unusable input."""
     qtype, payload, prompt, hint, explanation = qlib.normalize(subject, raw)
     cursor = c.execute(
-        """insert into questions(subject, qtype, prompt, payload, hint, explanation, status, source, batch_id, created_at)
-           values(?,?,?,?,?,?,?,?,?,?)""",
-        (subject, qtype, prompt, json.dumps(payload), hint, explanation, status, source, batch_id,
+        """insert into questions(subject, qtype, prompt, payload, hint, explanation, status, source,
+                                 batch_id, list_tag, created_at)
+           values(?,?,?,?,?,?,?,?,?,?,?)""",
+        (subject, qtype, prompt, json.dumps(payload), hint, explanation, status, source, batch_id, list_tag,
          datetime.now().isoformat(timespec="seconds")),
     )
     return cursor.lastrowid
@@ -419,15 +432,51 @@ def get_round(c, mission_id: int, kind: str):
             return row
         c.execute("delete from rounds where mission_id=?", (mission_id,))  # a question was retired mid-round
     size = int(get_setting(c, "round_size", "5"))
-    picked = [r["id"] for r in c.execute(
-        """select id from questions where subject=? and status='approved'
-           order by coalesce(last_used_day, ''), random() limit ?""", (kind, size))]
+    # Up to two questions that are due for review (missed before, or due again), then the rest:
+    # least recently used first, mastered questions last.
+    due = [r["id"] for r in c.execute(
+        """select q.id from questions q join question_stats s on s.question_id = q.id
+           where q.subject=? and q.status='approved' and s.due_day <= ?
+           order by s.due_day, random() limit ?""", (kind, today(), min(REVIEW_PER_ROUND, size)))]
+    marks = ",".join("?" * len(due)) or "-1"  # "not in (null)" would match nothing
+    rest = [r["id"] for r in c.execute(
+        f"""select q.id from questions q left join question_stats s on s.question_id = q.id
+            where q.subject=? and q.status='approved' and q.id not in ({marks})
+            order by coalesce(s.box, 0) >= ?, coalesce(q.last_used_day, ''), random() limit ?""",
+        (kind, *due, MASTERED_BOX, size - len(due)))]
+    picked = due + rest
+    random.shuffle(picked)
     if not picked:
         return None
     for qid in picked:
         c.execute("update questions set last_used_day=? where id=?", (today(), qid))
     c.execute("insert into rounds(mission_id, question_ids) values(?,?)", (mission_id, json.dumps(picked)))
     return c.execute("select * from rounds where mission_id=?", (mission_id,)).fetchone()
+
+
+REVIEW_PER_ROUND = 2
+MASTERED_BOX = 4
+REVIEW_DAYS = {1: 3, 2: 7, 3: 14}  # days until the next review after each first-try success
+
+
+def record_result(c, question_id: int, result: str) -> None:
+    """Spaced review: anything not right first time comes back tomorrow; first-try successes spread out."""
+    row = c.execute("select * from question_stats where question_id=?", (question_id,)).fetchone()
+    box = row["box"] if row else 0
+    if result == "first":
+        box += 1
+        wait = REVIEW_DAYS.get(box, 30)
+    else:
+        box, wait = 1, 1
+    due = (date.fromisoformat(today()) + timedelta(days=wait)).isoformat()
+    c.execute(
+        """insert into question_stats(question_id, box, due_day, seen, right_first, misses, last_result, last_day)
+           values(?,?,?,1,?,?,?,?)
+           on conflict(question_id) do update set box=excluded.box, due_day=excluded.due_day,
+               seen=seen+1, right_first=right_first+excluded.right_first, misses=misses+excluded.misses,
+               last_result=excluded.last_result, last_day=excluded.last_day""",
+        (question_id, box, due, int(result == "first"), int(result != "first"), result, today()),
+    )
 
 
 def round_progress(rnd) -> dict:
@@ -518,6 +567,7 @@ async def round_answer(kind: str, request: Request):
         else:
             result = ("first", "second", "third")[misses]
             reply["message"] = "Great job!" if misses == 0 else "You got it!"
+        record_result(c, q["id"], result)
         results = json.loads(rnd["results"]) + [result]
         position = rnd["position"] + 1
         total = len(json.loads(rnd["question_ids"]))
@@ -667,6 +717,12 @@ def weekly_report(c) -> dict:
         "completed": sum(r["status"] == "complete" for r in rows),
         "average": round(sum(scores) / len(scores), 1) if scores else 0,
         "days": days,
+        "mastered": c.execute(
+            "select count(*) from question_stats s join questions q on q.id=s.question_id "
+            "where q.status='approved' and s.box >= ?", (MASTERED_BOX,)).fetchone()[0],
+        "struggling": c.execute(
+            "select count(*) from question_stats s join questions q on q.id=s.question_id "
+            "where q.status='approved' and s.box <= 1 and s.misses > 0").fetchone()[0],
     }
 
 
@@ -692,6 +748,14 @@ def parent(request: Request):
         for q in drafts:
             batches.setdefault(q["batch_id"], []).append(q)
         counts = {k: sum(1 for q in bank if q["subject"] == k and q["status"] == "approved") for k in KINDS}
+        needs_practice = [dict(r) for r in c.execute(
+            """select q.subject, q.prompt, q.qtype, q.payload, s.misses, s.right_first, s.last_day
+               from question_stats s join questions q on q.id = s.question_id
+               where q.status='approved' and s.box <= 1 and s.misses > 0
+               order by s.misses desc, s.last_day desc limit 15""")]
+        for item in needs_practice:
+            item["answer_text"] = qlib.describe_solution(
+                item["qtype"], json.loads(item.pop("payload")), item["prompt"], item["subject"])
         context = {
             "csrf": csrf_token(request),
             "state": state,
@@ -700,6 +764,8 @@ def parent(request: Request):
             "bank": [q for q in bank if q["status"] != "draft"],
             "batches": batches,
             "counts": counts,
+            "needs_practice": needs_practice,
+            "speech_available": bool(shutil.which("espeak-ng")),
             "kinds": KINDS,
             "type_labels": qlib.TYPE_LABELS,
             "subject_types": qlib.SUBJECT_TYPES,
@@ -1079,6 +1145,10 @@ def approve_batch(batch_id: int):
     with database() as c:
         subjects = {r["subject"] for r in c.execute(
             "select subject from questions where batch_id=? and status='draft'", (batch_id,))}
+        tag = c.execute("select list_tag from questions where batch_id=? and list_tag is not null limit 1",
+                        (batch_id,)).fetchone()
+        if tag and get_setting(c, f"batch_{batch_id}_retire_lists") == "1":
+            retire_old_lists(c, tag[0])
         c.execute("update questions set status='approved' where batch_id=? and status='draft'", (batch_id,))
         for subject in subjects:
             reopen_mission(c, subject)
@@ -1091,4 +1161,126 @@ def discard_batch(batch_id: int):
     with database() as c:
         c.execute("delete from questions where batch_id=? and status='draft'", (batch_id,))
         log(c, "Draft question set discarded")
+    return back("questions")
+
+
+# --------------------------------------------------------------------------
+# Weekly spelling lists
+# --------------------------------------------------------------------------
+MAX_LIST_WORDS = 25
+LISTEN_PROMPT = "Listen and spell the word."
+SPELLING_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "words": {"type": "array", "items": {
+            "type": "object",
+            "properties": {"word": {"type": "string"}, "clue": {"type": "string"}, "hint": {"type": "string"}},
+            "required": ["word", "clue", "hint"], "additionalProperties": False}},
+        "typing_sentences": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["words", "typing_sentences"],
+    "additionalProperties": False,
+}
+
+
+def parse_spelling_list(text: str) -> list:
+    """Lines of 'word' or 'word: clue' (commas also separate plain words). Returns [(word, clue)]."""
+    entries, bad, seen = [], [], set()
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = [p.strip() for p in line.split(",")] if ":" not in line else [line]
+        for part in parts:
+            m = re.fullmatch(r"([A-Za-z]{2,15})\s*(?::\s*(.{1,200}))?", part)
+            if not m:
+                bad.append(part[:30])
+                continue
+            word = m.group(1).lower()
+            if word not in seen:
+                seen.add(word)
+                entries.append((word, (m.group(2) or "").strip()))
+    if bad:
+        raise ValueError("These are not single words (letters only): " + ", ".join(bad[:8]))
+    if not entries:
+        raise ValueError("Enter at least one word")
+    if len(entries) > MAX_LIST_WORDS:
+        raise ValueError(f"Use at most {MAX_LIST_WORDS} words")
+    return entries
+
+
+def blank_word(clue: str, word: str) -> str:
+    """Make sure a clue never gives the answer away."""
+    return re.sub(rf"\b{re.escape(word)}\w*", "____", clue, flags=re.IGNORECASE)
+
+
+def retire_old_lists(c, keep_tag: str) -> None:
+    c.execute("update questions set status='retired' where list_tag is not null and list_tag != ? "
+              "and status='approved'", (keep_tag,))
+
+
+def call_claude_spelling(words: list) -> dict:
+    from anthropic import Anthropic
+
+    text = (
+        "You help a 3rd grade child (about 8 years old) practice this week's spelling words: "
+        + ", ".join(words) + ".\n"
+        "For EACH word give: 'clue', one short, friendly fill-in-the-blank sentence where the word is replaced "
+        "by ____ (never write the word itself); and 'hint', a gentle hint that does not spell the word. "
+        "Also give 'typing_sentences': 4 simple sentences of 6 to 12 words for typing practice, each using one or "
+        "more of the words, with normal capitals and punctuation. No names or personal details. "
+        "Return only the requested schema.")
+    message = Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY", "")).messages.create(
+        model=os.getenv("CLAUDE_MODEL", "claude-sonnet-5-5"),
+        max_tokens=3000,
+        output_config={"format": {"type": "json_schema", "schema": SPELLING_SCHEMA}},
+        messages=[{"role": "user", "content": [{"type": "text", "text": text}]}],
+    )
+    return json.loads(message.content[0].text)
+
+
+@app.post("/parent/spelling-list", dependencies=[Depends(parent_post)])
+def import_spelling_list(words: str = Form(...), use_claude: str = Form(""), retire_old: str = Form("")):
+    try:
+        entries = parse_spelling_list(words)
+    except ValueError as error:
+        raise HTTPException(400, str(error))
+    tag = f"list-{datetime.now().isoformat(timespec='seconds')}-{secrets.token_hex(3)}"
+
+    if not use_claude:
+        with database() as c:
+            if retire_old:
+                retire_old_lists(c, tag)
+            for word, clue in entries:
+                add_question(c, "spelling", {"qtype": "letters", "prompt": blank_word(clue, word) or LISTEN_PROMPT,
+                                             "answer": word}, "approved", source="spelling-list", list_tag=tag)
+            reopen_mission(c, "spelling")
+            log(c, f"Spelling list added ({len(entries)} words)")
+        return back("questions")
+
+    if not os.getenv("ANTHROPIC_API_KEY"):
+        raise HTTPException(400, "Add ANTHROPIC_API_KEY to .env, or untick 'Use Claude'")
+    try:
+        result = call_claude_spelling([w for w, _ in entries])
+        from_claude = {str(item["word"]).strip().lower(): item for item in result.get("words", [])}
+        sentences = [str(x) for x in result.get("typing_sentences", [])][:6]
+    except Exception:
+        raise HTTPException(502, "Claude could not write the spelling practice. Try again, or untick 'Use Claude'.")
+    with database() as c:
+        batch_id = c.execute("select coalesce(max(batch_id), 0) + 1 from questions").fetchone()[0]
+        for word, clue in entries:
+            item = from_claude.get(word, {})
+            prompt = blank_word(clue or str(item.get("clue", "")), word) or LISTEN_PROMPT
+            hint = blank_word(str(item.get("hint", "")), word)
+            add_question(c, "spelling", {"qtype": "letters", "prompt": prompt, "answer": word, "hint": hint},
+                         "draft", source="spelling-list", batch_id=batch_id, list_tag=tag)
+        for sentence in sentences:
+            try:
+                add_question(c, "typing", {"prompt": sentence}, "draft", source="spelling-list",
+                             batch_id=batch_id, list_tag=tag)
+            except ValueError:
+                continue
+        if retire_old:
+            set_setting(c, f"batch_{batch_id}_retire_lists", "1")
+        log(c, f"Claude drafted spelling practice for {len(entries)} words")
     return back("questions")

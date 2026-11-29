@@ -612,3 +612,127 @@ def test_old_single_question_migrates_into_bank(data_dir):
     with lesson_app.database() as c:
         row = c.execute("select prompt, status from questions where subject='math'").fetchone()
     assert (row["prompt"], row["status"]) == ("10 + 10 = ?", "approved")
+
+
+# ---- spelling lists and review ----------------------------------------
+def import_list(client, words, **extra):
+    data = {"csrf_token": csrf(client), "words": words, "retire_old": "1", **extra}
+    return client.post("/parent/spelling-list", data=data)
+
+
+def spelling_prompts(client):
+    with lesson_app.database() as c:
+        return {r["prompt"]: r["status"] for r in c.execute(
+            "select prompt, status from questions where subject='spelling'")}
+
+
+def test_parse_spelling_list_formats():
+    entries = lesson_app.parse_spelling_list("because\nFriend: A person you like\nhouse, mouse, house")
+    assert entries == [("because", ""), ("friend", "A person you like"), ("house", ""), ("mouse", "")]
+    with pytest.raises(ValueError):
+        lesson_app.parse_spelling_list("two words\nok")
+    with pytest.raises(ValueError):
+        lesson_app.parse_spelling_list("\n".join("word" + chr(97 + i // 26) + chr(97 + i % 26) for i in range(30)))
+
+
+def test_clue_never_contains_the_word():
+    assert lesson_app.blank_word("My best friend is kind. Friends help.", "friend") == "My best ____ is kind. ____ help."
+
+
+def test_plain_list_becomes_build_the_word_questions(parent):
+    retire_seed_questions(parent)
+    assert import_list(parent, "because\nfriend: My best ____ came over").status_code == 303
+    prompts = spelling_prompts(parent)
+    assert prompts == {lesson_app.LISTEN_PROMPT: "approved", "My best ____ came over": "approved"}
+    q = current(parent, "spelling")["question"]
+    assert q["qtype"] == "letters" and "because" not in json.dumps(q) and "friend" not in json.dumps(q)
+
+
+def test_new_list_retires_the_old_one(parent):
+    retire_seed_questions(parent)
+    import_list(parent, "because")
+    import_list(parent, "friend: a ____ helps")
+    with lesson_app.database() as c:
+        rows = {json.loads(r["payload"])["word"]: r["status"] for r in c.execute(
+            "select payload, status from questions where subject='spelling'")}
+    assert rows == {"because": "retired", "friend": "approved"}
+
+
+def test_bad_list_rejected(parent):
+    assert import_list(parent, "not a word!").status_code == 400
+    assert import_list(parent, "").status_code in (400, 422)
+
+
+@pytest.fixture
+def fake_spelling_claude(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    monkeypatch.setattr(lesson_app, "call_claude_spelling", lambda words: {
+        "words": [{"word": "friend", "clue": "My friend and I play.", "hint": "Ends with -end"},
+                  {"word": "because", "clue": "I smiled ____ I was happy.", "hint": "be-cause"}],
+        "typing_sentences": ["My friend came over because it was sunny.", ""],
+    })
+
+
+def test_claude_list_is_a_draft_with_typing_sentences(parent, fake_spelling_claude):
+    retire_seed_questions(parent)
+    assert import_list(parent, "friend\nbecause", use_claude="1").status_code == 303
+    prompts = spelling_prompts(parent)
+    assert prompts == {"My ____ and I play.": "draft", "I smiled ____ I was happy.": "draft"}  # word blanked
+    assert current(parent, "spelling")["state"] == "empty"  # nothing reaches the child before approval
+    page = parent.get("/parent").text
+    assert "My friend came over because it was sunny." in page
+    parent.post("/parent/batches/1/approve", data={"csrf_token": csrf(parent)})
+    assert set(spelling_prompts(parent).values()) == {"approved"}
+    typing = current(parent, "typing")
+    assert typing["total"] == 1  # Claude's one valid sentence (the empty one was dropped)
+
+
+def test_claude_list_retires_old_list_only_when_approved(parent, fake_spelling_claude):
+    retire_seed_questions(parent)
+    import_list(parent, "house")
+    import_list(parent, "friend\nbecause", use_claude="1")
+    assert "Listen and spell the word." in [p for p, s in spelling_prompts(parent).items() if s == "approved"]
+    parent.post("/parent/batches/1/approve", data={"csrf_token": csrf(parent)})
+    assert spelling_prompts(parent)["Listen and spell the word."] == "retired"
+
+
+def test_missed_question_comes_back_tomorrow(parent, monkeypatch):
+    retire_seed_questions(parent)
+    for i in range(8):
+        add_question(parent, "math", f"{i} + 10 = ?", str(i + 10))
+    q = current(parent, "math")["question"]
+    for _ in range(3):
+        post_answer(parent, "math", q["id"], "no")
+    missed_id = q["id"]
+    tomorrow = (lesson_app.date.fromisoformat(lesson_app.today()) + lesson_app.timedelta(days=1)).isoformat()
+    monkeypatch.setattr(lesson_app, "today", lambda: tomorrow)
+    with lesson_app.database() as c:
+        ids = json.loads(lesson_app.get_round(c, lesson_app.active_mission(c, "math")["id"], "math")["question_ids"])
+    assert missed_id in ids
+    assert parent.get("/parent").text.count("Needs practice") == 1
+
+
+def test_first_try_success_spreads_reviews_and_mastery():
+    import tempfile, os
+    with lesson_app.database() as c:
+        qid = lesson_app.add_question(c, "math", {"prompt": "1 + 1 = ?", "answer": "2"}, "approved")
+        boxes = []
+        for _ in range(4):
+            lesson_app.record_result(c, qid, "first")
+            row = c.execute("select box, due_day from question_stats where question_id=?", (qid,)).fetchone()
+            boxes.append(row["box"])
+        assert boxes == [1, 2, 3, 4]
+        lesson_app.record_result(c, qid, "missed")
+        row = c.execute("select box, misses from question_stats where question_id=?", (qid,)).fetchone()
+        assert (row["box"], row["misses"]) == (1, 1)
+
+
+def test_mastered_questions_picked_last(parent):
+    retire_seed_questions(parent)
+    for i in range(6):
+        add_question(parent, "math", f"{i} + 20 = ?", str(i + 20))
+    with lesson_app.database() as c:
+        c.execute("update questions set last_used_day='2000-01-01'")
+        c.execute("insert into question_stats(question_id, box, due_day) values(1, 4, '2999-01-01')")
+        ids = json.loads(lesson_app.get_round(c, lesson_app.active_mission(c, "math")["id"], "math")["question_ids"])
+    assert 1 not in ids and len(ids) == 5
