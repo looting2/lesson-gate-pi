@@ -1347,3 +1347,160 @@ def test_edit_form_keeps_mission_on(parent):
 
 def test_mission_toggle_requires_parent(client):
     assert client.post("/parent/mission/math/toggle", data={}).status_code == 403
+
+
+# ---- Claude manager, spend tracking and monthly cap -----------------------
+from types import SimpleNamespace as NS
+
+
+class ScriptedClaude:
+    """Stands in for the Anthropic client: returns scripted replies and records every request."""
+
+    def __init__(self, replies):
+        self.replies, self.calls = list(replies), []
+        self.messages = self
+
+    def create(self, **kwargs):
+        self.calls.append(json.loads(json.dumps(kwargs, default=str)))
+        stop, content = self.replies.pop(0)
+        usage = NS(input_tokens=1000, output_tokens=200, cache_read_input_tokens=0, cache_creation_input_tokens=0,
+                   server_tool_use=None)
+        return NS(stop_reason=stop, content=content, usage=usage)
+
+
+def tool_call(name, args, call_id="tu1"):
+    return {"type": "tool_use", "id": call_id, "name": name, "input": args}
+
+
+@pytest.fixture
+def claude(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    holder = {}
+
+    def install(replies):
+        holder["fake"] = ScriptedClaude(replies)
+        monkeypatch.setattr(lesson_app, "claude_client", lambda: holder["fake"])
+        return holder["fake"]
+    return install
+
+
+def ask_manager(client, subject, text):
+    return client.post(f"/parent/manager/{subject}", json={"message": text}, headers={"X-CSRF-Token": csrf(client)})
+
+
+NEW_Q = {"qtype": "entry", "prompt": "45 - 18 = ?", "answer": "27", "wrong_choices": [], "items": [], "groups": [],
+         "sort_items": [], "hint": "Borrow from the tens", "explanation": "45 minus 18 is 27"}
+
+
+def test_manager_drafts_questions_with_tools(parent, claude):
+    fake = claude([
+        ("tool_use", [{"type": "thinking", "thinking": "", "signature": "sig"}, tool_call("get_overview", {})]),
+        ("tool_use", [tool_call("create_draft_questions", {"questions": [NEW_Q, {**NEW_Q, "answer": ""}]}, "tu2")]),
+        ("end_turn", [{"type": "text", "text": "I drafted 1 question on subtraction for you to review."}]),
+    ])
+    r = ask_manager(parent, "math", "Make a subtraction question")
+    assert r.status_code == 200
+    data = r.json()
+    assert "drafted 1 question" in data["reply"] and "Drafted 1 questions for your review" in data["activity"]
+    assert data["drafts"] == 1 and data["spend"] > 0
+    with lesson_app.database() as c:
+        row = c.execute("select status, source from questions where prompt='45 - 18 = ?'").fetchone()
+        assert tuple(row) == ("draft", "manager")
+        assert c.execute("select count(*) from api_usage where feature='manager'").fetchone()[0] == 3
+    assert "45 - 18" not in json.dumps(current(parent, "math"))  # draft: not served to the child
+    tools = {t["name"] for t in fake.calls[0]["tools"]}
+    assert tools == {"get_overview", "list_questions", "get_answer_history", "create_draft_questions", "suggest_retire"}
+    assert "Buddy" not in json.dumps(fake.calls[0])  # the child's name is never sent
+    # tool results go back with the matching ids, and thinking blocks are replayed unchanged
+    second = fake.calls[1]["messages"]
+    assert second[-1]["content"][0]["tool_use_id"] == "tu1"
+    assert second[-2]["content"][0] == {"type": "thinking", "thinking": "", "signature": "sig"}
+
+
+def test_manager_history_is_append_only_and_resettable(parent, claude):
+    fake = claude([("end_turn", [{"type": "text", "text": "First answer"}]),
+                   ("end_turn", [{"type": "text", "text": "Second answer"}])])
+    ask_manager(parent, "math", "hello")
+    ask_manager(parent, "math", "again")
+    first_req, second_req = fake.calls[0]["messages"], fake.calls[1]["messages"]
+    assert second_req[:len(first_req)] == first_req and len(second_req) == 3
+    assert "Second answer" in parent.get("/parent").text
+    parent.post("/parent/manager/math/new", data={"csrf_token": csrf(parent)})
+    fake = claude([("end_turn", [{"type": "text", "text": "Fresh"}])])
+    ask_manager(parent, "math", "new topic")
+    assert len(fake.calls[0]["messages"]) == 1
+
+
+def test_retire_suggestion_is_click_to_apply(parent, claude):
+    retire_seed_questions(parent)
+    for i in range(3):
+        add_question(parent, "math", f"{i} + 5 = ?", str(i + 5))
+    claude([("tool_use", [tool_call("suggest_retire", {"question_ids": [1, 2, 999], "reason": "Mastered"})]),
+            ("end_turn", [{"type": "text", "text": "I suggested retiring two mastered questions."}])])
+    ask_manager(parent, "math", "What should I retire?")
+    with lesson_app.database() as c:
+        assert c.execute("select count(*) from questions where status='retired'").fetchone()[0] == 0  # not yet
+        sid, ids = c.execute("select id, question_ids from manager_suggestions").fetchone()
+    assert json.loads(ids) == [1, 2]  # unknown ids ignored
+    assert "Suggestion:" in parent.get("/parent").text
+    assert parent.post(f"/parent/suggestions/{sid}/apply", data={"csrf_token": csrf(parent)}).status_code == 303
+    with lesson_app.database() as c:
+        assert c.execute("select count(*) from questions where status='retired'").fetchone()[0] == 2
+    assert parent.post(f"/parent/suggestions/{sid}/dismiss", data={"csrf_token": csrf(parent)}).status_code == 404
+
+
+def test_passage_tool_only_for_reading_and_science(parent, claude):
+    fake = claude([("end_turn", [{"type": "text", "text": "ok"}]), ("end_turn", [{"type": "text", "text": "ok"}])])
+    ask_manager(parent, "science", "hi")
+    ask_manager(parent, "math", "hi")
+    assert "draft_passage_from_sites" in {t["name"] for t in fake.calls[0]["tools"]}
+    assert "draft_passage_from_sites" not in {t["name"] for t in fake.calls[1]["tools"]}
+
+
+def test_manager_tool_errors_do_not_break_the_chat(parent, claude, monkeypatch):
+    monkeypatch.setattr(lesson_app, "run_manager_tool", lambda *a: 1 / 0)
+    claude([("tool_use", [tool_call("get_overview", {})]),
+            ("end_turn", [{"type": "text", "text": "Sorry, I could not read that."}])])
+    assert ask_manager(parent, "math", "overview?").json()["reply"] == "Sorry, I could not read that."
+
+
+def test_answer_history_tool_sees_logged_answers(parent):
+    solve(parent, "math")
+    out = json.loads(lesson_app.run_manager_tool("math", "get_answer_history", {"days": 7}, []))
+    assert out and out[0]["results"] == "first"
+    overview = json.loads(lesson_app.run_manager_tool("math", "get_overview", {}, []))
+    assert overview["last_14_days"][0]["first_try"] == 1
+
+
+def test_monthly_cap_blocks_claude_features(parent, claude):
+    claude([("end_turn", [{"type": "text", "text": "ok"}])])
+    with lesson_app.database() as c:
+        c.execute("insert into api_usage(ts, month, feature, model, cost) values('x', ?, 'manager', 'm', 5.0)",
+                  (lesson_app.this_month(),))
+    base = {"csrf_token": csrf(parent), "child_name": "Sam", "typing_accuracy": 90, "round_size": 5, "round_pass": 4}
+    assert parent.post("/parent/settings", data={**base, "claude_monthly_cap": 4}).status_code == 303
+    r = ask_manager(parent, "math", "hi")
+    assert r.status_code == 403 and "cap" in r.json()["detail"]
+    hw = parent.post("/ai/homework", data={"csrf_token": csrf(parent), "subject": "math", "notes": "x", "count": "5"})
+    assert hw.status_code == 403
+    parent.post("/parent/settings", data={**base, "claude_monthly_cap": 0})  # 0 = no cap
+    assert ask_manager(parent, "math", "hi").status_code == 200
+    assert parent.post("/parent/settings", data={**base, "claude_monthly_cap": 5000}).status_code == 400
+
+
+def test_cost_estimate():
+    usage = NS(input_tokens=1_000_000, output_tokens=100_000, cache_read_input_tokens=0,
+               cache_creation_input_tokens=0, server_tool_use=NS(web_search_requests=3))
+    assert lesson_app.estimate_cost("claude-sonnet-5-5", usage) == pytest.approx(2.0 + 1.0 + 0.03)
+    assert lesson_app.estimate_cost("some-future-model", usage) > lesson_app.estimate_cost("claude-opus-5-5", usage)
+
+
+def test_manager_requires_parent_and_token(client):
+    assert client.post("/parent/manager/math", json={"message": "hi"}).status_code == 403  # not logged in
+    for path in ("/parent/manager/math/new", "/parent/suggestions/1/apply"):
+        assert client.post(path, data={}).status_code == 403
+    client.post("/login", data={"password": "test-password"})
+    assert client.post("/parent/manager/math", json={"message": "hi"}).status_code == 403  # no token yet
+    csrf(client)  # loading the dashboard issues the token
+    assert client.post("/parent/manager/math", json={"message": "hi"}).status_code == 403  # header missing
+    assert client.post("/parent/rewards", data={"action": "lock", "csrf_token": ""}).status_code == 403

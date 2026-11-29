@@ -41,6 +41,12 @@ Help ladder: after a first miss the child sees the hint, after a second the expl
 
 Typing: the score counts edits (a skipped letter costs one mistake, not every letter after it), ignores extra spaces, and still counts capitals and punctuation. The sentence turns green or red as he types, paste and copying the prompt are blocked in the browser, and after a miss he is told which words to check. A parent can turn on "must fix a mistake before typing on" in Settings. Browser-side blocking is a convenience, not a security control.
 
+## Claude manager (one per subject)
+Parent > Missions > Questions opens each subject's page, with a **Claude manager** at the top. Ask it how he is doing, to draft new questions, what to retire, or to plan next week (quick-action buttons fill in common requests). It runs from the Pi with the Messages API and a small set of tools over the local database, limited to that subject: an overview, the question list with his stats, his answer history (every answer is logged with first try / after a hint / after the explanation / missed), create a draft set, suggest retiring questions, and (reading/science) draft a passage from the approved sites. New questions are always drafts for your review, and retirements are suggestions with an Apply button; the manager cannot change what he sees. Claude sees questions, answers and results, never his name. Each subject keeps its own conversation on the Pi ("New conversation" starts fresh).
+
+## Claude spending
+Every Claude request is recorded with its token use, and an estimated cost is calculated from Anthropic's published prices (web searches at $0.01 each). The dashboard shows "Claude spend this month". Settings has a monthly cap in dollars (0 = no cap); when it is reached, Claude features pause until the next month (his missions keep working with the questions you already have). This is an estimate; your Anthropic Console shows the exact bill, and you can also set a spend limit there.
+
 ## Reading and science
 Both start switched off; turn them on in Parent > Missions (defaults: reading Mon/Wed/Fri, science Tue/Thu, required for rewards once on). Every mission can be scheduled by weekday. A reading or science round shows one passage (science: a short "Learn" card) above its questions, with a "Read to me" button (espeak-ng on the Pi). Question types include "sort into two groups".
 

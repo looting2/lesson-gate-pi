@@ -64,3 +64,19 @@ hr{border:0;border-top:1px solid #e2e8f0;margin:14px 0}
 .bank-item{padding:4px 0 8px;border-bottom:1px dashed #e2e8f0}
 [hidden]{display:none!important}
 @media(max-width:700px){.mission-row{grid-template-columns:1fr}}
+
+/* Claude manager */
+.manager-head{display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px}
+.manager-head h2{margin:0}
+.chat-log{max-height:340px;overflow:auto;display:flex;flex-direction:column;gap:8px;margin:12px 0}
+.msg{padding:10px 14px;border-radius:14px;max-width:85%;white-space:pre-wrap;line-height:1.45}
+.msg.user{align-self:flex-end;background:#2563eb;color:#fff}
+.msg.assistant{align-self:flex-start;background:#f1f5f9}
+.msg.pending{color:#64748b;font-style:italic}
+.msg.error{background:#fee2e2;color:#991b1b}
+.msg.activity{align-self:flex-start;background:none;color:#64748b;font-size:13px;padding:0 14px}
+.quick{margin-bottom:10px}
+.chat-form textarea{margin:4px 0 8px}
+.suggestion{background:#fef3c7;border-radius:12px;padding:10px 14px;margin:10px 0}
+.suggestion ul{margin:4px 0 8px}
+.new-chat{display:block;margin-top:8px}

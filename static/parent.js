@@ -58,6 +58,57 @@
     b.addEventListener('click', () => open('questions/' + b.dataset.openQuestions)));
   document.querySelectorAll('[data-subject-filter]').forEach((b) =>
     b.addEventListener('click', () => open('questions/' + b.dataset.subjectFilter)));
+  // Claude manager chat, one per subject. The reply comes from the Pi, which runs Claude with tools.
+  document.querySelectorAll('[data-manager]').forEach((panel) => {
+    const subject = panel.dataset.manager;
+    const log = panel.querySelector('.chat-log');
+    const form = panel.querySelector('.chat-form');
+    const box = form.querySelector('textarea');
+    const send = form.querySelector('button[type="submit"]');
+    const add = (role, text) => {
+      const div = document.createElement('div');
+      div.className = 'msg ' + role;
+      div.textContent = text;
+      log.appendChild(div);
+      log.scrollTop = log.scrollHeight;
+      return div;
+    };
+    log.scrollTop = log.scrollHeight;
+    async function ask(text) {
+      if (!text.trim()) return;
+      add('user', text);
+      box.value = '';
+      send.disabled = true;
+      const waiting = add('assistant pending', 'Thinking…');
+      try {
+        const response = await fetch('/parent/manager/' + subject, {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json', 'X-CSRF-Token': questions.dataset.csrf},
+          body: JSON.stringify({message: text}),
+        });
+        const data = await response.json();
+        waiting.remove();
+        if (!response.ok) { add('assistant error', data.detail || 'Something went wrong.'); return; }
+        if (data.activity && data.activity.length) add('activity', data.activity.join(' · '));
+        add('assistant', data.reply);
+        panel.querySelectorAll('.spend').forEach((s) => { s.textContent = '$' + Number(data.spend).toFixed(2); });
+        if (data.activity && data.activity.some((a) => /Drafted [1-9]|Suggested retiring [1-9]|passage/.test(a))) {
+          panel.querySelector('.show-drafts').hidden = false;
+        }
+      } catch (e) {
+        waiting.remove();
+        add('assistant error', 'Could not reach Lesson Gate.');
+      } finally {
+        send.disabled = false;
+      }
+    }
+    form.addEventListener('submit', (e) => { e.preventDefault(); ask(box.value); });
+    box.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); ask(box.value); } });
+    panel.querySelectorAll('[data-ask]').forEach((b) => b.addEventListener('click', () => ask(b.dataset.ask)));
+    panel.querySelectorAll('[data-fill]').forEach((b) => b.addEventListener('click', () => { box.value = b.dataset.fill; box.focus(); }));
+    panel.querySelector('.show-drafts').addEventListener('click', () => location.reload());
+  });
+
   const printButton = document.getElementById('print-report');
   if (printButton) printButton.addEventListener('click', () => window.print());
   open(location.hash.slice(1) || 'today');

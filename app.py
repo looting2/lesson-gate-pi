@@ -120,6 +120,18 @@ def init_schema(c: sqlite3.Connection) -> None:
             id integer primary key, subject text not null, title text, body text not null,
             kind text not null, source_title text default '', source_url text default '',
             status text default 'draft', batch_id integer, last_used_day text, created_at text);
+        create table if not exists api_usage(
+            id integer primary key, ts text, month text, feature text, model text,
+            input_tokens integer, output_tokens integer, cache_read integer, cache_write integer,
+            web_searches integer, cost real);
+        create table if not exists answer_log(
+            id integer primary key, question_id integer, subject text, day text, result text, ts text);
+        create table if not exists manager_messages(
+            id integer primary key, subject text, conversation integer, role text, content text,
+            display text, created_at text);
+        create table if not exists manager_suggestions(
+            id integer primary key, subject text, kind text, question_ids text, reason text,
+            status text default 'pending', created_at text);
         create table if not exists question_stats(
             question_id integer primary key, box integer default 0, due_day text,
             seen integer default 0, right_first integer default 0, misses integer default 0,
@@ -370,7 +382,8 @@ def parent_post(request: Request, csrf: str = Form("", alias="csrf_token")) -> N
     """Dependency for every state-changing parent route."""
     if not is_parent(request):
         raise HTTPException(403, "Parent login required")
-    if not hmac.compare_digest(csrf, request.session.get("csrf", "")):
+    expected = request.session.get("csrf", "")
+    if not expected or not hmac.compare_digest(csrf, expected):  # an empty token never matches
         raise HTTPException(403, "Invalid form token. Reload the page and try again.")
 
 
@@ -857,6 +870,8 @@ async def round_answer(kind: str, request: Request):
             result = ("first", "second", "third")[misses]
             reply["message"] = "Great job!" if misses == 0 else "You got it!"
         record_result(c, q["id"], result)
+        c.execute("insert into answer_log(question_id, subject, day, result, ts) values(?,?,?,?,?)",
+                  (q["id"], kind, today(), result, datetime.now().isoformat(timespec="seconds")))
         results = json.loads(rnd["results"]) + [result]
         position = rnd["position"] + 1
         total = len(json.loads(rnd["question_ids"]))
@@ -1101,6 +1116,16 @@ def parent(request: Request):
             "needs_practice": needs_practice,
             "speech_available": bool(shutil.which("espeak-ng")),
             "pause_keys": PAUSE_KEYS,
+            "claude_spend": round(month_spend(c), 2),
+            "manager_chats": {k: [dict(r) for r in c.execute(
+                "select role, display from manager_messages where subject=? and conversation=? and display != '' "
+                "order by id", (k, manager_conversation(c, k)))] for k in KINDS},
+            "suggestions": {k: [{**dict(r), "prompts": [q["prompt"] for q in c.execute(
+                f"select prompt from questions where id in ({','.join('?' * len(json.loads(r['question_ids'])))})",
+                json.loads(r["question_ids"]))]} for r in c.execute(
+                "select * from manager_suggestions where subject=? and status='pending' order by id", (k,))]
+                for k in KINDS},
+            "claude_cap": claude_cap(c),
             "browser": {
                 "installed": policy_installed(),
                 "path": str(policy_path()),
@@ -1123,6 +1148,7 @@ def parent(request: Request):
                 "round_pass": get_setting(c, "round_pass", "4"),
                 "typing_strict": get_setting(c, "typing_strict") == "1",
                 "reward_minutes": get_setting(c, "reward_minutes", "45"),
+                "claude_monthly_cap": get_setting(c, "claude_monthly_cap", "0"),
                 "youtube_url": get_setting(c, "youtube_url"),
             },
             "youtube_effective": youtube_destination(c),
@@ -1178,6 +1204,7 @@ def save_settings(
     round_pass: int = Form(4),
     typing_strict: str = Form(""),
     reward_minutes: int = Form(45),
+    claude_monthly_cap: float = Form(0),
     youtube_url: str = Form(""),
 ):
     child_name, youtube_url = clean(child_name, 40), clean(youtube_url, 500)
@@ -1185,6 +1212,8 @@ def save_settings(
         raise HTTPException(400, "Child name is required")
     if not 1 <= typing_accuracy <= 100:
         raise HTTPException(400, "Typing accuracy must be 1 to 100")
+    if not 0 <= claude_monthly_cap <= 1000:
+        raise HTTPException(400, "The monthly Claude cap must be between $0 (no cap) and $1000")
     if not 0 <= reward_minutes <= 600:
         raise HTTPException(400, "Daily reward minutes must be 0 to 600 (0 means no limit)")
     if not (1 <= round_size <= 10 and 1 <= round_pass <= round_size):
@@ -1195,6 +1224,7 @@ def save_settings(
         for key, value in {
             "child_name": child_name, "typing_accuracy": typing_accuracy, "round_size": round_size,
             "round_pass": round_pass, "typing_strict": "1" if typing_strict else "0", "reward_minutes": reward_minutes,
+            "claude_monthly_cap": f"{claude_monthly_cap:.2f}",
             "youtube_url": youtube_url,
         }.items():
             set_setting(c, key, str(value))
@@ -1429,6 +1459,88 @@ TYPE_RULES = {
 MAX_IMAGES = 5
 
 
+# Estimated prices in dollars per million tokens: (input, output, cache read). Cache writes cost 1.25x input.
+# From Anthropic's published pricing; unknown models are priced at the highest rate listed so the cap errs safe.
+MODEL_PRICES = {
+    "claude-haiku-5-5": (0.10, 0.50, 0.01),
+    "claude-sonnet-5-5": (2.00, 10.00, 0.10),
+    "claude-sonnet-5": (2.00, 10.00, 0.20),
+    "claude-opus-5-5": (4.00, 20.00, 0.20),
+    "claude-opus-5": (5.00, 25.00, 0.50),
+    "claude-fable-5-2": (8.00, 40.00, 0.20),
+}
+WEB_SEARCH_PRICE = 0.01  # dollars per search
+
+
+class ClaudeCapReached(Exception):
+    pass
+
+
+def this_month() -> str:
+    return today()[:7]
+
+
+def month_spend(c) -> float:
+    return c.execute("select coalesce(sum(cost), 0) from api_usage where month=?", (this_month(),)).fetchone()[0]
+
+
+def claude_cap(c) -> float:
+    try:
+        return float(get_setting(c, "claude_monthly_cap", "0") or 0)
+    except ValueError:
+        return 0.0
+
+
+def cap_reached(c) -> bool:
+    cap = claude_cap(c)
+    return cap > 0 and month_spend(c) >= cap
+
+
+def require_claude(feature: str = "") -> None:
+    """Route guard for every Claude feature: a key must be set and the monthly cap not reached."""
+    if not os.getenv("ANTHROPIC_API_KEY"):
+        raise HTTPException(400, "Add ANTHROPIC_API_KEY to .env and restart the service")
+    with database() as c:
+        if cap_reached(c):
+            raise HTTPException(403, f"This month's Claude cap (${claude_cap(c):.2f}) has been reached. "
+                                     "Raise it in Settings, or wait until next month.")
+
+
+def estimate_cost(model: str, usage) -> float:
+    price_in, price_out, price_cached = MODEL_PRICES.get(model, max(MODEL_PRICES.values()))
+    get = lambda name: int(getattr(usage, name, 0) or 0)  # noqa: E731
+    searches = int(getattr(getattr(usage, "server_tool_use", None), "web_search_requests", 0) or 0)
+    dollars = (get("input_tokens") * price_in + get("output_tokens") * price_out
+               + get("cache_read_input_tokens") * price_cached
+               + get("cache_creation_input_tokens") * price_in * 1.25) / 1_000_000
+    return dollars + searches * WEB_SEARCH_PRICE
+
+
+def claude_client():
+    from anthropic import Anthropic  # imported lazily so the app starts without the key
+    return Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY", ""))
+
+
+def claude_create(feature: str, **kwargs):
+    """Every Claude request goes through here: it checks the monthly cap first and records the cost."""
+    model = kwargs.pop("model", None) or os.getenv("CLAUDE_MODEL", "claude-sonnet-5-5")
+    with database() as c:
+        if cap_reached(c):
+            raise ClaudeCapReached("monthly cap reached")
+    response = claude_client().messages.create(model=model, **kwargs)
+    usage = getattr(response, "usage", None)
+    with database() as c:
+        g = lambda name: int(getattr(usage, name, 0) or 0)  # noqa: E731
+        c.execute(
+            """insert into api_usage(ts, month, feature, model, input_tokens, output_tokens, cache_read,
+                                     cache_write, web_searches, cost) values(?,?,?,?,?,?,?,?,?,?)""",
+            (datetime.now().isoformat(timespec="seconds"), this_month(), feature, model, g("input_tokens"),
+             g("output_tokens"), g("cache_read_input_tokens"), g("cache_creation_input_tokens"),
+             int(getattr(getattr(usage, "server_tool_use", None), "web_search_requests", 0) or 0),
+             estimate_cost(model, usage)))
+    return response
+
+
 def response_json(message) -> dict:
     """The JSON answer from a structured-output reply. With thinking on, the first block may be a
     thinking block, so find the text block instead of assuming it comes first."""
@@ -1450,8 +1562,6 @@ def image_media_type(raw: bytes):
 
 def call_claude_batch(subject: str, notes: str, images: list, count: int) -> list:
     """Ask Claude for a set of original practice questions. images: [(bytes, media_type)]."""
-    from anthropic import Anthropic  # imported lazily so the app starts without the key
-
     content = [{"type": "image", "source": {
         "type": "base64", "media_type": media, "data": base64.b64encode(raw).decode()}} for raw, media in images]
     rules = "\n".join(TYPE_RULES[t] for t in qlib.SUBJECT_TYPES[subject])
@@ -1466,8 +1576,8 @@ def call_claude_batch(subject: str, notes: str, images: list, count: int) -> lis
         "Unused fields must be empty (empty string or empty list). "
         + ("For typing, 'prompt' is the sentence to copy and 'answer' repeats it. " if subject == "typing" else "")
         + "Return only the requested schema.")})
-    message = Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY", "")).messages.create(
-        model=os.getenv("CLAUDE_MODEL", "claude-sonnet-5-5"),
+    message = claude_create(
+        "homework",
         max_tokens=4000,
         output_config={"format": {"type": "json_schema", "schema": BATCH_SCHEMA}},
         messages=[{"role": "user", "content": content}],
@@ -1485,8 +1595,7 @@ async def ai_homework(
     notes = clean(notes, 500)
     if subject not in KINDS or not 3 <= count <= 12:
         raise HTTPException(400, "Choose a subject and 3 to 12 questions")
-    if not os.getenv("ANTHROPIC_API_KEY"):
-        raise HTTPException(400, "Add ANTHROPIC_API_KEY to .env and restart the service")
+    require_claude()
     images = []
     for upload in files:
         if not upload.filename:
@@ -1658,8 +1767,6 @@ def retire_old_lists(c, keep_tag: str) -> None:
 
 
 def call_claude_spelling(words: list) -> dict:
-    from anthropic import Anthropic
-
     text = (
         "You help a 3rd grade child (about 8 years old) practice this week's spelling words: "
         + ", ".join(words) + ".\n"
@@ -1668,8 +1775,8 @@ def call_claude_spelling(words: list) -> dict:
         "Also give 'typing_sentences': 4 simple sentences of 6 to 12 words for typing practice, each using one or "
         "more of the words, with normal capitals and punctuation. No names or personal details. "
         "Return only the requested schema.")
-    message = Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY", "")).messages.create(
-        model=os.getenv("CLAUDE_MODEL", "claude-sonnet-5-5"),
+    message = claude_create(
+        "spelling-list",
         max_tokens=3000,
         output_config={"format": {"type": "json_schema", "schema": SPELLING_SCHEMA}},
         messages=[{"role": "user", "content": [{"type": "text", "text": text}]}],
@@ -1696,8 +1803,7 @@ def import_spelling_list(words: str = Form(...), use_claude: str = Form(""), ret
             log(c, f"Spelling list added ({len(entries)} words)")
         return back("questions")
 
-    if not os.getenv("ANTHROPIC_API_KEY"):
-        raise HTTPException(400, "Add ANTHROPIC_API_KEY to .env, or untick 'Use Claude'")
+    require_claude()
     try:
         result = call_claude_spelling([w for w, _ in entries])
         from_claude = {str(item["word"]).strip().lower(): item for item in result.get("words", [])}
@@ -1788,8 +1894,6 @@ def save_passage_set(c, subject, kind, title, body, source_title, source_url, ra
 
 def call_claude_passage_questions(subject: str, title: str, text: str, count: int) -> dict:
     """Questions about a passage the parent pasted (no web access)."""
-    from anthropic import Anthropic
-
     prompt = (
         f"Here is a {subject} passage for a 3rd grade child (about 8 years old), titled '{title}':\n\n"
         f"<passage>\n{text}\n</passage>\n\n"
@@ -1799,8 +1903,8 @@ def call_claude_passage_questions(subject: str, title: str, text: str, count: in
         "support the answer. Leave 'source_quote' and 'source_url' empty, and leave the top-level 'title', "
         "'passage', 'source_title' and 'source_url' empty. Give a kind hint and a short explanation. "
         "Unused fields must be empty. Return only the requested schema.")
-    message = Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY", "")).messages.create(
-        model=os.getenv("CLAUDE_MODEL", "claude-sonnet-5-5"),
+    message = claude_create(
+        "passage-questions",
         max_tokens=8000,
         output_config={"format": {"type": "json_schema", "schema": PASSAGE_SET_SCHEMA}},
         messages=[{"role": "user", "content": prompt}],
@@ -1816,8 +1920,7 @@ def passage_from_own_text(subject: str = Form(...), title: str = Form(""), text:
         raise HTTPException(400, "Choose reading or science and 3 to 8 questions")
     if len(sources.words(text)) < 30:
         raise HTTPException(400, "Paste a passage of at least a few sentences")
-    if not os.getenv("ANTHROPIC_API_KEY"):
-        raise HTTPException(400, "Add ANTHROPIC_API_KEY to .env and restart the service")
+    require_claude()
     try:
         result = call_claude_passage_questions(subject, clean(title, 120) or "Passage", text, count)
         raw_questions = [q for q in result.get("questions", []) if isinstance(q, dict)]
@@ -1884,9 +1987,6 @@ def fetched_pages(blocks, domains) -> dict:
 
 def research_sources(goal: str, domains: list) -> dict:
     """Step 1: Claude searches and reads pages, but only on the allowed sites. Returns {url: page}."""
-    from anthropic import Anthropic
-
-    client = Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY", ""))
     tools = [
         {"type": "web_search_20260209", "name": "web_search", "max_uses": 4, "allowed_domains": domains},
         {"type": "web_fetch_20260209", "name": "web_fetch", "max_uses": 3, "allowed_domains": domains,
@@ -1897,8 +1997,7 @@ def research_sources(goal: str, domains: list) -> dict:
         "When you have read them, reply with one line per page: its URL.")}]
     pages = {}
     for _ in range(4):  # a long server-side tool turn can pause; send it back to continue
-        response = client.messages.create(model=os.getenv("CLAUDE_MODEL", "claude-sonnet-5-5"),
-                                          max_tokens=8000, tools=tools, messages=messages)
+        response = claude_create("passage-research", max_tokens=8000, tools=tools, messages=messages)
         pages.update(fetched_pages(response.content, domains))
         if response.stop_reason != "pause_turn":
             break
@@ -1908,8 +2007,6 @@ def research_sources(goal: str, domains: list) -> dict:
 
 def call_claude_sourced(subject: str, mode: str, topic: str, pages: dict, count: int) -> dict:
     """Step 2: write the passage and questions from the fetched pages only (structured output, no tools)."""
-    from anthropic import Anthropic
-
     source_text = "\n\n".join(
         f'<source url="{url}" title="{page["title"]}">\n{page["text"]}\n</source>' for url, page in pages.items())
     if mode == "public_domain":
@@ -1929,8 +2026,8 @@ def call_claude_sourced(subject: str, mode: str, topic: str, pages: dict, count:
         "Allowed types:\n" + question_rules(subject) + "\nFor each question, 'evidence' must be copied word "
         "for word (3 to 30 words) from YOUR passage and support the answer. Give a kind hint and a short "
         "explanation. Unused fields must be empty. Return only the requested schema.")
-    message = Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY", "")).messages.create(
-        model=os.getenv("CLAUDE_MODEL", "claude-sonnet-5-5"),
+    message = claude_create(
+        "passage-writing",
         max_tokens=8000,
         output_config={"format": {"type": "json_schema", "schema": PASSAGE_SET_SCHEMA}},
         messages=[{"role": "user", "content": prompt}],
@@ -1956,18 +2053,11 @@ def check_sourced_passage(mode: str, result: dict, pages: dict, public_domains: 
     return passage, url, str(result.get("source_title") or pages[url]["title"])
 
 
-@app.post("/parent/passages/sourced", dependencies=[Depends(parent_post)])
-def passage_from_sources(subject: str = Form(...), mode: str = Form("in_my_words"), topic: str = Form(""),
-                         count: int = Form(4)):
-    topic = clean(topic, 200)
-    if subject not in PASSAGE_KINDS or mode not in ("public_domain", "in_my_words") or not 3 <= count <= 8:
-        raise HTTPException(400, "Choose reading or science, a source type, and 3 to 8 questions")
+def create_sourced_passage(subject: str, mode: str, topic: str, count: int) -> str:
+    """Research approved sites, write a passage set, run the source checks and save it as a draft.
+    Returns a short summary. Raises ValueError with a parent-readable reason."""
     if subject == "science":
         mode = "in_my_words"
-    if mode == "in_my_words" and not topic:
-        raise HTTPException(400, "Describe the topic")
-    if not os.getenv("ANTHROPIC_API_KEY"):
-        raise HTTPException(400, "Add ANTHROPIC_API_KEY to .env and restart the service")
     with database() as c:
         public_domains = domain_list(c, "public_domain_domains")
         domains = public_domains if mode == "public_domain" else domain_list(c, "science_domains")
@@ -1977,14 +2067,14 @@ def passage_from_sources(subject: str = Form(...), mode: str = Form("in_my_words
     try:
         pages = research_sources(goal, domains)
     except Exception:
-        raise HTTPException(502, "Claude could not search the approved sites. Try again later.")
+        raise ValueError("Claude could not search the approved sites. Try again later.")
     if not pages:
-        raise HTTPException(502, "No usable pages were found on the approved sites. Try a different topic.")
+        raise ValueError("No usable pages were found on the approved sites. Try a different topic.")
     try:
         result = call_claude_sourced(subject, mode, topic, pages, count)
         raw_questions = [q for q in result.get("questions", []) if isinstance(q, dict)]
     except Exception:
-        raise HTTPException(502, "Claude could not write from the sources. Try again.")
+        raise ValueError("Claude could not write from the sources. Try again.")
     try:
         passage, url, title = check_sourced_passage(mode, result, pages, public_domains)
         with database() as c:
@@ -1994,7 +2084,23 @@ def passage_from_sources(subject: str = Form(...), mode: str = Form("in_my_words
             log(c, f"Claude drafted a {subject} passage from {url} with {saved} questions "
                    f"({dropped} dropped by the source checks)")
     except ValueError as error:
-        raise HTTPException(502, f"The draft did not pass the source checks: {error}. Try again.")
+        raise ValueError(f"The draft did not pass the source checks: {error}. Try again.")
+    return f"Drafted '{result.get('title') or topic}' from {url}: {saved} questions kept, {dropped} dropped by checks."
+
+
+@app.post("/parent/passages/sourced", dependencies=[Depends(parent_post)])
+def passage_from_sources(subject: str = Form(...), mode: str = Form("in_my_words"), topic: str = Form(""),
+                         count: int = Form(4)):
+    topic = clean(topic, 200)
+    if subject not in PASSAGE_KINDS or mode not in ("public_domain", "in_my_words") or not 3 <= count <= 8:
+        raise HTTPException(400, "Choose reading or science, a source type, and 3 to 8 questions")
+    if (mode == "in_my_words" or subject == "science") and not topic:
+        raise HTTPException(400, "Describe the topic")
+    require_claude()
+    try:
+        create_sourced_passage(subject, mode, topic, count)
+    except ValueError as error:
+        raise HTTPException(502, str(error))
     return back("questions")
 
 
@@ -2017,4 +2123,300 @@ def save_passage_domains(science_domains: str = Form(""), public_domain_domains:
         for key, value in lists.items():
             set_setting(c, key, value)
         log(c, "Approved source sites saved")
+    return back("questions")
+
+
+# --------------------------------------------------------------------------
+# Claude manager: one assistant per subject, run from the Pi with tools over the local database.
+# It can read the bank and his answer history, create DRAFT questions, and suggest retirements.
+# It never publishes anything to the child; drafts and suggestions wait for the parent.
+# --------------------------------------------------------------------------
+MANAGER_MAX_STEPS = 8
+MANAGER_SYSTEM = """You manage the {subject} questions in Lesson Gate, a learning app for a 3rd grade student \
+(about 8 years old). You are talking with the student's parent.
+
+You can look at the question bank and the student's answer history with your tools, create new questions as a \
+DRAFT set (the parent reviews and approves drafts on the Questions page before the student ever sees them), and \
+suggest questions to retire (the parent clicks Apply to accept a suggestion). You cannot publish questions or \
+change what the student sees yourself, so never say that you did.
+
+Look at the data with your tools before you describe how the student is doing; never guess numbers. Call the \
+student "the student" or "he". Keep replies short and practical for a busy parent. When creating questions, keep \
+them original, accurate and right for a 3rd grader, and give each a kind hint and a short explanation.
+{subject_notes}"""
+SUBJECT_NOTES = {
+    "spelling": "For spelling words use the 'letters' type with a fill-in-the-blank clue that never contains the word.",
+    "typing": "Typing questions are 'entry' type: the prompt is the sentence to copy (6 to 12 words).",
+    "reading": "For a new reading passage use draft_passage_from_sites; standalone questions also work.",
+    "science": "For a new science Learn card use draft_passage_from_sites; standalone questions also work.",
+}
+
+
+def manager_tools(subject: str) -> list:
+    question_item = dict(QUESTION_SCHEMA)
+    tools = [
+        {"name": "get_overview", "strict": True,
+         "description": "Summary of this subject: question counts by status, mastered and struggling counts, "
+                        "questions due for review, and the student's daily results for the last 14 days.",
+         "input_schema": {"type": "object", "properties": {}, "required": [], "additionalProperties": False}},
+        {"name": "list_questions", "strict": True,
+         "description": "List questions in this subject with their answers and the student's stats "
+                        "(times seen, right first time, misses, mastery box 0-4, last result). Max 60.",
+         "input_schema": {"type": "object", "properties": {
+             "status": {"type": "string", "enum": ["approved", "draft", "retired", "all"]},
+             "search": {"type": "string", "description": "Optional text to match in the question; empty for all."}},
+             "required": ["status", "search"], "additionalProperties": False}},
+        {"name": "get_answer_history", "strict": True,
+         "description": "Every answer the student gave in this subject over the last N days (max 60): per "
+                        "question the sequence of results (first = right first try, second = right after a hint, "
+                        "third = right after the explanation, missed).",
+         "input_schema": {"type": "object", "properties": {"days": {"type": "integer"}},
+                          "required": ["days"], "additionalProperties": False}},
+        {"name": "create_draft_questions", "strict": True,
+         "description": "Create new questions as ONE draft set for the parent to review. They do not reach the "
+                        f"student until approved. Allowed types for {subject}: "
+                        + ", ".join(qlib.SUBJECT_TYPES[subject]) + ". " + question_rules(subject).replace("\n", " "),
+         "input_schema": {"type": "object", "properties": {
+             "questions": {"type": "array", "items": question_item}},
+             "required": ["questions"], "additionalProperties": False}},
+        {"name": "suggest_retire", "strict": True,
+         "description": "Suggest retiring approved questions (for example mastered, duplicate or confusing ones). "
+                        "This only creates a suggestion; the parent decides.",
+         "input_schema": {"type": "object", "properties": {
+             "question_ids": {"type": "array", "items": {"type": "integer"}},
+             "reason": {"type": "string"}},
+             "required": ["question_ids", "reason"], "additionalProperties": False}},
+    ]
+    if subject in PASSAGE_KINDS:
+        tools.append({"name": "draft_passage_from_sites", "strict": True,
+                      "description": "Find a passage on the parent's approved websites and draft it with questions "
+                                     "(runs the source checks; saved as a draft for review). mode 'public_domain' = a "
+                                     "real story or poem word for word (reading only); 'in_my_words' = true nonfiction.",
+                      "input_schema": {"type": "object", "properties": {
+                          "topic": {"type": "string"},
+                          "mode": {"type": "string", "enum": ["public_domain", "in_my_words"]},
+                          "count": {"type": "integer"}},
+                          "required": ["topic", "mode", "count"], "additionalProperties": False}})
+    return tools
+
+
+def question_brief(row, stats=None) -> dict:
+    payload = json.loads(row["payload"])
+    item = {"id": row["id"], "type": row["qtype"], "status": row["status"], "question": row["prompt"],
+            "answer": qlib.describe_solution(row["qtype"], payload, row["prompt"], row["subject"])}
+    if stats:
+        item.update(seen=stats["seen"], right_first=stats["right_first"], misses=stats["misses"],
+                    box=stats["box"], last_result=stats["last_result"], last_day=stats["last_day"])
+    return item
+
+
+def run_manager_tool(subject: str, name: str, args: dict, activity: list) -> str:
+    """Execute one manager tool on the Pi. Returns JSON text for the tool_result."""
+    if name == "get_overview":
+        with database() as c:
+            counts = dict(c.execute("select status, count(*) from questions where subject=? group by status",
+                                    (subject,)).fetchall())
+            stats = c.execute(
+                """select sum(s.box >= ?), sum(s.box <= 1 and s.misses > 0), sum(s.due_day <= ?)
+                   from question_stats s join questions q on q.id = s.question_id
+                   where q.subject=? and q.status='approved'""", (MASTERED_BOX, today(), subject)).fetchone()
+            since = (date.fromisoformat(today()) - timedelta(days=13)).isoformat()
+            daily = [dict(r) for r in c.execute(
+                """select day, count(*) as answers, sum(result='first') as first_try, sum(result='missed') as missed
+                   from answer_log where subject=? and day>=? group by day order by day""", (subject, since))]
+            passages = c.execute("select count(*) from passages where subject=? and status='approved'",
+                                 (subject,)).fetchone()[0]
+        activity.append("Looked at the overview")
+        return json.dumps({"questions_by_status": counts, "mastered": stats[0] or 0, "struggling": stats[1] or 0,
+                           "due_for_review": stats[2] or 0, "approved_passages": passages, "last_14_days": daily})
+    if name == "list_questions":
+        status, search = args.get("status", "approved"), clean(str(args.get("search", "")), 100)
+        sql = "select * from questions where subject=?"
+        params = [subject]
+        if status != "all":
+            sql, params = sql + " and status=?", params + [status]
+        if search:
+            sql, params = sql + " and prompt like ?", params + [f"%{search}%"]
+        with database() as c:
+            rows = c.execute(sql + " order by id desc limit 60", params).fetchall()
+            stats = {r["question_id"]: r for r in c.execute("select * from question_stats")}
+            items = [question_brief(r, stats.get(r["id"])) for r in rows]
+        activity.append(f"Listed {len(items)} questions")
+        return json.dumps(items)
+    if name == "get_answer_history":
+        days = max(1, min(int(args.get("days", 14)), 60))
+        since = (date.fromisoformat(today()) - timedelta(days=days - 1)).isoformat()
+        with database() as c:
+            rows = c.execute(
+                """select a.question_id, q.prompt, group_concat(a.result, ' ') as results, max(a.day) as last_day
+                   from answer_log a join questions q on q.id = a.question_id
+                   where a.subject=? and a.day>=? group by a.question_id order by last_day desc limit 80""",
+                (subject, since)).fetchall()
+        activity.append(f"Read {days} days of answers")
+        return json.dumps([dict(r) for r in rows])
+    if name == "create_draft_questions":
+        saved, problems = 0, []
+        with database() as c:
+            batch_id = c.execute("select coalesce(max(batch_id), 0) + 1 from questions").fetchone()[0]
+            for raw in (args.get("questions") or [])[:12]:
+                try:
+                    raw = dict(raw)
+                    if raw.get("qtype") == "letters":
+                        raw["prompt"] = blank_word(str(raw.get("prompt", "")), str(raw.get("answer", "")).lower())
+                    add_question(c, subject, raw, "draft", source="manager", batch_id=batch_id)
+                    saved += 1
+                except (ValueError, TypeError, AttributeError) as error:
+                    problems.append(f"{str(raw.get('prompt', ''))[:40]}: {error}")
+            if saved:
+                log(c, f"Claude manager drafted {saved} {subject} questions")
+        activity.append(f"Drafted {saved} questions for your review")
+        return json.dumps({"drafted": saved, "rejected": problems,
+                           "note": "Saved as a draft set; the parent reviews it on the Questions page."})
+    if name == "suggest_retire":
+        reason = clean(str(args.get("reason", "")), 300)
+        with database() as c:
+            ids = [r["id"] for r in c.execute(
+                f"select id from questions where subject=? and status='approved' and id in "
+                f"({','.join('?' * len(args.get('question_ids') or [0]))})",
+                (subject, *[int(i) for i in (args.get("question_ids") or [0])]))]
+            if ids:
+                c.execute("insert into manager_suggestions(subject, kind, question_ids, reason, created_at) "
+                          "values(?,?,?,?,?)", (subject, "retire", json.dumps(ids), reason,
+                                                datetime.now().isoformat(timespec="seconds")))
+        activity.append(f"Suggested retiring {len(ids)} questions")
+        return json.dumps({"suggested": ids, "note": "The parent will see an Apply button for this suggestion."})
+    if name == "draft_passage_from_sites" and subject in PASSAGE_KINDS:
+        try:
+            summary = create_sourced_passage(subject, str(args.get("mode", "in_my_words")),
+                                             clean(str(args.get("topic", "")), 200),
+                                             max(3, min(int(args.get("count", 4)), 8)))
+        except ValueError as error:
+            summary = f"Not drafted: {error}"
+        activity.append("Searched approved sites for a passage")
+        return json.dumps({"result": summary})
+    return json.dumps({"error": f"unknown tool {name}"})
+
+
+def block_dict(block) -> dict:
+    return block.model_dump(exclude_none=True) if hasattr(block, "model_dump") else dict(block)
+
+
+def manager_conversation(c, subject: str) -> int:
+    return int(get_setting(c, f"manager_conversation_{subject}", "1") or 1)
+
+
+def manager_history(c, subject: str) -> list:
+    rows = c.execute("select role, content from manager_messages where subject=? and conversation=? order by id",
+                     (subject, manager_conversation(c, subject))).fetchall()
+    return [{"role": r["role"], "content": json.loads(r["content"])} for r in rows]
+
+
+def save_manager_message(subject: str, role: str, content, display: str = "") -> None:
+    with database() as c:
+        c.execute("insert into manager_messages(subject, conversation, role, content, display, created_at) "
+                  "values(?,?,?,?,?,?)", (subject, manager_conversation(c, subject), role, json.dumps(content),
+                                          display, datetime.now().isoformat(timespec="seconds")))
+
+
+def run_manager(subject: str, text: str) -> dict:
+    """One parent message through the tool loop. The conversation is stored append-only, so earlier
+    turns (including thinking blocks) are sent back exactly as they were received."""
+    with database() as c:
+        history = manager_history(c, subject)
+        name_free_system = MANAGER_SYSTEM.format(subject=subject, subject_notes=SUBJECT_NOTES.get(subject, ""))
+    user_turn = [{"type": "text", "text": text}]
+    save_manager_message(subject, "user", user_turn, text)
+    messages = history + [{"role": "user", "content": user_turn}]
+    activity, reply = [], ""
+    for _ in range(MANAGER_MAX_STEPS):
+        try:
+            response = claude_create("manager", max_tokens=8000, system=name_free_system,
+                                     tools=manager_tools(subject), messages=messages,
+                                     cache_control={"type": "ephemeral"})
+        except ClaudeCapReached:
+            reply = "This month's Claude cap has been reached, so I stopped. You can raise it in Settings."
+            break
+        content = [block_dict(b) for b in response.content]
+        reply = "\n\n".join(b.get("text", "") for b in content if b.get("type") == "text").strip()
+        save_manager_message(subject, "assistant", content, reply)
+        messages.append({"role": "assistant", "content": content})
+        if response.stop_reason == "refusal":
+            reply = reply or "Claude declined that request. Try asking another way."
+            break
+        if response.stop_reason != "tool_use":
+            break
+        results = []
+        for block in content:
+            if block.get("type") == "tool_use":
+                try:
+                    output = run_manager_tool(subject, block["name"], block.get("input") or {}, activity)
+                except Exception as error:  # report the problem to Claude instead of failing the chat
+                    output = json.dumps({"error": f"tool failed: {type(error).__name__}"})
+                results.append({"type": "tool_result", "tool_use_id": block["id"], "content": output})
+        save_manager_message(subject, "user", results)
+        messages.append({"role": "user", "content": results})
+    else:
+        reply = reply or "I ran out of steps on that one. Try a smaller request."
+    return {"reply": reply or "(no reply)", "activity": activity}
+
+
+def require_parent_json(request: Request) -> None:
+    if not is_parent(request):
+        raise HTTPException(403, "Parent login required")
+    token, expected = request.headers.get("X-CSRF-Token", ""), request.session.get("csrf", "")
+    if not expected or not hmac.compare_digest(token, expected):
+        raise HTTPException(403, "Invalid form token. Reload the page and try again.")
+
+
+@app.post("/parent/manager/{subject}")
+async def manager_message(subject: str, request: Request):
+    require_parent_json(request)
+    if subject not in KINDS:
+        raise HTTPException(404)
+    try:
+        text = clean(str((await request.json())["message"]), 2000)
+    except (ValueError, KeyError, TypeError):
+        raise HTTPException(400, "Type a message")
+    if not text:
+        raise HTTPException(400, "Type a message")
+    require_claude()
+    from starlette.concurrency import run_in_threadpool
+    try:
+        result = await run_in_threadpool(run_manager, subject, text)
+    except Exception:
+        raise HTTPException(502, "Claude could not answer right now. Try again.")
+    with database() as c:
+        result["spend"] = round(month_spend(c), 2)
+        result["drafts"] = c.execute("select count(*) from questions where subject=? and status='draft'",
+                                     (subject,)).fetchone()[0]
+        result["suggestions"] = c.execute("select count(*) from manager_suggestions where subject=? and "
+                                          "status='pending'", (subject,)).fetchone()[0]
+    return result
+
+
+@app.post("/parent/manager/{subject}/new", dependencies=[Depends(parent_post)])
+def manager_new_conversation(subject: str):
+    if subject not in KINDS:
+        raise HTTPException(404)
+    with database() as c:
+        set_setting(c, f"manager_conversation_{subject}", str(manager_conversation(c, subject) + 1))
+    return back("questions")
+
+
+@app.post("/parent/suggestions/{suggestion_id}/{action}", dependencies=[Depends(parent_post)])
+def suggestion_action(suggestion_id: int, action: str):
+    if action not in ("apply", "dismiss"):
+        raise HTTPException(404)
+    with database() as c:
+        row = c.execute("select * from manager_suggestions where id=? and status='pending'",
+                        (suggestion_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "That suggestion was already handled")
+        if action == "apply" and row["kind"] == "retire":
+            ids = json.loads(row["question_ids"])
+            c.execute(f"update questions set status='retired' where subject=? and id in ({','.join('?' * len(ids))})",
+                      (row["subject"], *ids))
+            log(c, f"Applied Claude manager suggestion: retired {len(ids)} {row['subject']} questions")
+        c.execute("update manager_suggestions set status=? where id=?",
+                  ("applied" if action == "apply" else "dismissed", suggestion_id))
     return back("questions")

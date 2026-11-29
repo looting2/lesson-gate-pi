@@ -205,7 +205,7 @@
       {% endfor %}
     </section>
 
-    <section class="tab stack" id="questions" hidden data-subject-types='{{ subject_types|tojson }}'>
+    <section class="tab stack" id="questions" hidden data-subject-types='{{ subject_types|tojson }}' data-csrf="{{ csrf }}">
       <div class="questions-bar">
         <button type="button" class="secondary" data-tab="missions">← Missions</button>
         <h2 id="questions-title">Questions</h2>
@@ -214,6 +214,47 @@
           {% for k in kinds %}<button type="button" class="pill" data-subject-filter="{{ k }}">{{ k|capitalize }}</button>{% endfor %}
         </div>
       </div>
+
+      {% for k in kinds %}
+        <article class="card manager" data-subjects="{{ k }}" data-manager="{{ k }}">
+          <div class="manager-head">
+            <h2>Claude manager</h2>
+            <small>Claude spend this month: <b class="spend">${{ '%.2f'|format(claude_spend) }}</b>{% if claude_cap %} of ${{ '%.2f'|format(claude_cap) }}{% endif %}</small>
+          </div>
+          <p class="hintline">Ask about his progress, have it draft new questions, or ask what to retire. Drafts and suggestions always wait for you.</p>
+          {% for sg in suggestions[k] %}
+            <div class="suggestion">
+              <p><b>Suggestion:</b> retire {{ sg.prompts|length }} question{{ '' if sg.prompts|length == 1 else 's' }}. {{ sg.reason }}</p>
+              <ul>{% for pr in sg.prompts %}<li>{{ pr }}</li>{% endfor %}</ul>
+              <div class="row">
+                <form action="/parent/suggestions/{{ sg.id }}/apply" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button>Apply</button></form>
+                <form action="/parent/suggestions/{{ sg.id }}/dismiss" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Dismiss</button></form>
+              </div>
+            </div>
+          {% endfor %}
+          <div class="chat-log">
+            {% for m in manager_chats[k] %}<div class="msg {{ m.role }}">{{ m.display }}</div>{% endfor %}
+          </div>
+          <div class="row quick">
+            <button type="button" class="pill" data-ask="How is he doing in {{ k }}? What does he find hardest?">How is he doing?</button>
+            <button type="button" class="pill" data-ask="Make 6 new questions that practice what he finds hardest.">New questions on weak spots</button>
+            <button type="button" class="pill" data-ask="Which questions should I retire? Suggest them.">What should I retire?</button>
+            <button type="button" class="pill" data-ask="Plan next week's {{ k }} practice for him.">Plan next week</button>
+            {% if k == 'spelling' %}<button type="button" class="pill" data-fill="Here is this week's spelling list. Make build-the-word questions with clues: ">This week's list…</button>{% endif %}
+            {% if k in passage_kinds %}<button type="button" class="pill" data-fill="Find a passage about ">Find a passage about…</button>{% endif %}
+          </div>
+          <form class="chat-form">
+            <textarea rows="2" maxlength="2000" placeholder="Ask the {{ k }} manager…"></textarea>
+            <div class="row">
+              <button type="submit">Send</button>
+              <button type="button" class="secondary show-drafts" hidden>Show new drafts</button>
+            </div>
+          </form>
+          <form action="/parent/manager/{{ k }}/new" method="post" class="inline new-chat">
+            <input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="pill">New conversation</button>
+          </form>
+        </article>
+      {% endfor %}
 
       {% for batch_id, items in batches.items() %}
         <article class="card review-card" data-subjects="{{ items|map(attribute='subject')|unique|join(' ') }}">
@@ -408,6 +449,8 @@
           <label>Child display name <input name="child_name" value="{{ s.child_name }}" maxlength="40" required></label>
           <label>Typing accuracy to pass (%) <input type="number" min="1" max="100" name="typing_accuracy" value="{{ s.typing_accuracy }}"></label>
           <label><input type="checkbox" name="typing_strict" value="1" {{ 'checked' if s.typing_strict }}> Typing: he must fix a mistake before he can keep typing</label>
+          <label>Claude monthly cap in dollars (0 = no cap). Spend so far this month: ${{ '%.2f'|format(claude_spend) }} (estimated)
+            <input type="number" min="0" max="1000" step="1" name="claude_monthly_cap" value="{{ s.claude_monthly_cap }}"></label>
           <label>Reward minutes per day, shared by games, YouTube and websites (0 = no limit)
             <input type="number" min="0" max="600" name="reward_minutes" value="{{ s.reward_minutes }}"></label>
           <label>Questions per mission <input type="number" min="1" max="10" name="round_size" value="{{ s.round_size }}"></label>
