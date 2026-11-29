@@ -25,9 +25,9 @@ GUARD="$(cd "$(dirname "$0")" && pwd)/reward_guard.py"
 mkdir -p "$PROFILE_DIR/Default"
 
 while true; do
-  # Maintenance mode (started from the parent dashboard): leave the desktop to the parent and
-  # check again shortly. It ends by itself, or via the "Start Lesson Gate" desktop shortcut.
-  if curl -fs "${URL%/}/kiosk/mode" | grep -q '"maintenance"'; then
+  # Maintenance mode (a parent is using the desktop) or a game is streaming in Steam Link:
+  # keep the kiosk browser closed and check again shortly. It returns when that ends.
+  if curl -fs "${URL%/}/kiosk/mode" | grep -q -e '"maintenance"' -e '"game"'; then
     sleep 5
     continue
   fi

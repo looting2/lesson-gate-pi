@@ -2067,3 +2067,41 @@ def test_fallback_audio_is_not_cached_as_the_natural_voice(parent, data_dir, mon
     assert lesson_app.synthesize("cache me not") == b"RIFFrobot"
     install_fake_piper(data_dir)  # Piper fixed
     assert lesson_app.synthesize("cache me not") == b"RIFFpiper"
+
+
+# ---- the kiosk browser steps aside while a game streams --------------------------
+def test_starting_a_game_closes_the_kiosk_until_it_ends(parent, clock, steam, monkeypatch):
+    closed = []
+    monkeypatch.setattr(lesson_app, "close_kiosk_browser", lambda: closed.append(1))
+    add_game(parent)
+    complete_all(parent)
+    assert parent.get("/kiosk/mode").json()["mode"] == "kiosk"
+    assert parent.post("/play/1").status_code == 200
+    assert closed == [1]
+    assert parent.get("/kiosk/mode").json()["mode"] == "game"  # kiosk.sh waits instead of reopening
+    assert beat(parent, clock, steam=True)["hide_kiosk"] is True
+    clock.t += lesson_app.STEAM_START_GRACE
+    assert beat(parent, clock, steam=False)["active"] is False  # he quit Steam Link
+    assert parent.get("/kiosk/mode").json()["mode"] == "kiosk"  # the kiosk comes back
+
+
+def test_kiosk_returns_when_game_time_is_up(parent, clock, steam, monkeypatch):
+    monkeypatch.setattr(lesson_app, "pause_game_on_pc", lambda key: None)
+    add_game(parent)
+    complete_all(parent)
+    set_minutes(parent, 1)
+    parent.post("/play/1")
+    reply = {}
+    for _ in range(6):
+        reply = beat(parent, clock, steam=True)
+        if reply["action"] == "stop":
+            break
+    assert reply["action"] == "stop" and "hide_kiosk" not in reply
+    assert parent.get("/kiosk/mode").json()["mode"] == "kiosk"
+
+
+def test_youtube_does_not_close_the_kiosk(parent, clock):
+    complete_all(parent)
+    parent.get("/youtube-kids")
+    assert "hide_kiosk" not in beat(parent, clock)
+    assert parent.get("/kiosk/mode").json()["mode"] == "kiosk"

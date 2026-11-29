@@ -92,6 +92,9 @@ def main() -> None:
                 stop(reply)
             elif reply.get("action") == "maintenance":  # close only the kiosk browser (its own profile)
                 subprocess.run(["pkill", "-f", "--", f"--user-data-dir={PROFILE_DIR}"])
+            if reply.get("hide_kiosk"):  # a game is streaming: keep the kiosk browser out of its way
+                subprocess.run(["pkill", "-f", "--", f"--user-data-dir={PROFILE_DIR}"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except (OSError, ValueError):
             pass  # Lesson Gate restarting; try again next time
         time.sleep(INTERVAL)

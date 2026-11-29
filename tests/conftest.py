@@ -24,6 +24,7 @@ def data_dir(tmp_path, monkeypatch):
     monkeypatch.delenv("YOUTUBE_DESTINATION_URL", raising=False)
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     lesson_app._failed_logins.clear()
+    monkeypatch.setattr(lesson_app, "close_kiosk_browser", lambda: None)  # never touch real processes
     return tmp_path
 
 

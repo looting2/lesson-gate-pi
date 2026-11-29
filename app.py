@@ -619,6 +619,8 @@ async def kiosk_heartbeat(request: Request):
             elif remaining is not None and remaining <= WARN_SECONDS and not session["warned"]:
                 c.execute("update reward_sessions set warned=1 where id=?", (session["id"],))
                 reply["action"] = "warn"
+            if session["service"] == "games" and reply["action"] != "stop":
+                reply["hide_kiosk"] = True
         sync_url_policy(c)
     if pause_key:
         pause_game_on_pc(pause_key)  # outside the database transaction; may take a few seconds
@@ -1046,6 +1048,20 @@ def notify_gaming_pc(app_id: str) -> None:
         raise HTTPException(502, "Could not reach the gaming PC. Is it on, and do the address and token match?")
 
 
+def kiosk_profile_dir() -> str:
+    return os.getenv("LESSON_GATE_PROFILE", str(Path.home() / ".config" / "lesson-gate-chromium"))
+
+
+def close_kiosk_browser() -> None:
+    """Close only the kiosk browser (identified by its own profile), so a game window is not covered.
+    scripts/kiosk.sh reopens it when the game session ends."""
+    try:
+        subprocess.run(["pkill", "-f", "--", f"--user-data-dir={kiosk_profile_dir()}"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False)
+    except (subprocess.SubprocessError, OSError):
+        pass
+
+
 def steamlink_running() -> bool:
     return bool(_steamlink_process and _steamlink_process.poll() is None)
 
@@ -1127,6 +1143,7 @@ def play(game_id: int):
                 schedule_start_playing(delay)
         start_session(c, "games", game["name"], game["pause_key"] or "")
         log(c, f"Game started: {game['name']}")
+    close_kiosk_browser()  # Steam Link must be the only window; the kiosk returns when the game ends
     return {"message": f"Starting {game['name']}..."}
 
 
@@ -2809,7 +2826,10 @@ def kiosk_mode(request: Request):
     if not is_local(request):
         raise HTTPException(403)
     with database() as c:
-        return {"mode": "maintenance" if in_maintenance(c) else "kiosk"}
+        if in_maintenance(c):
+            return {"mode": "maintenance"}
+        session = open_session(c)
+        return {"mode": "game" if session and session["service"] == "games" else "kiosk"}
 
 
 @app.post("/kiosk/resume")
