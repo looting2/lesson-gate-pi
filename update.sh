@@ -1,24 +1,41 @@
 #!/usr/bin/env bash
+# Safe update from GitHub. Leaves .env, the database, data/ and the Chromium
+# profile ($HOME/.config/lesson-gate-chromium) untouched.
 set -euo pipefail
-APP_DIR="$(cd "$(dirname "$0")" && pwd)"
-cd "$APP_DIR"
-if [ ! -d .git ]; then
-  echo "This folder is not a Git clone. Clone the GitHub repository on the Pi first."
-  exit 1
-fi
-if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
-  echo "Tracked files have local changes. Commit, stash, or discard them before updating."
-  exit 1
-fi
-mkdir -p data/backups
-if [ -f data/lesson_gate.db ]; then
-  cp data/lesson_gate.db "data/backups/lesson_gate-$(date +%Y%m%d-%H%M%S).db"
-fi
-git fetch origin main
-git pull --ff-only origin main
-[ -d .venv ] || python3 -m venv .venv
-.venv/bin/pip install --upgrade pip
-.venv/bin/pip install -r requirements.txt
-sudo systemctl restart lesson-gate
-sudo systemctl --no-pager --full status lesson-gate | head -20
-echo "Lesson Gate updated successfully."
+
+main() {
+  APP_DIR="$(cd "$(dirname "$0")" && pwd)"
+  BRANCH="${LESSON_GATE_BRANCH:-main}"
+  cd "$APP_DIR"
+
+  [ -d .git ] || { echo "This folder is not a Git clone. Clone the GitHub repository first."; exit 1; }
+  if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+    echo "Tracked files have local changes. Commit, stash, or discard them before updating."; exit 1
+  fi
+  [ "$(git rev-parse --abbrev-ref HEAD)" = "$BRANCH" ] || { echo "Not on branch $BRANCH. Run: git checkout $BRANCH"; exit 1; }
+
+  mkdir -p data/backups
+  if [ -f data/lesson_gate.db ]; then
+    cp data/lesson_gate.db "data/backups/lesson_gate-$(date +%Y%m%d-%H%M%S).db"
+    ls -1t data/backups/lesson_gate-*.db | tail -n +21 | xargs -r rm -f   # keep the newest 20
+  fi
+
+  git fetch origin "$BRANCH"
+  git merge --ff-only "origin/$BRANCH"
+
+  [ -d .venv ] || python3 -m venv .venv
+  .venv/bin/pip install --upgrade pip
+  .venv/bin/pip install -r requirements.txt
+  .venv/bin/python -c "import app; app.init_db()"   # create or migrate the schema
+
+  sudo systemctl restart lesson-gate
+  for _ in $(seq 1 15); do
+    if systemctl is-active --quiet lesson-gate && curl -fsS -o /dev/null http://127.0.0.1:8000/; then
+      echo "Lesson Gate updated and running."; return 0
+    fi
+    sleep 1
+  done
+  echo "Service did not come up. Check: journalctl -u lesson-gate -n 50"; exit 1
+}
+main "$@"
+exit

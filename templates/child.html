@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Lesson Gate</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/static/child.css">
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <h1>Hi, {{ child_name }}!</h1>
+      <p>{% if state.unlocked %}All done for today. Enjoy your reward.{% else %}Finish today's missions to unlock your reward.{% endif %}</p>
+    </div>
+    <a class="parent-link" href="/parent">Parent</a>
+  </header>
+
+  <div class="shell">
+    <nav class="sidebar" aria-label="Today's missions">
+      {% for m in missions %}
+        {% if m.status == 'complete' %}
+          <span class="mission-btn done" aria-disabled="true">{{ m.title }}</span>
+        {% elif selected and m.kind == selected.kind %}
+          <a class="mission-btn selected" aria-current="page" href="/?m={{ m.kind }}">{{ m.title }}</a>
+        {% elif state.unlocked %}
+          <span class="mission-btn" aria-disabled="true">{{ m.title }}</span>
+        {% else %}
+          <a class="mission-btn" href="/?m={{ m.kind }}">{{ m.title }}</a>
+        {% endif %}
+      {% endfor %}
+      {% if state.unlocked %}
+        <a class="mission-btn selected" aria-current="page" href="/">My Computer</a>
+      {% endif %}
+    </nav>
+
+    <main class="workspace">
+      {% if state.unlocked %}
+        <h2>Choose What You Want to Do</h2>
+        <p class="lead">Great work! Pick one.</p>
+        <div class="tiles">
+          <button type="button" class="tile tile-computer" id="tile-computer" data-reward-tile>
+            <img src="/static/icons/computer.svg" width="96" height="96" alt="">
+            <span>My Computer</span>
+          </button>
+          <a class="tile tile-youtube" id="tile-youtube" href="/youtube-kids" data-reward-tile>
+            <img src="/static/icons/youtube.svg" width="96" height="96" alt="">
+            <span>YouTube Kids</span>
+          </a>
+        </div>
+      {% elif selected %}
+        <h2>{{ selected.title }}</h2>
+        <div class="mission-form" id="mission-form" data-kind="{{ selected.kind }}">
+          {% if selected.kind == 'math' %}
+            <p class="problem">{{ selected.prompt }}</p>
+            <input id="answer" type="text" inputmode="numeric" autocomplete="off" aria-label="Your answer">
+          {% elif selected.kind == 'typing' %}
+            <p class="lead">Copy the sentence carefully.</p>
+            <blockquote>{{ selected.prompt }}</blockquote>
+            <textarea id="answer" rows="3" aria-label="Type the sentence here"></textarea>
+          {% else %}
+            <p class="lead">{{ selected.prompt }}</p>
+            <input id="answer" type="text" autocomplete="off" aria-label="Spell the word">
+          {% endif %}
+          <button type="button" class="submit" id="submit">Check My Work</button>
+        </div>
+      {% elif state.complete and state.locked %}
+        <h2>Great work!</h2>
+        <p class="lead">Rewards are paused right now. Ask a parent.</p>
+      {% else %}
+        <h2>No missions yet</h2>
+        <p class="lead">Ask a parent to set up today's missions.</p>
+      {% endif %}
+      <div class="spacer"></div>
+      <p class="status" id="status" role="status"></p>
+    </main>
+  </div>
+  <script src="/static/child.js"></script>
+</body>
+</html>

@@ -2,7 +2,7 @@
 
 ## Create the repository
 1. Create a new GitHub repository. Private is recommended because this is a family project.
-2. Do not commit `.env`, the database, uploaded homework, handwriting images, or API keys.
+2. Do not commit `.env`, the database, the Chromium profile, uploaded homework, or API keys.
 3. From this project folder on your main computer:
 
 ```bash
@@ -57,7 +57,7 @@ cd ~/lesson-gate-pi
 ./update.sh
 ```
 
-`update.sh` backs up the SQLite database, performs a fast-forward-only pull, updates Python dependencies, and restarts the service. It preserves `.env`, the database, and uploaded images because those paths are excluded from Git.
+`update.sh` backs up the SQLite database, performs a fast-forward-only pull, updates Python dependencies, and restarts the service. It preserves `.env`, `data/` (database, backups) and the Chromium profile because those are excluded from Git or live outside the repository.
 
 ## Recommended workflow
 1. Edit and test on your main computer.

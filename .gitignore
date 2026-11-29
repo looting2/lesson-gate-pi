@@ -2,8 +2,11 @@
 .venv/
 __pycache__/
 *.pyc
-data/lesson_gate.db
-data/uploads/*
-!data/uploads/.gitkeep
+.pytest_cache/
 *.log
 .DS_Store
+# Runtime data: database, backups, secret key, any uploads
+data/*
+!data/.gitkeep
+# Never commit a Chromium profile
+lesson-gate-chromium/

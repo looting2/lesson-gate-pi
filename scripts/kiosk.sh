@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Lesson Gate kiosk launcher: the single place Chromium is started.
+#  - one instance only (flock)
+#  - waits for the web app
+#  - one permanent profile (Google sign-in survives reboots; never deleted here)
+#  - relaunches Chromium if it exits or crashes
+set -u
+
+URL="${LESSON_GATE_URL:-http://127.0.0.1:8000/}"
+PROFILE_DIR="${LESSON_GATE_PROFILE:-$HOME/.config/lesson-gate-chromium}"
+LOCK="${XDG_RUNTIME_DIR:-/tmp}/lesson-gate-kiosk.lock"
+
+exec 9>"$LOCK"
+flock -n 9 || exit 0   # another launcher is already running
+
+BROWSER="$(command -v chromium || command -v chromium-browser || true)"
+[ -n "$BROWSER" ] || { echo "Chromium is not installed" >&2; exit 1; }
+
+until curl -fsS -o /dev/null "$URL"; do sleep 2; done
+
+mkdir -p "$PROFILE_DIR/Default"
+
+while true; do
+  # Only when no Chromium is using this profile: drop stale lock links left by a
+  # power cut, and clear the crash flag so no "restore pages" bubble appears.
+  # Cookies and the rest of the profile are not touched.
+  if ! pgrep -f -- "--user-data-dir=$PROFILE_DIR" >/dev/null; then
+    rm -f "$PROFILE_DIR/SingletonLock" "$PROFILE_DIR/SingletonCookie" "$PROFILE_DIR/SingletonSocket"
+    PREFS="$PROFILE_DIR/Default/Preferences"
+    [ -f "$PREFS" ] && sed -i 's/"exited_cleanly":false/"exited_cleanly":true/; s/"exit_type":"Crashed"/"exit_type":"Normal"/' "$PREFS"
+  fi
+
+  "$BROWSER" \
+    --kiosk \
+    --user-data-dir="$PROFILE_DIR" \
+    --profile-directory="Default" \
+    --password-store=basic \
+    --no-first-run \
+    --no-default-browser-check \
+    --noerrdialogs \
+    --disable-infobars \
+    --disable-session-crashed-bubble \
+    --disable-features=TranslateUI \
+    --disable-pinch \
+    --overscroll-history-navigation=0 \
+    --ozone-platform-hint=auto \
+    "$URL"
+
+  sleep 2
+done

@@ -1,27 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
-DIR="$(cd "$(dirname "$0")" && pwd)"; USER_NAME="${SUDO_USER:-$USER}"
-sudo apt update && sudo apt install -y python3-venv chromium freerdp3-x11
-cd "$DIR"; [ -f .env ] || cp .env.example .env
-python3 -m venv .venv; .venv/bin/pip install -r requirements.txt
-sudo tee /etc/systemd/system/lesson-gate.service >/dev/null <<EOF
-[Unit]
-Description=Lesson Gate
-After=network-online.target
-[Service]
-User=$USER_NAME
-WorkingDirectory=$DIR
-EnvironmentFile=$DIR/.env
-ExecStart=$DIR/.venv/bin/uvicorn app:app --host 0.0.0.0 --port 8000
-Restart=always
-[Install]
-WantedBy=multi-user.target
-EOF
-mkdir -p "$HOME/.config/autostart"
-printf '[Desktop Entry]
-Type=Application
-Name=Lesson Gate
-Exec=$DIR/kiosk_loop.sh
-' > "$HOME/.config/autostart/lesson-gate.desktop"
+DIR="$(cd "$(dirname "$0")" && pwd)"
+USER_NAME="${SUDO_USER:-$USER}"
+sudo apt update && sudo apt install -y python3-venv chromium freerdp3-x11 curl
+cd "$DIR"
+[ -f .env ] || cp .env.example .env
+[ -d .venv ] || python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+sed -e "s|@USER@|$USER_NAME|g" -e "s|@DIR@|$DIR|g" scripts/lesson-gate.service \
+  | sudo tee /etc/systemd/system/lesson-gate.service >/dev/null
 sudo systemctl daemon-reload && sudo systemctl enable --now lesson-gate
-echo 'Installed. Edit .env, restart the service, and reboot.'
+"$DIR/scripts/install_kiosk.sh"
+echo "Installed. Edit .env, run: sudo systemctl restart lesson-gate, then reboot."

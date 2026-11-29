@@ -1,9 +1,0 @@
-.env
-.venv/
-__pycache__/
-*.pyc
-data/lesson_gate.db
-data/uploads/*
-!data/uploads/.gitkeep
-*.log
-.DS_Store

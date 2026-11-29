@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Parent Dashboard</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <header class="parent-header">
+    <h1>Parent Control Center</h1>
+    <form action="/logout" method="post"><button>Child screen</button></form>
+  </header>
+  {% if default_credentials %}
+    <p class="notice">The default parent password or PIN is still in use. Change PARENT_PASSWORD and PARENT_PIN in .env and restart the service.</p>
+  {% endif %}
+  <nav class="tabs">
+    <button data-tab="today">Today</button>
+    <button data-tab="missions" class="secondary">Missions</button>
+    <button data-tab="ai" class="secondary">Claude Questions</button>
+    <button data-tab="settings" class="secondary">Settings</button>
+    <button data-tab="reports" class="secondary">Weekly Report</button>
+    <button data-tab="history" class="secondary">History</button>
+  </nav>
+
+  <main class="parent-main">
+    <section class="tab stack" id="today">
+      <div class="grid">
+        {% for c in configs if c.active %}
+          {% set m = status.get(c.kind) %}
+          <article class="card">
+            <small>{{ c.kind }}{% if not c.required %} (optional){% endif %}</small>
+            <h3>{{ m.status if m else 'pending' }}</h3>
+            <p>{{ '%.0f'|format(m.score if m else 0) }}%</p>
+            <form action="/parent/mission/{{ c.kind }}/reset" method="post">
+              <input type="hidden" name="csrf_token" value="{{ csrf }}">
+              <button class="secondary">Reopen</button>
+            </form>
+          </article>
+        {% endfor %}
+      </div>
+      <article class="card">
+        <h2>Rewards</h2>
+        <p>
+          Missions complete: <span class="badge {{ 'ok' if state.complete }}">{{ 'yes' if state.complete else 'no' }}</span>
+          Manual lock: <span class="badge">{{ 'on' if state.locked else 'off' }}</span>
+          Unlock for today: <span class="badge">{{ 'on' if state.override else 'off' }}</span>
+          Child sees rewards: <span class="badge {{ 'ok' if state.unlocked }}">{{ 'yes' if state.unlocked else 'no' }}</span>
+        </p>
+        <form action="/parent/rewards" method="post" class="row">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          {% if state.locked %}<button name="action" value="unlock">Remove lock</button>
+          {% else %}<button name="action" value="lock" class="danger">Lock rewards</button>{% endif %}
+          {% if state.override %}<button name="action" value="clear_override" class="secondary">Cancel today's unlock</button>
+          {% else %}<button name="action" value="override" class="secondary">Unlock for today</button>{% endif %}
+        </form>
+      </article>
+    </section>
+
+    <section class="tab stack" id="missions" hidden>
+      <p>Choose which missions are active and required, and write today's question. Changing a question reopens that mission.</p>
+      {% for c in configs %}
+        <article class="card">
+          <h3>{{ c.kind|capitalize }}</h3>
+          <form action="/parent/mission/{{ c.kind }}" method="post">
+            <input type="hidden" name="csrf_token" value="{{ csrf }}">
+            <label>Title <input name="title" value="{{ c.title }}" maxlength="40" required></label>
+            <label><input type="checkbox" name="active" value="1" {{ 'checked' if c.active }}> Active</label>
+            <label><input type="checkbox" name="required" value="1" {{ 'checked' if c.required }}> Required for rewards</label>
+            <label>Question {% if c.kind == 'typing' %}(sentence to copy){% endif %}
+              <input name="prompt" value="{{ c.prompt }}" maxlength="300" required></label>
+            {% if c.kind != 'typing' %}
+              <label>Correct answer <input name="answer" value="{{ c.answer }}" maxlength="300" required></label>
+            {% endif %}
+            <label>Hint (shown after a wrong answer) <input name="hint" value="{{ c.hint }}" maxlength="300"></label>
+            <label>Explanation <input name="explanation" value="{{ c.explanation }}" maxlength="600"></label>
+            <button>Save {{ c.kind }}</button>
+          </form>
+        </article>
+      {% endfor %}
+    </section>
+
+    <section class="tab stack" id="ai" hidden>
+      <article class="card">
+        <h2>Generate questions with Claude</h2>
+        <p>Claude creates a draft. Nothing appears for the child until you approve it.</p>
+        {% if not ai_enabled %}<p class="error">ANTHROPIC_API_KEY is not set in .env.</p>{% endif %}
+        <form action="/ai/generate" method="post" enctype="multipart/form-data">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          <label>Subject
+            <select name="subject"><option value="math">Math</option><option value="spelling">Spelling</option><option value="typing">Typing</option></select></label>
+          <label>What is your child learning?
+            <textarea name="topic" required maxlength="500" placeholder="Two-digit addition with regrouping"></textarea></label>
+          <label>Optional homework photo (JPG or PNG)
+            <input type="file" name="file" accept="image/jpeg,image/png"></label>
+          <button>Generate draft</button>
+        </form>
+      </article>
+      {% for d in drafts %}
+        <article class="card">
+          <h3>{{ d.topic or d.subject }} <span class="badge {{ 'ok' if d.status == 'approved' }}">{{ d.status }}</span></h3>
+          <p><b>Subject:</b> {{ d.data.subject }}<br><b>Prompt:</b> {{ d.data.prompt }}<br><b>Answer:</b> {{ d.data.answer }}<br>
+             <b>Hint:</b> {{ d.data.hint }}<br><b>Explanation:</b> {{ d.data.explanation }}</p>
+          {% if d.status == 'draft' %}
+            <div class="row">
+              <form action="/ai/approve/{{ d.id }}" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button>Approve and publish</button></form>
+              <form action="/ai/discard/{{ d.id }}" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Discard</button></form>
+            </div>
+          {% endif %}
+        </article>
+      {% else %}
+        <p>No drafts yet.</p>
+      {% endfor %}
+    </section>
+
+    <section class="tab" id="settings" hidden>
+      <article class="card">
+        <h2>Settings</h2>
+        <form action="/parent/settings" method="post">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          <label>Child display name <input name="child_name" value="{{ s.child_name }}" maxlength="40" required></label>
+          <label>Typing accuracy to pass (%) <input type="number" min="1" max="100" name="typing_accuracy" value="{{ s.typing_accuracy }}"></label>
+          <label>Computer minutes <input type="number" min="1" max="240" name="vm_minutes" value="{{ s.vm_minutes }}"></label>
+          <label>Computer (VM) host <input name="vm_host" value="{{ s.vm_host }}" maxlength="253"></label>
+          <label>Computer (VM) port <input type="number" min="1" max="65535" name="vm_port" value="{{ s.vm_port }}"></label>
+          <label>Computer (VM) username <input name="vm_username" value="{{ s.vm_username }}" maxlength="64"></label>
+          <label>YouTube destination (blank uses {{ youtube_effective }})
+            <input name="youtube_url" value="{{ s.youtube_url }}" maxlength="500" placeholder="https://families.youtube.com/"></label>
+          <p>Remote desktop launching is {{ 'enabled' if rdp_enabled else 'in safe test mode' }} (set ALLOW_RDP_LAUNCH in .env).</p>
+          <button>Save</button>
+        </form>
+      </article>
+    </section>
+
+    <section class="tab stack" id="reports" hidden>
+      <h2>Weekly Progress</h2>
+      <div class="grid">
+        <article class="card"><h3>{{ report.completed }}/{{ report.assigned }}</h3><p>Completed</p></article>
+        <article class="card"><h3>{{ report.average }}%</h3><p>Average score</p></article>
+        <article class="card"><h3>{{ report.period }}</h3><p>Report period</p></article>
+      </div>
+      <article class="card">
+        <table>
+          <tr><th>Day</th><th>Completed</th><th>Average</th></tr>
+          {% for d in report.days %}<tr><td>{{ d.day }}</td><td>{{ d.completed }}/{{ d.assigned }}</td><td>{{ d.average }}%</td></tr>{% endfor %}
+        </table>
+      </article>
+      <button id="print-report">Print</button>
+    </section>
+
+    <section class="tab" id="history" hidden>
+      <article class="card">
+        <h2>Activity history</h2>
+        {% for a in activity %}<p>{{ a.message }} <small>{{ a.created_at }}</small></p>{% else %}<p>No activity yet.</p>{% endfor %}
+      </article>
+    </section>
+  </main>
+  <script src="/static/parent.js"></script>
+</body>
+</html>
