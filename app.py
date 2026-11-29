@@ -349,7 +349,8 @@ def load_secret() -> str:
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(
-    SessionMiddleware, secret_key=load_secret(), session_cookie="lesson_gate", max_age=8 * 3600, same_site="lax"
+    SessionMiddleware, secret_key=load_secret(), session_cookie="lesson_gate", max_age=31 * 24 * 3600,
+    same_site="lax"
 )
 app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
 templates = Jinja2Templates(directory=ROOT / "templates")
@@ -384,8 +385,19 @@ async def friendly_form_errors(request: Request, exc: StarletteHTTPException):
     return await http_exception_handler(request, exc)
 
 
+SIGN_IN_TTL = {"kiosk": 15 * 60, "normal": 8 * 3600, "remember": 30 * 24 * 3600}  # idle time allowed
+
+
 def is_parent(request: Request) -> bool:
-    return bool(request.session.get("parent"))
+    """Signed in and not idle too long. Each visit extends the sign-in (sliding expiry)."""
+    if not request.session.get("parent"):
+        return False
+    now = time.time()
+    if request.session.get("expires", 0) < now:
+        request.session.clear()
+        return False
+    request.session["expires"] = now + SIGN_IN_TTL.get(request.session.get("ttl"), SIGN_IN_TTL["normal"])
+    return True
 
 
 def csrf_token(request: Request) -> str:
@@ -448,7 +460,8 @@ def record_login(ip: str, success: bool) -> None:
 
 
 def login_page(request: Request, error: str = "", status: int = 200):
-    return templates.TemplateResponse(request, "login.html", {"error": error}, status_code=status)
+    return templates.TemplateResponse(request, "login.html", {"error": error, "on_pi": is_local(request)},
+                                      status_code=status)
 
 
 # --------------------------------------------------------------------------
@@ -1292,6 +1305,7 @@ def parent(request: Request):
             "new_token": request.session.pop("new_token", ""),
             "pc_test": request.session.pop("pc_test", None),
             "flash_error": request.session.pop("flash_error", ""),
+            "on_pi": is_local(request),
             "maintenance": maintenance_summary(c),
             "voice": voice_summary(c),
             "scroll_review": request.session.pop("scroll_review", False),
@@ -1303,7 +1317,7 @@ def parent(request: Request):
 
 
 @app.post("/login")
-def login(request: Request, password: str = Form(""), pin: str = Form("")):
+def login(request: Request, password: str = Form(""), pin: str = Form(""), remember: str = Form("")):
     ip = request.client.host if request.client else "unknown"
     if throttled(ip):
         return login_page(request, "Too many attempts. Wait a minute and try again.", 429)
@@ -1311,6 +1325,10 @@ def login(request: Request, password: str = Form(""), pin: str = Form("")):
         record_login(ip, True)
         request.session.clear()
         request.session["parent"] = True
+        # On the Pi itself (which the child uses) a sign-in is always short; elsewhere it can be remembered.
+        ttl = "kiosk" if is_local(request) else ("remember" if remember else "normal")
+        request.session["ttl"] = ttl
+        request.session["expires"] = time.time() + SIGN_IN_TTL[ttl]
         with database() as c:
             log(c, "Parent signed in")
         return RedirectResponse("/parent", 303)
@@ -1319,8 +1337,11 @@ def login(request: Request, password: str = Form(""), pin: str = Form("")):
 
 
 @app.post("/logout")
-def logout(request: Request):
-    request.session.clear()
+def logout(request: Request, sign_out: str = Form("")):
+    """'Child screen': on the Pi this always signs the parent out (the child uses it); on a parent's own
+    device it just shows the child screen, and 'Sign out' signs out."""
+    if sign_out or is_local(request):
+        request.session.clear()
     return RedirectResponse("/", 303)
 
 

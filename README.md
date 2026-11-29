@@ -28,6 +28,8 @@ sudo reboot
 Do not forward port 8000 on your router. Keep SSH enabled so you can recover the Pi.
 
 ## Parent dashboard
+Sign-in: on your own phone or PC you can tick "Keep me signed in on this device" (30 days; otherwise 8 hours without activity), and "Child screen" only shows his screen; use "Sign out" to sign out. On the Pi itself (which he uses) a sign-in always ends after 15 minutes without activity, and "Child screen" signs you out.
+
 Today's status and reward lock/unlock, mission questions (active / required), Claude question drafts, reward services and websites, allowed games, settings (child name, typing accuracy, YouTube address), weekly report and activity history. The demo answers are math `63`, spelling `school`, and the exact typing sentence; replace them with real questions.
 
 Rewards appear only when every required mission for today is complete, the parent has not locked rewards, and at least one mission is required. Completion is checked and stored on the server; completed missions cannot be reopened by the child (a parent can reopen one).

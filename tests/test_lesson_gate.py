@@ -2105,3 +2105,43 @@ def test_youtube_does_not_close_the_kiosk(parent, clock):
     parent.get("/youtube-kids")
     assert "hide_kiosk" not in beat(parent, clock)
     assert parent.get("/kiosk/mode").json()["mode"] == "kiosk"
+
+
+# ---- staying signed in ---------------------------------------------------------
+def test_remembered_sign_in_lasts_on_a_parent_device(client, monkeypatch):
+    now = [1_000_000.0]
+    monkeypatch.setattr(lesson_app.time, "time", lambda: now[0])
+    client.post("/login", data={"password": "test-password", "remember": "1"})
+    now[0] += 3 * 24 * 3600  # three days later
+    assert "Parent Control Center" in client.get("/parent").text
+
+
+def test_normal_sign_in_expires_after_idle_hours(client, monkeypatch):
+    now = [1_000_000.0]
+    monkeypatch.setattr(lesson_app.time, "time", lambda: now[0])
+    client.post("/login", data={"password": "test-password"})
+    now[0] += 7 * 3600
+    assert "Parent Control Center" in client.get("/parent").text  # still active (and extended)
+    now[0] += 9 * 3600
+    assert "Parent access" in client.get("/parent").text  # idle too long
+
+
+def test_on_the_pi_sign_in_is_short_and_child_screen_signs_out(client, monkeypatch):
+    now = [1_000_000.0]
+    monkeypatch.setattr(lesson_app.time, "time", lambda: now[0])
+    monkeypatch.setattr(lesson_app, "is_local", lambda request: True)
+    page = client.get("/parent").text
+    assert "Keep me signed in" not in page
+    client.post("/login", data={"password": "test-password", "remember": "1"})  # remember ignored on the Pi
+    now[0] += 20 * 60
+    assert "Parent access" in client.get("/parent").text
+    client.post("/login", data={"password": "test-password"})
+    client.post("/logout")
+    assert "Parent access" in client.get("/parent").text
+
+
+def test_child_screen_button_keeps_a_remote_parent_signed_in(parent):
+    parent.post("/logout")
+    assert "Parent Control Center" in parent.get("/parent").text
+    parent.post("/logout", data={"sign_out": "1"})
+    assert "Parent access" in parent.get("/parent").text

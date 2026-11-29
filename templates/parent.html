@@ -15,7 +15,10 @@
 {% endmacro %}
   <header class="parent-header">
     <h1>Parent Control Center</h1>
-    <form action="/logout" method="post"><button>Child screen</button></form>
+    <div class="row">
+      <form action="/logout" method="post"><button>Child screen</button></form>
+      {% if not on_pi %}<form action="/logout" method="post"><input type="hidden" name="sign_out" value="1"><button class="secondary">Sign out</button></form>{% endif %}
+    </div>
   </header>
   {% if default_credentials %}
     <p class="notice">The default parent password or PIN is still in use. Change PARENT_PASSWORD and PARENT_PIN in .env and restart the service.</p>

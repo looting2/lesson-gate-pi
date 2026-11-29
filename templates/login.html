@@ -13,6 +13,11 @@
     <form action="/login" method="post">
       <label>Password <input type="password" name="password" autocomplete="current-password"></label>
       <label>or PIN <input type="password" name="pin" autocomplete="off"></label>
+      {% if not on_pi %}
+      <label><input type="checkbox" name="remember" value="1"> Keep me signed in on this device for 30 days</label>
+      {% else %}
+      <p class="hintline">On the Lesson Gate screen you are signed out after 15 minutes without activity.</p>
+      {% endif %}
       <button>Open dashboard</button>
       <a class="button secondary" href="/">Back</a>
     </form>
