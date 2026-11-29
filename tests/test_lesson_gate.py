@@ -1313,3 +1313,37 @@ def test_static_urls_carry_a_version(client):
     v = lesson_app.templates.env.globals["v"]
     assert f"/static/child.js?v={v}" in html and f"/static/child.css?v={v}" in html
     assert client.get(f"/static/child.js?v={v}").status_code == 200
+
+
+# ---- missions page --------------------------------------------------------
+def test_missions_page_links_to_questions_and_nav_is_clean(parent):
+    html = parent.get("/parent").text
+    nav = html.split('<nav class="tabs">')[1].split("</nav>")[0]
+    assert 'data-tab="questions"' not in nav
+    for kind in lesson_app.KINDS:
+        assert f'data-open-questions="{kind}"' in html
+    assert 'id="questions"' in html and "← Missions" in html
+
+
+def test_mission_switch_toggles_active(parent):
+    toggle(parent, "/parent/mission/math/toggle")
+    with lesson_app.database() as c:
+        assert c.execute("select active from mission_config where kind='math'").fetchone()[0] == 0
+        assert "math" not in [m["kind"] for m in lesson_app.today_missions(c)]
+    toggle(parent, "/parent/mission/math/toggle")
+    with lesson_app.database() as c:
+        assert c.execute("select active from mission_config where kind='math'").fetchone()[0] == 1
+    assert parent.post("/parent/mission/art/toggle", data={"csrf_token": csrf(parent)}).status_code == 404
+
+
+def test_edit_form_keeps_mission_on(parent):
+    parent.post("/parent/mission/math", data={"csrf_token": csrf(parent), "title": "Math facts", "active": "1",
+                                             "required": "1", "days_present": "1", "days": list("01234")})
+    with lesson_app.database() as c:
+        row = c.execute("select title, active, days from mission_config where kind='math'").fetchone()
+    assert tuple(row) == ("Math facts", 1, "01234")
+    assert "Weekdays" in parent.get("/parent").text
+
+
+def test_mission_toggle_requires_parent(client):
+    assert client.post("/parent/mission/math/toggle", data={}).status_code == 403

@@ -1095,6 +1095,9 @@ def parent(request: Request):
             "science_domains": " ".join(domain_list(c, "science_domains")),
             "public_domain_domains": " ".join(domain_list(c, "public_domain_domains")),
             "counts": counts,
+            "draft_counts": {k: sum(1 for q in drafts if q["subject"] == k) for k in KINDS},
+            "day_names": [("0", "Mon"), ("1", "Tue"), ("2", "Wed"), ("3", "Thu"), ("4", "Fri"), ("5", "Sat"),
+                          ("6", "Sun")],
             "needs_practice": needs_practice,
             "speech_available": bool(shutil.which("espeak-ng")),
             "pause_keys": PAUSE_KEYS,
@@ -1216,6 +1219,17 @@ def save_mission(kind: str, title: str = Form(...), active: str = Form(""), requ
                 raise HTTPException(400, "Pick at least one day (or untick Active to turn the mission off)")
             c.execute("update mission_config set days=? where kind=?", (chosen, kind))
         log(c, f"{kind} mission settings saved")
+    return back("missions")
+
+
+@app.post("/parent/mission/{kind}/toggle", dependencies=[Depends(parent_post)])
+def toggle_mission(kind: str):
+    if kind not in KINDS:
+        raise HTTPException(404)
+    with database() as c:
+        row = c.execute("select active from mission_config where kind=?", (kind,)).fetchone()
+        c.execute("update mission_config set active=? where kind=?", (0 if row["active"] else 1, kind))
+        log(c, f"{kind} mission turned {'off' if row['active'] else 'on'}")
     return back("missions")
 
 

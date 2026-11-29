@@ -25,7 +25,6 @@
     <button data-tab="missions" class="secondary">Missions</button>
     <button data-tab="services" class="secondary">Services</button>
     <button data-tab="games" class="secondary">Games</button>
-    <button data-tab="questions" class="secondary">Questions</button>
     <button data-tab="settings" class="secondary">Settings</button>
     <button data-tab="reports" class="secondary">Weekly Report</button>
     <button data-tab="history" class="secondary">History</button>
@@ -80,23 +79,39 @@
     </section>
 
     <section class="tab stack" id="missions" hidden>
-      <p>Choose which missions are active and which are required for rewards. Questions live in the Questions tab.</p>
+      <p>Turn missions on or off, choose their days, and open each subject's questions.</p>
       {% for c in configs %}
-        <article class="card">
-          <h3>{{ c.kind|capitalize }} <span class="badge">{{ counts[c.kind] }} approved questions</span></h3>
-          <form action="/parent/mission/{{ c.kind }}" method="post">
-            <input type="hidden" name="csrf_token" value="{{ csrf }}">
-            <label>Title <input name="title" value="{{ c.title }}" maxlength="40" required></label>
-            <label><input type="checkbox" name="active" value="1" {{ 'checked' if c.active }}> Active</label>
-            <label><input type="checkbox" name="required" value="1" {{ 'checked' if c.required }}> Required for rewards</label>
-            <input type="hidden" name="days_present" value="1">
-            <p class="row">Days:
-              {% for d, name in [('0','Mon'),('1','Tue'),('2','Wed'),('3','Thu'),('4','Fri'),('5','Sat'),('6','Sun')] %}
-                <label><input type="checkbox" name="days" value="{{ d }}" {{ 'checked' if d in (c.days or '0123456') }}> {{ name }}</label>
-              {% endfor %}
+        {% set days = c.days or '0123456' %}
+        <article class="card mission-row">
+          <div class="mission-main">
+            <h3>{{ c.title }}{% if c.title|lower != c.kind %} <small>({{ c.kind }})</small>{% endif %}</h3>
+            <p class="meta">
+              <span class="badge">{% if days == '0123456' %}Every day{% elif days == '01234' %}Weekdays{% else %}{% for d, n in day_names if d in days %}{{ n }}{{ ', ' if not loop.last }}{% endfor %}{% endif %}</span>
+              <span class="badge">{{ 'Required' if c.required else 'Optional' }}</span>
+              <span class="badge {{ 'ok' if counts[c.kind] }}">{{ counts[c.kind] }} question{{ '' if counts[c.kind] == 1 else 's' }}</span>
+              {% if draft_counts.get(c.kind) %}<span class="badge warn">{{ draft_counts[c.kind] }} waiting for review</span>{% endif %}
             </p>
-            <button>Save {{ c.kind }}</button>
-          </form>
+          </div>
+          <div class="mission-actions">
+            {{ switch('/parent/mission/%s/toggle' % c.kind, c.active, 'On' if c.active else 'Off', csrf) }}
+            <button type="button" data-open-questions="{{ c.kind }}">Questions</button>
+          </div>
+          <details class="mission-edit">
+            <summary>Edit</summary>
+            <form action="/parent/mission/{{ c.kind }}" method="post">
+              <input type="hidden" name="csrf_token" value="{{ csrf }}">
+              {% if c.active %}<input type="hidden" name="active" value="1">{% endif %}
+              <label>Title <input name="title" value="{{ c.title }}" maxlength="40" required></label>
+              <label><input type="checkbox" name="required" value="1" {{ 'checked' if c.required }}> Required for rewards</label>
+              <input type="hidden" name="days_present" value="1">
+              <div class="day-pills">
+                {% for d, name in day_names %}
+                  <label class="day-pill"><input type="checkbox" name="days" value="{{ d }}" {{ 'checked' if d in days }}><span>{{ name }}</span></label>
+                {% endfor %}
+              </div>
+              <button>Save</button>
+            </form>
+          </details>
         </article>
       {% endfor %}
     </section>
@@ -190,88 +205,18 @@
       {% endfor %}
     </section>
 
-    <section class="tab stack" id="questions" hidden>
-      <article class="card">
-        <h2>Make questions from homework with Claude</h2>
-        <p>Upload up to 5 photos or screenshots of homework (JPG or PNG). Claude writes <b>new</b> 3rd-grade questions on the same skills as a draft set for you to review. The photos are sent to Anthropic for this request and are not saved on the Pi. Nothing reaches your child until you approve it.</p>
-        {% if not ai_enabled %}<p class="error">ANTHROPIC_API_KEY is not set in .env.</p>{% endif %}
-        <form action="/ai/homework" method="post" enctype="multipart/form-data">
-          <input type="hidden" name="csrf_token" value="{{ csrf }}">
-          <label>Subject
-            <select name="subject">{% for k in kinds %}<option value="{{ k }}">{{ k|capitalize }}</option>{% endfor %}</select></label>
-          <label>Homework photos (optional if you add a note)
-            <input type="file" name="files" accept="image/jpeg,image/png" multiple></label>
-          <label>Note (what is he learning?)
-            <textarea name="notes" maxlength="500" placeholder="Two-digit addition with regrouping"></textarea></label>
-          <label>How many questions <input type="number" name="count" min="3" max="12" value="8"></label>
-          <button>Create draft set</button>
-        </form>
-      </article>
-
-      <article class="card" id="passage-forms">
-        <h2>Reading and science passages</h2>
-        <h3>Find it on approved sites</h3>
-        <p>Claude searches only the sites listed below, reads the pages, and drafts a passage with questions. Lesson Gate checks every answer against the passage and every fact against the page it came from. You review it before he sees it.</p>
-        <form action="/parent/passages/sourced" method="post">
-          <input type="hidden" name="csrf_token" value="{{ csrf }}">
-          <label>Subject <select name="subject"><option value="reading">Reading</option><option value="science">Science</option></select></label>
-          <label>Type of passage (reading only; science always uses facts in Claude's words)
-            <select name="mode">
-              <option value="public_domain">A real story, fable or poem (public domain, word for word)</option>
-              <option value="in_my_words">True nonfiction, in Claude's words from the science sites</option>
-            </select></label>
-          <label>Topic <input name="topic" maxlength="200" placeholder="How volcanoes erupt / a fable about kindness"></label>
-          <label>How many questions <input type="number" name="count" min="3" max="8" value="4"></label>
-          <button>Find and draft</button>
-        </form>
-        <details>
-          <summary>Approved sites</summary>
-          <form action="/parent/passages/domains" method="post">
-            <input type="hidden" name="csrf_token" value="{{ csrf }}">
-            <label>Science and nonfiction sites <textarea name="science_domains" rows="2">{{ science_domains }}</textarea></label>
-            <label>Public-domain reading sites (passages are copied word for word only from these)
-              <textarea name="public_domain_domains" rows="2">{{ public_domain_domains }}</textarea></label>
-            <button>Save sites</button>
-          </form>
-        </details>
-        <h3>Use your own text</h3>
-        <p>Paste a passage from one of his books. Claude writes questions only, and every answer must be backed by a quote from your text.</p>
-        <form action="/parent/passages/own-text" method="post">
-          <input type="hidden" name="csrf_token" value="{{ csrf }}">
-          <label>Subject <select name="subject"><option value="reading">Reading</option><option value="science">Science</option></select></label>
-          <label>Title <input name="title" maxlength="120"></label>
-          <label>Passage <textarea name="text" rows="6" required></textarea></label>
-          <label>How many questions <input type="number" name="count" min="3" max="8" value="4"></label>
-          <button>Create questions</button>
-        </form>
-      </article>
-
-      <article class="card">
-        <h2>This week's spelling words</h2>
-        <p>Paste the list from school, one word per line (or separated by commas). You can add your own clue as <code>word: clue</code>.</p>
-        {% if not speech_available %}<p class="error">"Hear the word" needs espeak-ng on the Pi (sudo apt install espeak-ng). Without it, words with no clue can't be heard.</p>{% endif %}
-        <form action="/parent/spelling-list" method="post">
-          <input type="hidden" name="csrf_token" value="{{ csrf }}">
-          <label>Words <textarea name="words" rows="6" required placeholder="because&#10;friend&#10;school"></textarea></label>
-          <label><input type="checkbox" name="use_claude" value="1" {{ 'checked' if ai_enabled }}> Use Claude to write a clue sentence for each word and some typing practice (you review it first)</label>
-          <label><input type="checkbox" name="retire_old" value="1" checked> Retire previous spelling lists</label>
-          <button>Add spelling list</button>
-        </form>
-      </article>
-
-      {% if needs_practice %}
-      <article class="card">
-        <h2>Needs practice</h2>
-        <p>Questions he missed recently. They come back in his rounds until he gets them right.</p>
-        {% for n in needs_practice %}
-          <p><span class="badge">{{ n.subject }}</span> {{ n.prompt }} <b>→</b> {{ n.answer_text }}
-             <small>(missed {{ n.misses }}×, right first time {{ n.right_first }}×)</small></p>
-        {% endfor %}
-      </article>
-      {% endif %}
+    <section class="tab stack" id="questions" hidden data-subject-types='{{ subject_types|tojson }}'>
+      <div class="questions-bar">
+        <button type="button" class="secondary" data-tab="missions">← Missions</button>
+        <h2 id="questions-title">Questions</h2>
+        <div class="row subject-pills">
+          <button type="button" class="pill" data-subject-filter="all">All</button>
+          {% for k in kinds %}<button type="button" class="pill" data-subject-filter="{{ k }}">{{ k|capitalize }}</button>{% endfor %}
+        </div>
+      </div>
 
       {% for batch_id, items in batches.items() %}
-        <article class="card">
+        <article class="card review-card" data-subjects="{{ items|map(attribute='subject')|unique|join(' ') }}">
           <h3>Draft set to review <span class="badge">{{ items|length }} questions</span></h3>
           <p>Publishing reopens today's mission for {{ items|map(attribute='subject')|unique|join(' and ') }} so your child gets the new questions.</p>
           <div class="row">
@@ -302,11 +247,79 @@
         </article>
       {% endfor %}
 
-      <article class="card">
-        <h2>Add a question yourself</h2>
+      <article class="card" data-subjects="{{ kinds|join(' ') }}">
+        <h2>Add questions</h2>
+        <details class="add-method" data-subjects="spelling" data-open-for="spelling">
+          <summary>This week's spelling words</summary>
+        <p>Paste the list from school, one word per line (or separated by commas). You can add your own clue as <code>word: clue</code>.</p>
+        {% if not speech_available %}<p class="error">"Hear the word" needs espeak-ng on the Pi (sudo apt install espeak-ng). Without it, words with no clue can't be heard.</p>{% endif %}
+        <form action="/parent/spelling-list" method="post">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          <label>Words <textarea name="words" rows="6" required placeholder="because&#10;friend&#10;school"></textarea></label>
+          <label><input type="checkbox" name="use_claude" value="1" {{ 'checked' if ai_enabled }}> Use Claude to write a clue sentence for each word and some typing practice (you review it first)</label>
+          <label><input type="checkbox" name="retire_old" value="1" checked> Retire previous spelling lists</label>
+          <button>Add spelling list</button>
+        </form>
+        </details>
+        <details class="add-method" data-subjects="reading science" data-open-for="reading science">
+          <summary>Passage from approved sites</summary>
+        <p>Claude searches only the sites listed below, reads the pages, and drafts a passage with questions. Lesson Gate checks every answer against the passage and every fact against the page it came from. You review it before he sees it.</p>
+        <form action="/parent/passages/sourced" method="post">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          <label class="subject-field">Subject <select name="subject"><option value="reading">Reading</option><option value="science">Science</option></select></label>
+          <label>Type of passage (reading only; science always uses facts in Claude's words)
+            <select name="mode">
+              <option value="public_domain">A real story, fable or poem (public domain, word for word)</option>
+              <option value="in_my_words">True nonfiction, in Claude's words from the science sites</option>
+            </select></label>
+          <label>Topic <input name="topic" maxlength="200" placeholder="How volcanoes erupt / a fable about kindness"></label>
+          <label>How many questions <input type="number" name="count" min="3" max="8" value="4"></label>
+          <button>Find and draft</button>
+        </form>
+        <details>
+          <summary>Approved sites</summary>
+          <form action="/parent/passages/domains" method="post">
+            <input type="hidden" name="csrf_token" value="{{ csrf }}">
+            <label>Science and nonfiction sites <textarea name="science_domains" rows="2">{{ science_domains }}</textarea></label>
+            <label>Public-domain reading sites (passages are copied word for word only from these)
+              <textarea name="public_domain_domains" rows="2">{{ public_domain_domains }}</textarea></label>
+            <button>Save sites</button>
+          </form>
+        </details>
+        </details>
+        <details class="add-method" data-subjects="reading science">
+          <summary>Passage from your own text</summary>
+        <p>Paste a passage from one of his books. Claude writes questions only, and every answer must be backed by a quote from your text.</p>
+        <form action="/parent/passages/own-text" method="post">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          <label class="subject-field">Subject <select name="subject"><option value="reading">Reading</option><option value="science">Science</option></select></label>
+          <label>Title <input name="title" maxlength="120"></label>
+          <label>Passage <textarea name="text" rows="6" required></textarea></label>
+          <label>How many questions <input type="number" name="count" min="3" max="8" value="4"></label>
+          <button>Create questions</button>
+        </form>
+        </details>
+        <details class="add-method" data-subjects="{{ kinds|join(' ') }}" data-open-for="math typing">
+          <summary>From homework photos, with Claude</summary>
+          <p>Upload up to 5 photos or screenshots of homework (JPG or PNG). Claude writes <b>new</b> 3rd-grade questions on the same skills as a draft set for you to review. The photos are sent to Anthropic for this request and are not saved on the Pi.</p>
+          {% if not ai_enabled %}<p class="error">ANTHROPIC_API_KEY is not set in .env.</p>{% endif %}
+        <form action="/ai/homework" method="post" enctype="multipart/form-data">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          <label class="subject-field">Subject
+            <select name="subject">{% for k in kinds %}<option value="{{ k }}">{{ k|capitalize }}</option>{% endfor %}</select></label>
+          <label>Homework photos (optional if you add a note)
+            <input type="file" name="files" accept="image/jpeg,image/png" multiple></label>
+          <label>Note (what is he learning?)
+            <textarea name="notes" maxlength="500" placeholder="Two-digit addition with regrouping"></textarea></label>
+          <label>How many questions <input type="number" name="count" min="3" max="12" value="8"></label>
+          <button>Create draft set</button>
+        </form>
+        </details>
+        <details class="add-method" data-subjects="{{ kinds|join(' ') }}">
+          <summary>Write one yourself</summary>
         <form action="/parent/questions" method="post">
           <input type="hidden" name="csrf_token" value="{{ csrf }}">
-          <label>Subject
+          <label class="subject-field">Subject
             <select name="subject">{% for k in kinds %}<option value="{{ k }}">{{ k|capitalize }}</option>{% endfor %}</select></label>
           <label>Type
             <select name="qtype">{% for t, label in type_labels.items() %}<option value="{{ t }}">{{ label }}</option>{% endfor %}</select></label>
@@ -327,12 +340,25 @@
           <label>Explanation <input name="explanation" maxlength="600"></label>
           <button>Add question</button>
         </form>
+        </details>
       </article>
 
+      {% if needs_practice %}
+      <article class="card" data-subjects="{{ needs_practice|map(attribute='subject')|unique|join(' ') }}">
+        <h2>Needs practice</h2>
+        <p>Questions he missed recently. They come back in his rounds until he gets them right.</p>
+        {% for n in needs_practice %}
+          <p data-subjects="{{ n.subject }}"><span class="badge">{{ n.subject }}</span> {{ n.prompt }} <b>→</b> {{ n.answer_text }}
+             <small>(missed {{ n.misses }}×, right first time {{ n.right_first }}×)</small></p>
+        {% endfor %}
+      </article>
+      {% endif %}
+
       {% if passages %}
-      <article class="card">
+      <article class="card" data-subjects="{{ passages|map(attribute='subject')|unique|join(' ') }}">
         <h2>Passages</h2>
         {% for ps in passages %}
+          <div data-subjects="{{ ps.subject }}">
           <p><span class="badge {{ 'ok' if ps.status == 'approved' }}">{{ ps.status }}</span> <span class="badge">{{ ps.subject }}</span>
             <b>{{ ps.title }}</b> {% if ps.source_url %}<a href="{{ ps.source_url }}" target="_blank" rel="noopener">{{ ps.source_title or 'source' }}</a>{% endif %}</p>
           <div class="row">
@@ -343,28 +369,33 @@
             {% endif %}
             <form action="/parent/passages/{{ ps.id }}/delete" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger">Delete</button></form>
           </div>
+          </div>
         {% endfor %}
       </article>
       {% endif %}
 
-      <article class="card">
+      <article class="card" data-subjects="{{ kinds|join(' ') }}">
         <h2>Question bank</h2>
         {% for k in kinds %}
-          <h3>{{ k|capitalize }} ({{ counts[k] }} approved)</h3>
-          {% for d in bank if d.subject == k %}
-            <p><span class="badge {{ 'ok' if d.status == 'approved' }}">{{ d.status }}</span> <span class="badge">{{ d.type_label }}</span>
-              {{ d.prompt }} <b>→</b> {{ d.answer_text }}{% if d.flag %} <span class="error">{{ d.flag }}</span>{% endif %}</p>
-            <div class="row">
-              {% if d.status == 'approved' %}
-                <form action="/parent/questions/{{ d.id }}/retire" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Retire</button></form>
-              {% else %}
-                <form action="/parent/questions/{{ d.id }}/approve" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Bring back</button></form>
-              {% endif %}
-              <form action="/parent/questions/{{ d.id }}/delete" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger">Delete</button></form>
-            </div>
-          {% else %}
-            <p>No questions yet.</p>
-          {% endfor %}
+          <details class="bank-group" data-subjects="{{ k }}" data-open-for="{{ k }}">
+            <summary>{{ k|capitalize }} ({{ counts[k] }} approved)</summary>
+            {% for d in bank if d.subject == k %}
+              <div class="bank-item">
+                <p><span class="badge {{ 'ok' if d.status == 'approved' }}">{{ d.status }}</span> <span class="badge">{{ d.type_label }}</span>
+                  {{ d.prompt }} <b>→</b> {{ d.answer_text }}{% if d.flag %} <span class="error">{{ d.flag }}</span>{% endif %}</p>
+                <div class="row">
+                  {% if d.status == 'approved' %}
+                    <form action="/parent/questions/{{ d.id }}/retire" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Retire</button></form>
+                  {% else %}
+                    <form action="/parent/questions/{{ d.id }}/approve" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Bring back</button></form>
+                  {% endif %}
+                  <form action="/parent/questions/{{ d.id }}/delete" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger">Delete</button></form>
+                </div>
+              </div>
+            {% else %}
+              <p>No questions yet.</p>
+            {% endfor %}
+          </details>
         {% endfor %}
       </article>
     </section>

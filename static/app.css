@@ -39,3 +39,28 @@ th,td{text-align:left;padding:8px;border-bottom:1px solid #e2e8f0}
 .switch-row{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}
 hr{border:0;border-top:1px solid #e2e8f0;margin:14px 0}
 .passage-preview{white-space:pre-wrap;background:#f8fafc;border-radius:10px;padding:12px;margin:8px 0;max-height:260px;overflow:auto}
+
+/* Missions list and per-subject Questions view */
+.mission-row{display:grid;grid-template-columns:1fr auto;gap:8px 16px;align-items:center}
+.mission-row h3{margin:0}
+.mission-row h3 small{color:#64748b;font-weight:500}
+.mission-row .meta{margin:6px 0 0;display:flex;flex-wrap:wrap;gap:6px}
+.mission-actions{display:flex;align-items:center;gap:14px}
+.mission-edit{grid-column:1/-1}
+.mission-edit summary,.add-method summary,.bank-group summary{cursor:pointer;font-weight:700;color:#2563eb;padding:6px 0}
+.badge.warn{background:#fef3c7;color:#92400e}
+.day-pills{display:flex;flex-wrap:wrap;gap:8px;margin:4px 0 14px}
+.day-pill input{position:absolute;opacity:0}
+.day-pill span{display:inline-block;padding:8px 12px;border-radius:99px;border:2px solid #cbd5e1;font-weight:700;cursor:pointer}
+.day-pill input:checked+span{background:#2563eb;border-color:#2563eb;color:#fff}
+.day-pill input:focus-visible+span{outline:3px solid #fbbf24}
+.questions-bar{display:flex;flex-wrap:wrap;align-items:center;gap:12px 18px}
+.questions-bar h2{margin:0;flex:1}
+.pill{background:#e2e8f0;color:#172554;padding:8px 14px;border-radius:99px}
+.pill.active{background:#2563eb;color:#fff}
+.add-method{border-top:1px solid #e2e8f0;padding:6px 0}
+.add-method[open]{padding-bottom:12px}
+.bank-group{border-top:1px solid #e2e8f0}
+.bank-item{padding:4px 0 8px;border-bottom:1px dashed #e2e8f0}
+[hidden]{display:none!important}
+@media(max-width:700px){.mission-row{grid-template-columns:1fr}}
