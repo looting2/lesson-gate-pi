@@ -1727,3 +1727,18 @@ def test_steam_link_starts_on_the_desktop(monkeypatch, tmp_path):
     assert seen["cmd"] == ["steamlink"]
     assert seen["env"]["WAYLAND_DISPLAY"] == "wayland-0" and seen["env"]["DISPLAY"] == ":0"
     assert seen["env"]["XDG_RUNTIME_DIR"] == str(tmp_path)
+
+
+def test_helper_works_without_a_console(monkeypatch):
+    """Started with pythonw/pyw there is no stderr; requests must still be answered."""
+    import urllib.request
+    helper = load_helper("z" * 20)
+    monkeypatch.setattr(helper.sys, "stderr", None)
+    server = HTTPServer(("127.0.0.1", 0), helper.Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{server.server_address[1]}/ping", data=b"{}",
+                                     headers={"Authorization": "Bearer " + "z" * 20}, method="POST")
+        assert json.load(urllib.request.urlopen(req, timeout=5))["message"] == "ok"
+    finally:
+        server.shutdown()

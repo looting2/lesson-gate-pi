@@ -89,7 +89,8 @@ class Handler(BaseHTTPRequestHandler):
         self._reply(200, "started")
 
     def log_message(self, fmt, *args):
-        sys.stderr.write("helper: " + fmt % args + "\n")
+        if sys.stderr:  # None when started windowless with pythonw/pyw
+            sys.stderr.write("helper: " + fmt % args + "\n")
 
 
 if __name__ == "__main__":
