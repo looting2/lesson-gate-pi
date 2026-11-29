@@ -1846,3 +1846,37 @@ def test_time_up_still_says_time_is_up(parent, clock):
         if reply["action"] == "stop":
             break
     assert reply["say"] == "Time is up. Great job today!"
+
+
+# ---- progress feedback for Claude jobs ----------------------------------------
+HTML = {"Accept": "text/html,application/xhtml+xml"}
+
+
+def test_claude_finished_message_and_scroll(parent, fake_claude):
+    r = upload(parent, files=[("files", ("hw.png", PNG, "image/png"))])
+    assert r.status_code == 303
+    page = parent.get("/parent").text
+    assert "Claude finished: 3 new math questions ready for review below." in page
+    assert 'data-scroll-review="1"' in page
+    assert 'data-scroll-review="1"' not in parent.get("/parent").text  # only once
+
+
+def test_browser_form_errors_come_back_as_a_red_message(parent, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    monkeypatch.setattr(lesson_app, "call_claude_batch", lambda *a: (_ for _ in ()).throw(RuntimeError("x")))
+    data = {"csrf_token": csrf(parent), "subject": "math", "notes": "x", "count": "5"}
+    r = parent.post("/ai/homework", data=data, headers=HTML)
+    assert r.status_code == 303 and r.headers["location"] == "/parent"
+    assert "Claude could not produce a question set" in parent.get("/parent").text
+    assert parent.post("/ai/homework", data=data).status_code == 502  # scripts still get the error code
+
+
+def test_form_errors_for_logged_out_visitors_are_unchanged(client):
+    assert client.post("/parent/settings", data={}, headers=HTML).status_code == 403
+
+
+def test_claude_forms_are_marked_for_the_working_indicator(parent):
+    page = parent.get("/parent").text
+    for action in ("/ai/homework", "/parent/passages/sourced", "/parent/passages/own-text", "/parent/spelling-list"):
+        assert f'class="claude-form"' in page.split(f'action="{action}"')[0][-120:]
+    assert 'data-drafts="0"' in page

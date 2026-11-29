@@ -369,6 +369,21 @@ def asset_version() -> str:
 templates.env.globals["v"] = asset_version()
 
 
+from fastapi.exception_handlers import http_exception_handler  # noqa: E402
+from starlette.exceptions import HTTPException as StarletteHTTPException  # noqa: E402
+
+
+@app.exception_handler(StarletteHTTPException)
+async def friendly_form_errors(request: Request, exc: StarletteHTTPException):
+    """A parent's browser form that fails gets the dashboard back with a red message instead of a raw
+    error page. Scripts and tests (which don't ask for HTML) still get the normal JSON error."""
+    browser_form = request.method == "POST" and "text/html" in request.headers.get("accept", "")
+    if browser_form and is_parent(request):
+        request.session["flash_error"] = str(exc.detail)
+        return RedirectResponse("/parent", status_code=303)
+    return await http_exception_handler(request, exc)
+
+
 def is_parent(request: Request) -> bool:
     return bool(request.session.get("parent"))
 
@@ -1244,6 +1259,8 @@ def parent(request: Request):
             "flash": request.session.pop("flash", ""),
             "new_token": request.session.pop("new_token", ""),
             "pc_test": request.session.pop("pc_test", None),
+            "flash_error": request.session.pop("flash_error", ""),
+            "scroll_review": request.session.pop("scroll_review", False),
             "default_credentials": using_default_credentials(),
             "ai_enabled": bool(anthropic_key()),
             "claude": claude_settings_summary(c),
@@ -1271,6 +1288,12 @@ def login(request: Request, password: str = Form(""), pin: str = Form("")):
 def logout(request: Request):
     request.session.clear()
     return RedirectResponse("/", 303)
+
+
+def claude_finished(request: Request, message: str) -> None:
+    """Tell the parent a Claude job is done, and bring the new draft set into view on the next page."""
+    request.session["flash"] = message
+    request.session["scroll_review"] = True
 
 
 def back(tab: str) -> RedirectResponse:
@@ -1692,6 +1715,7 @@ def call_claude_batch(subject: str, notes: str, images: list, count: int) -> lis
 
 @app.post("/ai/homework", dependencies=[Depends(parent_post)])
 async def ai_homework(
+    request: Request,
     subject: str = Form(...),
     notes: str = Form(""),
     count: int = Form(8),
@@ -1730,6 +1754,8 @@ async def ai_homework(
         if not saved:
             raise HTTPException(502, "Claude's questions did not pass validation. Try again.")
         log(c, f"Claude drafted {saved} {subject} questions for review")
+    claude_finished(request, f"Claude finished: {saved} new {subject} question{'' if saved == 1 else 's'} "
+                             "ready for review below.")
     return back("questions")
 
 
@@ -1890,7 +1916,8 @@ def call_claude_spelling(words: list) -> dict:
 
 
 @app.post("/parent/spelling-list", dependencies=[Depends(parent_post)])
-def import_spelling_list(words: str = Form(...), use_claude: str = Form(""), retire_old: str = Form("")):
+def import_spelling_list(request: Request, words: str = Form(...), use_claude: str = Form(""),
+                         retire_old: str = Form("")):
     try:
         entries = parse_spelling_list(words)
     except ValueError as error:
@@ -1906,6 +1933,7 @@ def import_spelling_list(words: str = Form(...), use_claude: str = Form(""), ret
                                              "answer": word}, "approved", source="spelling-list", list_tag=tag)
             reopen_mission(c, "spelling")
             log(c, f"Spelling list added ({len(entries)} words)")
+        request.session["flash"] = f"Spelling list added: {len(entries)} words are ready for him."
         return back("questions")
 
     require_claude()
@@ -1932,6 +1960,7 @@ def import_spelling_list(words: str = Form(...), use_claude: str = Form(""), ret
         if retire_old:
             set_setting(c, f"batch_{batch_id}_retire_lists", "1")
         log(c, f"Claude drafted spelling practice for {len(entries)} words")
+    claude_finished(request, f"Claude finished: spelling practice for {len(entries)} words is ready for review below.")
     return back("questions")
 
 
@@ -2018,8 +2047,8 @@ def call_claude_passage_questions(subject: str, title: str, text: str, count: in
 
 
 @app.post("/parent/passages/own-text", dependencies=[Depends(parent_post)])
-def passage_from_own_text(subject: str = Form(...), title: str = Form(""), text: str = Form(...),
-                          count: int = Form(4)):
+def passage_from_own_text(request: Request, subject: str = Form(...), title: str = Form(""),
+                          text: str = Form(...), count: int = Form(4)):
     text = (text or "").strip()[:6000]
     if subject not in PASSAGE_KINDS or not 3 <= count <= 8:
         raise HTTPException(400, "Choose reading or science and 3 to 8 questions")
@@ -2038,6 +2067,8 @@ def passage_from_own_text(subject: str = Form(...), title: str = Form(""), text:
             log(c, f"Claude drafted {saved} questions for your {subject} passage ({dropped} dropped by checks)")
     except ValueError as error:
         raise HTTPException(502, f"Claude's questions did not pass the checks ({error}). Try again.")
+    claude_finished(request, f"Claude finished: {saved} questions for your passage are ready for review below"
+                             + (f" ({dropped} dropped by the checks)." if dropped else "."))
     return back("questions")
 
 
@@ -2194,8 +2225,8 @@ def create_sourced_passage(subject: str, mode: str, topic: str, count: int) -> s
 
 
 @app.post("/parent/passages/sourced", dependencies=[Depends(parent_post)])
-def passage_from_sources(subject: str = Form(...), mode: str = Form("in_my_words"), topic: str = Form(""),
-                         count: int = Form(4)):
+def passage_from_sources(request: Request, subject: str = Form(...), mode: str = Form("in_my_words"),
+                         topic: str = Form(""), count: int = Form(4)):
     topic = clean(topic, 200)
     if subject not in PASSAGE_KINDS or mode not in ("public_domain", "in_my_words") or not 3 <= count <= 8:
         raise HTTPException(400, "Choose reading or science, a source type, and 3 to 8 questions")
@@ -2203,9 +2234,10 @@ def passage_from_sources(subject: str = Form(...), mode: str = Form("in_my_words
         raise HTTPException(400, "Describe the topic")
     require_claude()
     try:
-        create_sourced_passage(subject, mode, topic, count)
+        summary = create_sourced_passage(subject, mode, topic, count)
     except ValueError as error:
         raise HTTPException(502, str(error))
+    claude_finished(request, "Claude finished. " + summary + " It's ready for review below.")
     return back("questions")
 
 

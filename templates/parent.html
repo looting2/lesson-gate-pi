@@ -6,7 +6,7 @@
   <title>Parent Dashboard</title>
   <link rel="stylesheet" href="/static/app.css?v={{ v }}">
 </head>
-<body>
+<body{% if scroll_review %} data-scroll-review="1"{% endif %}>
 {% macro switch(action, on, label, token) %}
 <form action="{{ action }}" method="post" class="inline">
   <input type="hidden" name="csrf_token" value="{{ token }}">
@@ -21,6 +21,7 @@
     <p class="notice">The default parent password or PIN is still in use. Change PARENT_PASSWORD and PARENT_PIN in .env and restart the service.</p>
   {% endif %}
   {% if flash %}<p class="notice flash" role="status">{{ flash }}</p>{% endif %}
+  {% if flash_error %}<p class="notice flash-error" role="alert">{{ flash_error }}</p>{% endif %}
   <nav class="tabs">
     <button data-tab="today">Today</button>
     <button data-tab="missions" class="secondary">Missions</button>
@@ -266,7 +267,7 @@
       </div>
 
       {% for k in kinds %}
-        <article class="card manager" data-subjects="{{ k }}" data-manager="{{ k }}">
+        <article class="card manager" data-subjects="{{ k }}" data-manager="{{ k }}" data-drafts="{{ draft_counts[k] }}" data-suggestions="{{ suggestions[k]|length }}">
           <div class="manager-head">
             <h2>Claude manager</h2>
             <small>Claude spend this month: <b class="spend">${{ '%.2f'|format(claude_spend) }}</b>{% if claude_cap %} of ${{ '%.2f'|format(claude_cap) }}{% endif %}</small>
@@ -297,7 +298,6 @@
             <textarea rows="2" maxlength="2000" placeholder="Ask the {{ k }} manager…"></textarea>
             <div class="row">
               <button type="submit">Send</button>
-              <button type="button" class="secondary show-drafts" hidden>Show new drafts</button>
             </div>
           </form>
           <form action="/parent/manager/{{ k }}/new" method="post" class="inline new-chat">
@@ -344,7 +344,7 @@
           <summary>This week's spelling words</summary>
         <p>Paste the list from school, one word per line (or separated by commas). You can add your own clue as <code>word: clue</code>.</p>
         {% if not speech_available %}<p class="error">"Hear the word" needs espeak-ng on the Pi (sudo apt install espeak-ng). Without it, words with no clue can't be heard.</p>{% endif %}
-        <form action="/parent/spelling-list" method="post">
+        <form class="claude-form" data-claude-if="use_claude" action="/parent/spelling-list" method="post">
           <input type="hidden" name="csrf_token" value="{{ csrf }}">
           <label>Words <textarea name="words" rows="6" required placeholder="because&#10;friend&#10;school"></textarea></label>
           <label><input type="checkbox" name="use_claude" value="1" {{ 'checked' if ai_enabled }}> Use Claude to write a clue sentence for each word and some typing practice (you review it first)</label>
@@ -355,7 +355,7 @@
         <details class="add-method" data-subjects="reading science" data-open-for="reading science">
           <summary>Passage from approved sites</summary>
         <p>Claude searches only the sites listed below, reads the pages, and drafts a passage with questions. Lesson Gate checks every answer against the passage and every fact against the page it came from. You review it before he sees it.</p>
-        <form action="/parent/passages/sourced" method="post">
+        <form class="claude-form" action="/parent/passages/sourced" method="post">
           <input type="hidden" name="csrf_token" value="{{ csrf }}">
           <label class="subject-field">Subject <select name="subject"><option value="reading">Reading</option><option value="science">Science</option></select></label>
           <label>Type of passage (reading only; science always uses facts in Claude's words)
@@ -381,7 +381,7 @@
         <details class="add-method" data-subjects="reading science">
           <summary>Passage from your own text</summary>
         <p>Paste a passage from one of his books. Claude writes questions only, and every answer must be backed by a quote from your text.</p>
-        <form action="/parent/passages/own-text" method="post">
+        <form class="claude-form" action="/parent/passages/own-text" method="post">
           <input type="hidden" name="csrf_token" value="{{ csrf }}">
           <label class="subject-field">Subject <select name="subject"><option value="reading">Reading</option><option value="science">Science</option></select></label>
           <label>Title <input name="title" maxlength="120"></label>
@@ -394,7 +394,7 @@
           <summary>From homework photos, with Claude</summary>
           <p>Upload up to 5 photos or screenshots of homework (JPG or PNG). Claude writes <b>new</b> 3rd-grade questions on the same skills as a draft set for you to review. The photos are sent to Anthropic for this request and are not saved on the Pi.</p>
           {% if not ai_enabled %}<p class="error">No Claude API key yet: add one in Settings > Claude.</p>{% endif %}
-        <form action="/ai/homework" method="post" enctype="multipart/form-data">
+        <form class="claude-form" action="/ai/homework" method="post" enctype="multipart/form-data">
           <input type="hidden" name="csrf_token" value="{{ csrf }}">
           <label class="subject-field">Subject
             <select name="subject">{% for k in kinds %}<option value="{{ k }}">{{ k|capitalize }}</option>{% endfor %}</select></label>

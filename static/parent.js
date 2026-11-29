@@ -37,6 +37,7 @@
 
   function open(target) {
     let [id, subject] = target.split('/');
+    remember('lg-tab', id);
     if (!document.getElementById(id)) id = 'today';
     tabs.forEach((t) => { t.hidden = t.id !== id; });
     const navId = id === 'questions' ? 'missions' : id;  // Questions lives under Missions
@@ -92,8 +93,15 @@
         if (data.activity && data.activity.length) add('activity', data.activity.join(' · '));
         add('assistant', data.reply);
         panel.querySelectorAll('.spend').forEach((s) => { s.textContent = '$' + Number(data.spend).toFixed(2); });
-        if (data.activity && data.activity.some((a) => /Drafted [1-9]|Suggested retiring [1-9]|passage/.test(a))) {
-          panel.querySelector('.show-drafts').hidden = false;
+        const newDrafts = Number(data.drafts || 0) - Number(panel.dataset.drafts || 0);
+        const newSuggestions = Number(data.suggestions || 0) - Number(panel.dataset.suggestions || 0);
+        if (newDrafts > 0 || newSuggestions > 0) {
+          const parts = [];
+          if (newDrafts > 0) parts.push(newDrafts + ' new question' + (newDrafts === 1 ? '' : 's') + ' to review');
+          if (newSuggestions > 0) parts.push('a suggestion to look at');
+          add('done', '✓ Claude finished: ' + parts.join(' and ') + '. Showing them now…');
+          remember('lg-scroll-review', newDrafts > 0 ? '1' : '');
+          setTimeout(() => location.reload(), 1500);
         }
       } catch (e) {
         waiting.remove();
@@ -106,7 +114,6 @@
     box.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); ask(box.value); } });
     panel.querySelectorAll('[data-ask]').forEach((b) => b.addEventListener('click', () => ask(b.dataset.ask)));
     panel.querySelectorAll('[data-fill]').forEach((b) => b.addEventListener('click', () => { box.value = b.dataset.fill; box.focus(); }));
-    panel.querySelector('.show-drafts').addEventListener('click', () => location.reload());
   });
 
   // Screenshot of the Pi's monitor, fetched fresh each time and never stored on the Pi.
@@ -153,7 +160,33 @@
   const testResult = document.getElementById('pc-test-result');
   if (testResult) testResult.scrollIntoView({block: 'center'});
 
+  // Claude forms can take up to a minute: show that Claude is working, with a timer.
+  document.querySelectorAll('.claude-form').forEach((form) => form.addEventListener('submit', () => {
+    const optional = form.dataset.claudeIf;
+    if (optional && !form.querySelector(`[name="${optional}"]`).checked) return;  // e.g. spelling without Claude
+    const button = form.querySelector('button:not([type="button"])');
+    const started = Date.now();
+    button.disabled = true;
+    const tick = () => { button.textContent = 'Claude is working… ' + Math.round((Date.now() - started) / 1000) + 's'; };
+    tick();
+    setInterval(tick, 1000);
+    const note = document.createElement('p');
+    note.className = 'hintline';
+    note.textContent = 'This can take up to a minute. The page will update by itself when Claude is done.';
+    button.after(note);
+  }));
+
   const printButton = document.getElementById('print-report');
   if (printButton) printButton.addEventListener('click', () => window.print());
-  open(location.hash.slice(1) || 'today');
+  open(location.hash.slice(1) || recall('lg-tab') || 'today');
+
+  // After Claude finishes (form or chat), scroll to the newest draft set and highlight it.
+  if (document.body.dataset.scrollReview || recall('lg-scroll-review') === '1') {
+    remember('lg-scroll-review', '');
+    const review = [...document.querySelectorAll('.review-card')].find((card) => !card.hidden);
+    if (review) {
+      review.classList.add('fresh');
+      review.scrollIntoView({block: 'start', behavior: 'smooth'});
+    }
+  }
 })();
