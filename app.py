@@ -342,6 +342,20 @@ app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
 templates = Jinja2Templates(directory=ROOT / "templates")
 
 
+def asset_version() -> str:
+    """A short fingerprint of the static files, added to their URLs (?v=...) so the kiosk browser
+    fetches fresh CSS and JavaScript after every update instead of reusing stale cached copies."""
+    digest = hashlib.sha256()
+    for path in sorted((ROOT / "static").rglob("*")):
+        if path.is_file():
+            digest.update(path.name.encode())
+            digest.update(path.read_bytes())
+    return digest.hexdigest()[:10]
+
+
+templates.env.globals["v"] = asset_version()
+
+
 def is_parent(request: Request) -> bool:
     return bool(request.session.get("parent"))
 

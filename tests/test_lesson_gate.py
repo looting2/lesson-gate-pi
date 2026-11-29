@@ -1306,3 +1306,10 @@ def test_response_json_skips_thinking_blocks():
     assert lesson_app.response_json(msg) == {"a": 1}
     with pytest.raises(ValueError):
         lesson_app.response_json(NS(stop_reason="refusal", content=[]))
+
+
+def test_static_urls_carry_a_version(client):
+    html = client.get("/").text
+    v = lesson_app.templates.env.globals["v"]
+    assert f"/static/child.js?v={v}" in html and f"/static/child.css?v={v}" in html
+    assert client.get(f"/static/child.js?v={v}").status_code == 200
