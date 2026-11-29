@@ -1110,6 +1110,43 @@ def close_kiosk_browser() -> None:
         pass
 
 
+def guard_active(c) -> bool:
+    return now_ts() - int(get_setting(c, "guard_seen", "0") or 0) < 60
+
+
+def steamlink_log() -> Path:
+    return data_dir() / "steamlink.log"
+
+
+@app.get("/kiosk/launch")
+def kiosk_launch_request(request: Request):
+    """Polled every second by the guard: hands over a pending 'start Steam Link' request, once. Pi only."""
+    if not is_local(request):
+        raise HTTPException(403)
+    with database() as c:
+        raw = get_setting(c, "steamlink_launch")
+        if not raw:
+            return {}
+        set_setting(c, "steamlink_launch", "")
+    pending = json.loads(raw)
+    if now_ts() - float(pending.get("ts", 0)) > 60:
+        return {}  # stale: the child has moved on
+    return {"launch": True, "autostart": bool(pending.get("autostart")), "delay": int(pending.get("delay", 6))}
+
+
+@app.get("/parent/steamlink-log", response_class=Response)
+def parent_steamlink_log(request: Request):
+    """The last lines Steam Link printed, to see why it closed."""
+    if not is_parent(request):
+        raise HTTPException(403)
+    try:
+        lines = steamlink_log().read_text(errors="replace").splitlines()[-80:]
+    except OSError:
+        lines = ["No Steam Link log yet. It is written when Steam Link is started for a game."]
+    return Response("\n".join(lines) + "\n", media_type="text/plain; charset=utf-8",
+                    headers={"Cache-Control": "no-store"})
+
+
 def steamlink_running() -> bool:
     return bool(_steamlink_process and _steamlink_process.poll() is None)
 
@@ -1185,10 +1222,13 @@ def play(game_id: int):
         if not gaming_pc()["enabled"]:
             return {"message": "Safe test mode. A parent can turn on game launching in the settings file."}
         notify_gaming_pc(game["app_id"])
-        if open_steam_link():
-            enabled, delay = steamlink_autostart()
-            if enabled:
-                schedule_start_playing(delay)
+        enabled, delay = steamlink_autostart()
+        if guard_active(c):
+            # Steam Link needs the desktop session's environment, so the guard (which runs inside the
+            # desktop) starts it and presses Start Playing; it checks for this request every second.
+            set_setting(c, "steamlink_launch", json.dumps({"ts": now_ts(), "autostart": enabled, "delay": delay}))
+        elif open_steam_link() and enabled:  # fallback when the guard isn't running
+            schedule_start_playing(delay)
         start_session(c, "games", game["name"], game["pause_key"] or "")
         log(c, f"Game started: {game['name']}")
     close_kiosk_browser()  # Steam Link must be the only window; the kiosk returns when the game ends

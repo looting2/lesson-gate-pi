@@ -243,7 +243,8 @@
           <button class="secondary">Save delay</button>
         </form>
         {% if pc.autostart and not pc.wtype_installed %}<p class="error">Auto-start needs wtype on the Pi: sudo apt install -y wtype</p>{% endif %}
-        <p><small>Steam Link command on the Pi: <code>{{ pc.steamlink_command }}</code> (set in .env for safety).</small></p>
+        <p><small>Steam Link command on the Pi: <code>{{ pc.steamlink_command }}</code> (set in .env for safety).
+          <a href="/parent/steamlink-log" target="_blank" rel="noopener">View Steam Link log</a></small></p>
       </article>
       <article class="card">
         <h2>Allowed games</h2>

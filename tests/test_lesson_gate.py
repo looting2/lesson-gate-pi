@@ -2294,3 +2294,62 @@ def test_claude_picture_questions_checked(parent, monkeypatch):
     assert sorted(prompts) == ["Show 7:05", "What time is it?"]  # the mismatched array was dropped
     page = parent.get("/parent").text
     assert "visual.svg" in page and "3.MD.A.1" in page
+
+
+# ---- Steam Link is started from the desktop session by the guard ------------------
+def test_game_asks_the_guard_to_start_steam_link(parent, clock, steam, monkeypatch):
+    add_game(parent)
+    complete_all(parent)
+    beat(parent, clock)  # the guard is running
+    assert parent.post("/play/1").status_code == 200
+    assert steam == [("pc", "440")]  # the service did NOT start Steam Link itself
+    request = parent.get("/kiosk/launch").json()
+    assert request == {"launch": True, "autostart": True, "delay": 6}
+    assert parent.get("/kiosk/launch").json() == {}  # handed over once
+
+
+def test_stale_launch_request_is_ignored(parent, clock, steam):
+    add_game(parent)
+    complete_all(parent)
+    beat(parent, clock)
+    parent.post("/play/1")
+    clock.t += 120
+    assert parent.get("/kiosk/launch").json() == {}
+
+
+def test_without_the_guard_the_service_starts_steam_link(parent, steam):
+    add_game(parent)
+    complete_all(parent)
+    parent.post("/play/1")
+    assert steam == [("pc", "440"), ("link",)]
+
+
+def test_launch_requests_only_from_the_pi(client):
+    assert client.get("/kiosk/launch").status_code == 403
+
+
+def test_steam_link_log_for_parents(parent, client, data_dir):
+    assert "No Steam Link log yet" in parent.get("/parent/steamlink-log").text
+    (data_dir / "steamlink.log").write_text("line 1\nERROR: could not open display\n")
+    assert "could not open display" in parent.get("/parent/steamlink-log").text
+    parent.post("/logout", data={"sign_out": "1"})
+    assert parent.get("/parent/steamlink-log").status_code == 403
+
+
+def test_guard_launches_steam_link_with_a_log(tmp_path, monkeypatch):
+    import importlib.util as iu
+    spec = iu.spec_from_file_location("guard2", "scripts/reward_guard.py")
+    guard = iu.module_from_spec(spec)
+    spec.loader.exec_module(guard)
+    started, pressed = [], []
+    monkeypatch.setattr(guard, "STEAMLINK_LOG", tmp_path / "steamlink.log")
+    monkeypatch.setattr(guard, "running", lambda name: bool(started))
+    monkeypatch.setattr(guard.subprocess, "Popen", lambda cmd, **k: started.append((cmd, k["stdout"].name)))
+    monkeypatch.setattr(guard.subprocess, "run", lambda cmd, **k: pressed.append(cmd))
+    monkeypatch.setattr(guard.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr(guard.threading, "Thread", lambda target, args, daemon: NS(start=lambda: target(0)))
+    guard.launch_steamlink({"launch": True, "autostart": True, "delay": 0})
+    assert started[0][0] == guard.STEAMLINK_COMMAND and started[0][1].endswith("steamlink.log")
+    assert pressed == [["wtype", "-k", "Return"]]
+    guard.launch_steamlink({"launch": True})  # already running: not started twice
+    assert len(started) == 1
