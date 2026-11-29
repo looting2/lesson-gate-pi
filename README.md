@@ -85,7 +85,7 @@ Parent > Games holds the allowed list: add a game by name plus its Steam App ID 
 
 Starting a game needs two pieces:
 1. **On the gaming PC** (Steam signed in and Steam Remote Play enabled): run `scripts/steam_host_helper.py` inside the logged-in desktop session, e.g. a Startup shortcut. Set `STEAM_HOST_TOKEN` to a long random value first.
-2. **On the Pi**: install Steam Link, then in `.env` set `STEAM_HOST_URL` (for example `http://PC-IP:8765`), the same `STEAM_HOST_TOKEN`, `STEAMLINK_COMMAND` if the command is not `steamlink`, and `ALLOW_STEAM_LAUNCH=true`. Restart the service.
+2. **On the Pi**: install Steam Link. In Parent > Games > Gaming PC enter the PC address (for example `http://PC-IP:8765`), click **Generate a new token** and copy it to the PC's `STEAM_HOST_TOKEN`, then **Test connection** and switch **Game launching** on. The token is stored on the Pi and never shown again in full. Only the Steam Link command stays in `.env` (`STEAMLINK_COMMAND`, if it is not `steamlink`), because it is a program the Pi runs. Older `.env` values (`STEAM_HOST_URL`, `STEAM_HOST_TOKEN`, `ALLOW_STEAM_LAUNCH`) still work as a fallback until you save settings in the dashboard.
 
 Choosing a game asks the PC helper to start that App ID, then opens Steam Link on the Pi. Only digits are ever sent; the token stays on the server.
 

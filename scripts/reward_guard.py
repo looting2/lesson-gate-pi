@@ -64,9 +64,11 @@ def stop(reply: dict) -> None:
 
 
 def main() -> None:
+    global STEAMLINK
     while True:
         try:
             reply = heartbeat(running(STEAMLINK))
+            STEAMLINK = reply.get("steamlink_process") or STEAMLINK  # Lesson Gate knows the configured command
             if reply.get("action") == "warn":
                 say("Five minutes left.")
             elif reply.get("action") == "stop":

@@ -20,6 +20,7 @@
   {% if default_credentials %}
     <p class="notice">The default parent password or PIN is still in use. Change PARENT_PASSWORD and PARENT_PIN in .env and restart the service.</p>
   {% endif %}
+  {% if flash %}<p class="notice flash" role="status">{{ flash }}</p>{% endif %}
   <nav class="tabs">
     <button data-tab="today">Today</button>
     <button data-tab="missions" class="secondary">Missions</button>
@@ -171,10 +172,37 @@
 
     <section class="tab stack" id="games" hidden>
       <article class="card">
+        <div class="switch-row">
+          <h2>Gaming PC</h2>
+          {{ switch('/parent/gaming-pc/toggle', pc.enabled, 'Game launching on' if pc.enabled else 'Game launching off (safe test mode)', csrf) }}
+        </div>
+        <p>The PC that runs Steam. Run <code>scripts/steam_host_helper.py</code> on it with the same token, and keep it on your home network.</p>
+        <p>Status: {% if pc.configured %}<span class="badge ok">address and token saved</span>{% else %}<span class="badge warn">not set up</span>{% endif %}
+          {% if not pc.steamlink_installed %}<span class="badge warn">Steam Link not found on the Pi</span>{% endif %}</p>
+        {% if new_token %}
+          <div class="suggestion">
+            <p><b>New token</b> (shown only once). On the gaming PC, set <code>STEAM_HOST_TOKEN</code> to:</p>
+            <p><code class="token">{{ new_token }}</code></p>
+          </div>
+        {% endif %}
+        <form action="/parent/gaming-pc" method="post">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          <label>PC address <input name="url" value="{{ pc.url }}" maxlength="300" placeholder="http://192.168.1.50:8765"></label>
+          <label>Token {% if pc.has_token %}(saved {{ pc.token_hint }}; leave blank to keep it){% endif %}
+            <input type="password" name="token" autocomplete="off" maxlength="200"></label>
+          <div class="row">
+            <button>Save</button>
+          </div>
+        </form>
+        <div class="row" style="margin-top:10px">
+          <form action="/parent/gaming-pc/test" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Test connection</button></form>
+          <form action="/parent/gaming-pc/new-token" method="post" onsubmit="return confirm('Make a new token? The PC will need the new one.')"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Generate a new token</button></form>
+        </div>
+        <p><small>Steam Link command on the Pi: <code>{{ pc.steamlink_command }}</code> (set in .env for safety).</small></p>
+      </article>
+      <article class="card">
         <h2>Allowed games</h2>
-        <p>Only enabled games appear for your child, and only after the missions are done.
-           Game launching is {{ 'ON' if steam_enabled else 'in safe test mode' }};
-           gaming PC {{ 'configured' if steam_configured else 'not configured' }} (see .env: ALLOW_STEAM_LAUNCH, STEAM_HOST_URL, STEAM_HOST_TOKEN).</p>
+        <p>Only enabled games appear for your child, and only after the missions are done.</p>
         <form action="/parent/games" method="post" class="row">
           <input type="hidden" name="csrf_token" value="{{ csrf }}">
           <label>Game name <input name="name" maxlength="60" required></label>

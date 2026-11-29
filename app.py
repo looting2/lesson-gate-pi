@@ -499,17 +499,43 @@ def require_reward_access(c, service: str) -> None:
         raise HTTPException(403, "Time's up for today")
 
 
+def steamlink_process_name() -> str:
+    command = shlex.split(os.getenv("STEAMLINK_COMMAND", "steamlink")) or ["steamlink"]
+    return os.path.basename(command[0])[:15]
+
+
+def gaming_pc() -> dict:
+    """Gaming-PC settings from the parent dashboard, falling back to the older .env values."""
+    with database() as c:
+        url = get_setting(c, "steam_host_url") or os.getenv("STEAM_HOST_URL", "")
+        token = get_setting(c, "steam_host_token") or os.getenv("STEAM_HOST_TOKEN", "")
+        flag = get_setting(c, "steam_launch_enabled")
+    enabled = flag == "1" if flag in ("0", "1") else os.getenv("ALLOW_STEAM_LAUNCH", "false").lower() == "true"
+    return {"url": url.rstrip("/"), "token": token, "enabled": enabled}
+
+
+def call_gaming_pc(path: str, body: dict, timeout: float) -> dict:
+    """POST to the helper on the gaming PC. The token is sent in a header and never leaves the server."""
+    pc = gaming_pc()
+    if not valid_url(pc["url"]) or not pc["token"]:
+        raise ValueError("The gaming PC address or token is not set")
+    request = urllib.request.Request(
+        pc["url"] + path, data=json.dumps(body).encode(), method="POST",
+        headers={"Content-Type": "application/json", "Authorization": "Bearer " + pc["token"]})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        try:
+            return json.load(response)
+        except ValueError:
+            return {}
+
+
 def pause_game_on_pc(key: str) -> None:
     """Ask the gaming-PC helper to press the game's pause key. Best effort."""
-    base = os.getenv("STEAM_HOST_URL", "").rstrip("/")
-    if key not in PAUSE_KEYS or not key or not valid_url(base):
+    if key not in PAUSE_KEYS or not key:
         return
-    request = urllib.request.Request(
-        base + "/pause", data=json.dumps({"key": key}).encode(), method="POST",
-        headers={"Content-Type": "application/json", "Authorization": "Bearer " + os.getenv("STEAM_HOST_TOKEN", "")})
     try:
-        urllib.request.urlopen(request, timeout=5).close()
-    except (urllib.error.URLError, OSError):
+        call_gaming_pc("/pause", {"key": key}, 5)
+    except (ValueError, urllib.error.URLError, OSError):
         pass
 
 
@@ -526,7 +552,7 @@ async def kiosk_heartbeat(request: Request):
     pause_key = ""
     with database() as c:
         set_setting(c, "guard_seen", str(int(now_ts())))
-        reply = {"active": False, "action": "none"}
+        reply = {"active": False, "action": "none", "steamlink_process": steamlink_process_name()}
         session = open_session(c)
         if session and session["service"] == "games" and not steam_running \
                 and now_ts() - session["started_ts"] > STEAM_START_GRACE:
@@ -966,18 +992,11 @@ _steamlink_process = None
 
 
 def notify_gaming_pc(app_id: str) -> None:
-    """Ask the helper on the gaming PC to start one Steam game. Token stays server-side."""
-    base = os.getenv("STEAM_HOST_URL", "").rstrip("/")
-    if not valid_url(base):
-        raise HTTPException(500, "The gaming PC address needs a parent's attention.")
-    request = urllib.request.Request(
-        base + "/launch",
-        data=json.dumps({"app_id": app_id}).encode(),
-        headers={"Content-Type": "application/json", "Authorization": "Bearer " + os.getenv("STEAM_HOST_TOKEN", "")},
-        method="POST",
-    )
+    """Ask the helper on the gaming PC to start one Steam game."""
     try:
-        urllib.request.urlopen(request, timeout=8).close()
+        call_gaming_pc("/launch", {"app_id": app_id}, 8)
+    except ValueError:
+        raise HTTPException(500, "The gaming PC needs a parent's attention.")
     except (urllib.error.URLError, OSError):
         raise HTTPException(502, "Could not reach the gaming PC. Is it on, and do the address and token match?")
 
@@ -1007,7 +1026,7 @@ def play(game_id: int):
         game = c.execute("select * from games where id=? and enabled=1", (game_id,)).fetchone()
         if not game:
             raise HTTPException(404, "That game is not available.")
-        if os.getenv("ALLOW_STEAM_LAUNCH", "false").lower() != "true":
+        if not gaming_pc()["enabled"]:
             return {"message": "Safe test mode. A parent can turn on game launching in the settings file."}
         notify_gaming_pc(game["app_id"])
         open_steam_link()
@@ -1156,8 +1175,9 @@ def parent(request: Request):
             "websites": [dict(r) for r in c.execute("select * from websites order by sort_order, id")],
             "games_on": service_on(c, "games"),
             "youtube_on": service_on(c, "youtube"),
-            "steam_enabled": os.getenv("ALLOW_STEAM_LAUNCH", "false").lower() == "true",
-            "steam_configured": valid_url(os.getenv("STEAM_HOST_URL", "")) and bool(os.getenv("STEAM_HOST_TOKEN")),
+            "pc": gaming_pc_summary(),
+            "flash": request.session.pop("flash", ""),
+            "new_token": request.session.pop("new_token", ""),
             "default_credentials": using_default_credentials(),
             "ai_enabled": bool(os.getenv("ANTHROPIC_API_KEY")),
         }
@@ -2420,3 +2440,75 @@ def suggestion_action(suggestion_id: int, action: str):
         c.execute("update manager_suggestions set status=? where id=?",
                   ("applied" if action == "apply" else "dismissed", suggestion_id))
     return back("questions")
+
+
+# --------------------------------------------------------------------------
+# Gaming PC settings (Games tab). The token is stored on the Pi and never shown back in full.
+# The Steam Link command stays in .env: it is a program the Pi runs, so it is not editable from the web.
+# --------------------------------------------------------------------------
+def gaming_pc_summary() -> dict:
+    pc = gaming_pc()
+    return {
+        "url": pc["url"],
+        "enabled": pc["enabled"],
+        "has_token": bool(pc["token"]),
+        "token_hint": ("…" + pc["token"][-4:]) if len(pc["token"]) >= 12 else ("set" if pc["token"] else ""),
+        "configured": valid_url(pc["url"]) and bool(pc["token"]),
+        "steamlink_command": os.getenv("STEAMLINK_COMMAND", "steamlink"),
+        "steamlink_installed": bool(shutil.which((shlex.split(os.getenv("STEAMLINK_COMMAND", "steamlink"))
+                                                  or ["steamlink"])[0])),
+    }
+
+
+@app.post("/parent/gaming-pc", dependencies=[Depends(parent_post)])
+def save_gaming_pc(request: Request, url: str = Form(""), token: str = Form("")):
+    url, token = clean(url, 300).rstrip("/"), token.strip()
+    if url and "://" not in url:
+        url = "http://" + url
+    if url and not valid_url(url):
+        raise HTTPException(400, "Enter the PC address like http://192.168.1.50:8765")
+    if token and not re.fullmatch(r"[A-Za-z0-9_\-.~]{16,200}", token):
+        raise HTTPException(400, "The token must be at least 16 letters, digits or - _ . ~")
+    with database() as c:
+        set_setting(c, "steam_host_url", url)
+        if token:  # blank keeps the saved token
+            set_setting(c, "steam_host_token", token)
+        log(c, "Gaming PC settings saved")
+    request.session["flash"] = "Gaming PC settings saved."
+    return back("games")
+
+
+@app.post("/parent/gaming-pc/new-token", dependencies=[Depends(parent_post)])
+def new_gaming_pc_token(request: Request):
+    token = secrets.token_urlsafe(24)
+    with database() as c:
+        set_setting(c, "steam_host_token", token)
+        log(c, "New gaming PC token generated")
+    request.session["new_token"] = token  # shown once on the next page load
+    return back("games")
+
+
+@app.post("/parent/gaming-pc/toggle", dependencies=[Depends(parent_post)])
+def toggle_game_launching():
+    with database() as c:
+        now = not gaming_pc()["enabled"]
+        set_setting(c, "steam_launch_enabled", "1" if now else "0")
+        log(c, f"Game launching turned {'on' if now else 'off'}")
+    return back("games")
+
+
+@app.post("/parent/gaming-pc/test", dependencies=[Depends(parent_post)])
+def test_gaming_pc(request: Request):
+    try:
+        reply = call_gaming_pc("/ping", {}, 5)
+        message = "Connected to the gaming PC" + (f" ({reply['computer']})" if reply.get("computer") else "") + "."
+    except ValueError as error:
+        message = f"Not tested: {error}."
+    except urllib.error.HTTPError as error:
+        message = ("The gaming PC answered but refused: the token doesn't match, or its helper is an older "
+                   "version. Copy the latest scripts/steam_host_helper.py and the token to the PC."
+                   if error.code in (403, 404) else f"The gaming PC answered with an error ({error.code}).")
+    except (urllib.error.URLError, OSError):
+        message = "Could not reach the gaming PC. Is it on, is the helper running, and is the address right?"
+    request.session["flash"] = message
+    return back("games")

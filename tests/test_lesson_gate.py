@@ -1504,3 +1504,91 @@ def test_manager_requires_parent_and_token(client):
     csrf(client)  # loading the dashboard issues the token
     assert client.post("/parent/manager/math", json={"message": "hi"}).status_code == 403  # header missing
     assert client.post("/parent/rewards", data={"action": "lock", "csrf_token": ""}).status_code == 403
+
+
+# ---- gaming PC settings in the dashboard -----------------------------------
+import importlib.util
+import threading
+from http.server import HTTPServer
+
+
+def pc_settings(client, **fields):
+    return client.post("/parent/gaming-pc", data={"csrf_token": csrf(client), **fields})
+
+
+def test_gaming_pc_saved_in_dashboard_and_token_never_shown(parent, monkeypatch):
+    monkeypatch.delenv("STEAM_HOST_URL", raising=False)
+    monkeypatch.delenv("STEAM_HOST_TOKEN", raising=False)
+    token = "abcdefghijklmnop1234"
+    assert pc_settings(parent, url="192.168.1.50:8765", token=token).status_code == 303
+    pc = lesson_app.gaming_pc()
+    assert pc["url"] == "http://192.168.1.50:8765" and pc["token"] == token
+    page = parent.get("/parent").text
+    assert token not in page and "…1234" in page and "Gaming PC settings saved." in page
+    assert pc_settings(parent, url="http://192.168.1.60:8765", token="").status_code == 303  # blank keeps token
+    assert lesson_app.gaming_pc()["token"] == token
+    assert pc_settings(parent, url="ftp://x", token="").status_code == 400
+    assert pc_settings(parent, url="", token="short").status_code == 400
+
+
+def test_dashboard_settings_override_env(parent, monkeypatch):
+    monkeypatch.setenv("STEAM_HOST_URL", "http://10.0.0.9:8765")
+    monkeypatch.setenv("ALLOW_STEAM_LAUNCH", "true")
+    assert lesson_app.gaming_pc()["enabled"] is True and lesson_app.gaming_pc()["url"] == "http://10.0.0.9:8765"
+    toggle(parent, "/parent/gaming-pc/toggle")  # switch off from the dashboard
+    assert lesson_app.gaming_pc()["enabled"] is False
+    pc_settings(parent, url="http://192.168.1.50:8765")
+    assert lesson_app.gaming_pc()["url"] == "http://192.168.1.50:8765"
+
+
+def test_safe_mode_switch_controls_launching(parent, steam):
+    add_game(parent)
+    complete_all(parent)
+    toggle(parent, "/parent/gaming-pc/toggle")  # env says on; dashboard turns it off
+    assert "Safe test mode" in parent.post("/play/1").json()["message"] and steam == []
+
+
+def test_new_token_shown_once(parent):
+    toggle(parent, "/parent/gaming-pc/new-token")
+    token = lesson_app.gaming_pc()["token"]
+    assert len(token) >= 16 and token in parent.get("/parent").text
+    assert token not in parent.get("/parent").text  # only once
+
+
+def load_helper(token):
+    spec = importlib.util.spec_from_file_location("helper", "scripts/steam_host_helper.py")
+    helper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+    helper.TOKEN = token
+    return helper
+
+
+def test_connection_test_against_the_real_helper(parent, monkeypatch):
+    helper = load_helper("x" * 20)
+    server = HTTPServer(("127.0.0.1", 0), helper.Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        port = server.server_address[1]
+        pc_settings(parent, url=f"http://127.0.0.1:{port}", token="x" * 20)
+        toggle(parent, "/parent/gaming-pc/test")
+        assert "Connected to the gaming PC" in parent.get("/parent").text
+        pc_settings(parent, url=f"http://127.0.0.1:{port}", token="y" * 20)
+        toggle(parent, "/parent/gaming-pc/test")
+        assert "refused" in parent.get("/parent").text
+        pc_settings(parent, url="http://127.0.0.1:9", token="y" * 20)
+        toggle(parent, "/parent/gaming-pc/test")
+        assert "Could not reach the gaming PC" in parent.get("/parent").text
+    finally:
+        server.shutdown()
+
+
+def test_heartbeat_tells_guard_the_steam_link_process(client, monkeypatch):
+    monkeypatch.setattr(lesson_app, "is_local", lambda request: True)
+    monkeypatch.setenv("STEAMLINK_COMMAND", "/usr/bin/steamlink --fullscreen")
+    assert client.post("/kiosk/heartbeat", json={}).json()["steamlink_process"] == "steamlink"
+
+
+def test_gaming_pc_routes_require_parent(client):
+    for path in ("/parent/gaming-pc", "/parent/gaming-pc/toggle", "/parent/gaming-pc/test",
+                 "/parent/gaming-pc/new-token"):
+        assert client.post(path, data={}).status_code == 403

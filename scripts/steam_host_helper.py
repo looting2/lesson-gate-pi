@@ -15,6 +15,7 @@ Uses plain HTTP, so keep it on your home network and never forward its port.
 import hmac
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -54,8 +55,8 @@ def press_key(key: str) -> bool:
 
 
 class Handler(BaseHTTPRequestHandler):
-    def _reply(self, code, message):
-        body = json.dumps({"message": message}).encode()
+    def _reply(self, code, message, **extra):
+        body = json.dumps({"message": message, **extra}).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -64,8 +65,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         supplied = self.headers.get("Authorization", "").removeprefix("Bearer ")
-        if self.path not in ("/launch", "/pause") or not TOKEN or not hmac.compare_digest(supplied, TOKEN):
+        if not TOKEN or not hmac.compare_digest(supplied, TOKEN):
             return self._reply(403, "denied")
+        if self.path == "/ping":  # lets the parent dashboard test the connection
+            return self._reply(200, "ok", computer=platform.node())
+        if self.path not in ("/launch", "/pause"):
+            return self._reply(404, "not found")
         try:
             length = min(int(self.headers.get("Content-Length", "0")), 1024)
             body = json.loads(self.rfile.read(length))
