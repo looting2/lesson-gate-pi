@@ -14,6 +14,7 @@ import shlex
 import shutil
 import sqlite3
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -1001,16 +1002,51 @@ def notify_gaming_pc(app_id: str) -> None:
         raise HTTPException(502, "Could not reach the gaming PC. Is it on, and do the address and token match?")
 
 
-def open_steam_link() -> None:
-    """Start the Steam Link client once; argument list, no shell."""
+def steamlink_running() -> bool:
+    return bool(_steamlink_process and _steamlink_process.poll() is None)
+
+
+def open_steam_link() -> bool:
+    """Start the Steam Link client once; argument list, no shell. Returns True if it was just started."""
     global _steamlink_process
-    if _steamlink_process and _steamlink_process.poll() is None:
-        return
+    if steamlink_running():
+        return False
     command = shlex.split(os.getenv("STEAMLINK_COMMAND", "steamlink"))
     if not command or not shutil.which(command[0]):
         raise HTTPException(500, "Steam Link is not installed on this Pi.")
     _steamlink_process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                           env=desktop_env())
+    return True
+
+
+def press_start_playing(delay: float) -> bool:
+    """Press Enter in Steam Link (its 'Start Playing' button is highlighted when it opens), so the stream
+    starts without the child pressing it. Only presses while the Steam Link we started is still running."""
+    time.sleep(delay)
+    wtype = shutil.which("wtype")
+    if not (wtype and steamlink_running()):
+        return False
+    try:
+        subprocess.run([wtype, "-k", "Return"], env=desktop_env(), timeout=10, check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (subprocess.SubprocessError, OSError):
+        return False
+    return True
+
+
+def schedule_start_playing(delay: float) -> None:
+    threading.Thread(target=press_start_playing, args=(delay,), daemon=True).start()
+
+
+def steamlink_autostart() -> tuple:
+    """(enabled, delay in seconds). On by default."""
+    with database() as c:
+        enabled = get_setting(c, "steamlink_autostart", "1") == "1"
+        try:
+            delay = max(3, min(int(get_setting(c, "steamlink_autostart_delay", "6") or 6), 30))
+        except ValueError:
+            delay = 6
+    return enabled, delay
 
 
 def desktop_env() -> dict:
@@ -1041,7 +1077,10 @@ def play(game_id: int):
         if not gaming_pc()["enabled"]:
             return {"message": "Safe test mode. A parent can turn on game launching in the settings file."}
         notify_gaming_pc(game["app_id"])
-        open_steam_link()
+        if open_steam_link():
+            enabled, delay = steamlink_autostart()
+            if enabled:
+                schedule_start_playing(delay)
         start_session(c, "games", game["name"], game["pause_key"] or "")
         log(c, f"Game started: {game['name']}")
     return {"message": f"Starting {game['name']}..."}
@@ -2487,6 +2526,9 @@ def gaming_pc_summary() -> dict:
         "token_hint": ("…" + pc["token"][-4:]) if len(pc["token"]) >= 12 else ("set" if pc["token"] else ""),
         "configured": valid_url(pc["url"]) and bool(pc["token"]),
         "steamlink_command": os.getenv("STEAMLINK_COMMAND", "steamlink"),
+        "autostart": steamlink_autostart()[0],
+        "autostart_delay": steamlink_autostart()[1],
+        "wtype_installed": bool(shutil.which("wtype")),
         "steamlink_installed": bool(shutil.which((shlex.split(os.getenv("STEAMLINK_COMMAND", "steamlink"))
                                                   or ["steamlink"])[0])),
     }
@@ -2507,6 +2549,25 @@ def save_gaming_pc(request: Request, url: str = Form(""), token: str = Form(""))
             set_setting(c, "steam_host_token", token)
         log(c, "Gaming PC settings saved")
     request.session["flash"] = "Gaming PC settings saved."
+    return back("games")
+
+
+@app.post("/parent/gaming-pc/autostart", dependencies=[Depends(parent_post)])
+def save_steamlink_autostart_delay(delay: int = Form(6)):
+    if not 3 <= delay <= 30:
+        raise HTTPException(400, "The delay must be 3 to 30 seconds")
+    with database() as c:
+        set_setting(c, "steamlink_autostart_delay", str(delay))
+        log(c, f"Steam Link auto-start delay set to {delay} seconds")
+    return back("games")
+
+
+@app.post("/parent/gaming-pc/autostart/toggle", dependencies=[Depends(parent_post)])
+def toggle_steamlink_autostart():
+    with database() as c:
+        now = not steamlink_autostart()[0]
+        set_setting(c, "steamlink_autostart", "1" if now else "0")
+        log(c, f"Steam Link auto-start turned {'on' if now else 'off'}")
     return back("games")
 
 

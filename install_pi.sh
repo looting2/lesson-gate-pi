@@ -2,7 +2,7 @@
 set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
 USER_NAME="${SUDO_USER:-$USER}"
-sudo apt update && sudo apt install -y python3-venv chromium curl espeak-ng grim
+sudo apt update && sudo apt install -y python3-venv chromium curl espeak-ng grim wtype
 cd "$DIR"
 [ -f .env ] || cp .env.example .env
 [ -d .venv ] || python3 -m venv .venv

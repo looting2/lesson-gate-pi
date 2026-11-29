@@ -210,6 +210,16 @@
         {% if pc_test %}
           <p class="test-result {{ 'ok' if pc_test.ok else 'bad' }}" role="status" id="pc-test-result">{{ pc_test.message }} <small>({{ pc_test.at }})</small></p>
         {% endif %}
+        <div class="switch-row" style="margin-top:12px">
+          <b>Start streaming automatically</b>
+          {{ switch('/parent/gaming-pc/autostart/toggle', pc.autostart, 'On' if pc.autostart else 'Off (he presses Start Playing)', csrf) }}
+        </div>
+        <form action="/parent/gaming-pc/autostart" method="post" class="row">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          <label>Press Start Playing after <input type="number" name="delay" min="3" max="30" value="{{ pc.autostart_delay }}" style="width:90px"> seconds</label>
+          <button class="secondary">Save delay</button>
+        </form>
+        {% if pc.autostart and not pc.wtype_installed %}<p class="error">Auto-start needs wtype on the Pi: sudo apt install -y wtype</p>{% endif %}
         <p><small>Steam Link command on the Pi: <code>{{ pc.steamlink_command }}</code> (set in .env for safety).</small></p>
       </article>
       <article class="card">

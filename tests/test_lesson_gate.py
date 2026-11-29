@@ -1743,3 +1743,63 @@ def test_helper_works_without_a_console(monkeypatch):
         assert json.load(urllib.request.urlopen(req, timeout=5))["message"] == "ok"
     finally:
         server.shutdown()
+
+
+# ---- Steam Link auto-start ---------------------------------------------------
+def test_play_presses_start_playing_when_enabled(parent, monkeypatch):
+    monkeypatch.setenv("ALLOW_STEAM_LAUNCH", "true")
+    monkeypatch.setattr(lesson_app, "notify_gaming_pc", lambda app_id: None)
+    started = iter([True, False])
+    monkeypatch.setattr(lesson_app, "open_steam_link", lambda: next(started))
+    scheduled = []
+    monkeypatch.setattr(lesson_app, "schedule_start_playing", lambda delay: scheduled.append(delay))
+    add_game(parent)
+    complete_all(parent)
+    parent.post("/play/1")
+    assert scheduled == [6]
+    parent.post("/play/1")  # Steam Link already open: no second press
+    assert scheduled == [6]
+
+
+def test_autostart_switch_and_delay(parent, monkeypatch):
+    monkeypatch.setenv("ALLOW_STEAM_LAUNCH", "true")
+    monkeypatch.setattr(lesson_app, "notify_gaming_pc", lambda app_id: None)
+    monkeypatch.setattr(lesson_app, "open_steam_link", lambda: True)
+    scheduled = []
+    monkeypatch.setattr(lesson_app, "schedule_start_playing", lambda delay: scheduled.append(delay))
+    assert parent.post("/parent/gaming-pc/autostart", data={"csrf_token": csrf(parent), "delay": 9}).status_code == 303
+    assert parent.post("/parent/gaming-pc/autostart", data={"csrf_token": csrf(parent), "delay": 99}).status_code == 400
+    add_game(parent)
+    complete_all(parent)
+    parent.post("/play/1")
+    toggle(parent, "/parent/gaming-pc/autostart/toggle")  # off
+    parent.post("/play/1")
+    assert scheduled == [9]
+
+
+def test_press_start_playing_uses_wtype_on_the_desktop(monkeypatch, tmp_path):
+    (tmp_path / "wayland-0").touch()
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    monkeypatch.setattr(lesson_app.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr(lesson_app, "steamlink_running", lambda: True)
+    calls = []
+    monkeypatch.setattr(lesson_app.subprocess, "run", lambda cmd, **k: calls.append((cmd, k["env"])))
+    assert lesson_app.press_start_playing(0) is True
+    assert calls[0][0] == ["/usr/bin/wtype", "-k", "Return"] and calls[0][1]["WAYLAND_DISPLAY"] == "wayland-0"
+    monkeypatch.setattr(lesson_app, "steamlink_running", lambda: False)  # closed before the delay ended
+    assert lesson_app.press_start_playing(0) is False and len(calls) == 1
+
+
+def test_guard_matches_steam_link_by_command_line():
+    import importlib.util as iu
+    spec = iu.spec_from_file_location("guard", "scripts/reward_guard.py")
+    guard = iu.module_from_spec(spec)
+    spec.loader.exec_module(guard)
+    seen = []
+    guard.subprocess = NS(run=lambda cmd, **k: seen.append(cmd) or NS(returncode=0), DEVNULL=None)
+    assert guard.running("steamlink") and seen[-1] == ["pgrep", "-f", "-i", "--", "steamlink"]
+    guard.say = lambda text: None
+    guard.STEAMLINK = "steamlink"
+    guard.stop({"service": "games", "delay": 0})
+    assert seen[-1] == ["pkill", "-f", "-i", "--", "steamlink"]

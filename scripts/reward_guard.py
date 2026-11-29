@@ -43,7 +43,9 @@ def say(text: str) -> None:
 
 
 def running(name: str) -> bool:
-    return subprocess.run(["pgrep", "-x", name[:15]], stdout=subprocess.DEVNULL).returncode == 0
+    """Match the name anywhere in the command line, ignoring case: Steam Link's real program may be a
+    launcher script plus a differently named binary, so an exact name match is not reliable."""
+    return subprocess.run(["pgrep", "-f", "-i", "--", name], stdout=subprocess.DEVNULL).returncode == 0
 
 
 def heartbeat(steam: bool) -> dict:
@@ -58,7 +60,7 @@ def stop(reply: dict) -> None:
     say("Time is up. Great job today!")
     time.sleep(float(reply.get("delay") or 0))  # lets the game's pause key land first
     if reply.get("service") == "games":
-        subprocess.run(["pkill", "-x", STEAMLINK[:15]])
+        subprocess.run(["pkill", "-f", "-i", "--", STEAMLINK])
     else:
         subprocess.run(["pkill", "-f", "--", f"--user-data-dir={PROFILE_DIR}"])
 
