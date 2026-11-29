@@ -555,6 +555,17 @@ def pause_game_on_pc(key: str) -> None:
         pass
 
 
+def maintenance_until(c) -> float:
+    try:
+        return float(get_setting(c, "maintenance_until", "0") or 0)
+    except ValueError:
+        return 0.0
+
+
+def in_maintenance(c) -> bool:
+    return maintenance_until(c) > now_ts()
+
+
 def reward_paused_reason(c, session) -> str:
     """Why an open reward must close now even though time is left: the parent locked rewards (or the
     day's unlock ended), or switched that service off."""
@@ -580,6 +591,12 @@ async def kiosk_heartbeat(request: Request):
     with database() as c:
         set_setting(c, "guard_seen", str(int(now_ts())))
         reply = {"active": False, "action": "none", "steamlink_process": steamlink_process_name()}
+        if in_maintenance(c):  # the guard closes the kiosk browser; kiosk.sh waits instead of reopening it
+            if open_session(c):
+                end_session(c, "maintenance")
+            reply["action"] = "maintenance"
+            sync_url_policy(c)
+            return reply
         session = open_session(c)
         if session and session["service"] == "games" and not steam_running \
                 and now_ts() - session["started_ts"] > STEAM_START_GRACE:
@@ -662,6 +679,8 @@ def rewards_open(c) -> bool:
 
 
 def policy_document(c) -> dict:
+    if in_maintenance(c):
+        return {}  # a parent is using the desktop; the lock returns when maintenance ends
     if get_setting(c, "enforce_allowlist", "1") != "1":
         return dict(BROWSER_LOCKDOWN)
     return {**BROWSER_LOCKDOWN, "URLBlocklist": ["*", "chrome://*"],
@@ -1260,6 +1279,7 @@ def parent(request: Request):
             "new_token": request.session.pop("new_token", ""),
             "pc_test": request.session.pop("pc_test", None),
             "flash_error": request.session.pop("flash_error", ""),
+            "maintenance": maintenance_summary(c),
             "scroll_review": request.session.pop("scroll_review", False),
             "default_credentials": using_default_credentials(),
             "ai_enabled": bool(anthropic_key()),
@@ -2767,3 +2787,64 @@ def test_claude_key(request: Request):
             message = f"Anthropic returned an error: {getattr(error, 'message', 'unknown')}"
     request.session["flash"] = message
     return back("settings")
+
+
+# --------------------------------------------------------------------------
+# Maintenance mode: the kiosk steps aside so a parent can use the Pi's desktop. It always ends by
+# itself after the chosen time; the "Start Lesson Gate" desktop shortcut or the dashboard ends it sooner.
+# --------------------------------------------------------------------------
+def maintenance_summary(c) -> dict:
+    until = maintenance_until(c)
+    active = until > now_ts()
+    return {"active": active, "until": datetime.fromtimestamp(until).strftime("%H:%M") if active else "",
+            "minutes_left": int((until - now_ts() + 59) // 60) if active else 0}
+
+
+def end_maintenance(c, who: str) -> None:
+    set_setting(c, "maintenance_until", "0")
+    log(c, f"Maintenance mode ended ({who})")
+    sync_url_policy(c)
+
+
+@app.get("/kiosk/mode")
+def kiosk_mode(request: Request):
+    """Asked by scripts/kiosk.sh before it (re)opens the kiosk browser. Pi only."""
+    if not is_local(request):
+        raise HTTPException(403)
+    with database() as c:
+        return {"mode": "maintenance" if in_maintenance(c) else "kiosk"}
+
+
+@app.post("/kiosk/resume")
+def kiosk_resume(request: Request):
+    """The desktop shortcut. It can only return to kiosk mode, so it is harmless if the child clicks it."""
+    if not is_local(request):
+        raise HTTPException(403)
+    with database() as c:
+        if in_maintenance(c):
+            end_maintenance(c, "desktop shortcut")
+    return {"mode": "kiosk"}
+
+
+@app.post("/parent/maintenance", dependencies=[Depends(parent_post)])
+def start_maintenance(request: Request, minutes: int = Form(60)):
+    if not 5 <= minutes <= 480:
+        raise HTTPException(400, "Choose 5 to 480 minutes")
+    with database() as c:
+        set_setting(c, "maintenance_until", str(now_ts() + minutes * 60))
+        if open_session(c):
+            end_session(c, "maintenance")
+        log(c, f"Maintenance mode started for {minutes} minutes")
+        sync_url_policy(c)
+        until = maintenance_summary(c)["until"]
+    request.session["flash"] = (f"Maintenance mode is on until {until}. The kiosk closes within about 15 seconds. "
+                                "Double-click 'Start Lesson Gate' on the Pi's desktop when you're done.")
+    return back("today")
+
+
+@app.post("/parent/maintenance/end", dependencies=[Depends(parent_post)])
+def stop_maintenance(request: Request):
+    with database() as c:
+        end_maintenance(c, "dashboard")
+    request.session["flash"] = "Maintenance mode ended. The kiosk will reopen within a few seconds."
+    return back("today")

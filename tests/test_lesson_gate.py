@@ -1880,3 +1880,51 @@ def test_claude_forms_are_marked_for_the_working_indicator(parent):
     for action in ("/ai/homework", "/parent/passages/sourced", "/parent/passages/own-text", "/parent/spelling-list"):
         assert f'class="claude-form"' in page.split(f'action="{action}"')[0][-120:]
     assert 'data-drafts="0"' in page
+
+
+# ---- maintenance mode ---------------------------------------------------------
+def start_maintenance(client, minutes=60):
+    return client.post("/parent/maintenance", data={"csrf_token": csrf(client), "minutes": minutes})
+
+
+def test_maintenance_closes_kiosk_and_ends_reward(parent, clock, policy):
+    complete_all(parent)
+    parent.get("/youtube-kids")
+    beat(parent, clock)
+    assert start_maintenance(parent).status_code == 303
+    reply = beat(parent, clock)
+    assert reply["action"] == "maintenance" and reply["active"] is False
+    assert parent.get("/kiosk/mode").json()["mode"] == "maintenance"
+    assert policy() == {}  # the website lock is lifted while a parent uses the desktop
+    with lesson_app.database() as c:
+        assert lesson_app.open_session(c) is None
+    assert "Maintenance mode is on until" in parent.get("/parent").text
+
+
+def test_maintenance_ends_by_itself(parent, clock, policy):
+    start_maintenance(parent, 15)
+    assert beat(parent, clock)["action"] == "maintenance"
+    clock.t += 15 * 60 + 1
+    assert beat(parent, clock)["action"] == "none"
+    assert parent.get("/kiosk/mode").json()["mode"] == "kiosk"
+    assert policy()["URLBlocklist"] == ["*", "chrome://*"]  # lock is back
+
+
+def test_desktop_shortcut_and_dashboard_end_maintenance(parent, clock):
+    start_maintenance(parent)
+    assert parent.post("/kiosk/resume").json()["mode"] == "kiosk"
+    assert parent.get("/kiosk/mode").json()["mode"] == "kiosk"
+    start_maintenance(parent)
+    parent.post("/parent/maintenance/end", data={"csrf_token": csrf(parent)})
+    assert parent.get("/kiosk/mode").json()["mode"] == "kiosk"
+
+
+def test_maintenance_needs_a_parent_and_the_pi(client):
+    assert client.post("/parent/maintenance", data={}).status_code == 403
+    assert client.get("/kiosk/mode").status_code == 403  # TestClient is not 127.0.0.1
+    assert client.post("/kiosk/resume").status_code == 403
+
+
+def test_maintenance_minutes_validated(parent):
+    assert start_maintenance(parent, 1).status_code == 400
+    assert start_maintenance(parent, 1000).status_code == 400

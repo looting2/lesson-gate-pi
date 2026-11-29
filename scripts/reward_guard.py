@@ -75,6 +75,8 @@ def main() -> None:
                 say("Five minutes left.")
             elif reply.get("action") == "stop":
                 stop(reply)
+            elif reply.get("action") == "maintenance":  # close only the kiosk browser (its own profile)
+                subprocess.run(["pkill", "-f", "--", f"--user-data-dir={PROFILE_DIR}"])
         except (OSError, ValueError):
             pass  # Lesson Gate restarting; try again next time
         time.sleep(INTERVAL)

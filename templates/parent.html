@@ -48,6 +48,25 @@
           </article>
         {% endfor %}
       </div>
+      <article class="card">
+        <div class="switch-row">
+          <h2>Maintenance mode</h2>
+          {% if maintenance.active %}<span class="badge warn">On until {{ maintenance.until }} ({{ maintenance.minutes_left }} min left)</span>{% endif %}
+        </div>
+        {% if maintenance.active %}
+          <p>The kiosk is closed so you can use the Pi's desktop. It returns by itself at {{ maintenance.until }}, or double-click <b>Start Lesson Gate</b> on the Pi's desktop.</p>
+          <form action="/parent/maintenance/end" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button>End maintenance now</button></form>
+        {% else %}
+          <p>Close the kiosk so you can use the Pi's desktop (headphones, settings, updates). It always comes back by itself after the time you choose.</p>
+          <form action="/parent/maintenance" method="post" class="row">
+            <input type="hidden" name="csrf_token" value="{{ csrf }}">
+            <label>For <select name="minutes" style="width:auto">
+              {% for m in [15, 30, 60, 120, 240] %}<option value="{{ m }}" {{ 'selected' if m == 60 }}>{{ m }} minutes</option>{% endfor %}
+            </select></label>
+            <button class="danger">Start maintenance mode</button>
+          </form>
+        {% endif %}
+      </article>
       <article class="card" id="screen-card">
         <div class="switch-row">
           <h2>Screen</h2>

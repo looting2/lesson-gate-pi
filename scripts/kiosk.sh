@@ -25,6 +25,13 @@ GUARD="$(cd "$(dirname "$0")" && pwd)/reward_guard.py"
 mkdir -p "$PROFILE_DIR/Default"
 
 while true; do
+  # Maintenance mode (started from the parent dashboard): leave the desktop to the parent and
+  # check again shortly. It ends by itself, or via the "Start Lesson Gate" desktop shortcut.
+  if curl -fs "${URL%/}/kiosk/mode" | grep -q '"maintenance"'; then
+    sleep 5
+    continue
+  fi
+
   # Only when no Chromium is using this profile: drop stale lock links left by a
   # power cut, and clear the crash flag so no "restore pages" bubble appears.
   # Cookies and the rest of the profile are not touched.
