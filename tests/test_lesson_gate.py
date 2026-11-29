@@ -1626,3 +1626,80 @@ def test_screenshot_reports_missing_tool(parent, monkeypatch):
     monkeypatch.setattr(lesson_app.shutil, "which", lambda name: None)
     r = parent.get("/parent/screen.png")
     assert r.status_code == 503 and "apt install -y grim" in r.json()["detail"]
+
+
+# ---- Claude API key and model in Settings -----------------------------------
+GOOD_KEY = "sk-ant-api03-" + "a1B2" * 10
+
+
+def claude_settings(client, **fields):
+    return client.post("/parent/claude", data={"csrf_token": csrf(client), "model": "claude-sonnet-5-5", **fields})
+
+
+def test_api_key_saved_privately_and_never_shown(parent, data_dir):
+    assert claude_settings(parent, api_key=GOOD_KEY).status_code == 303
+    path = data_dir / "anthropic_api_key"
+    assert path.read_text().strip() == GOOD_KEY and (path.stat().st_mode & 0o777) == 0o600
+    page = parent.get("/parent").text
+    assert GOOD_KEY not in page and "API key saved …a1B2" in page
+    assert lesson_app.anthropic_key() == GOOD_KEY
+    with lesson_app.database() as c:  # not stored in the database (so not in database backups)
+        assert GOOD_KEY not in json.dumps([list(r) for r in c.execute("select * from settings")])
+    claude_settings(parent, api_key="")  # blank keeps it
+    assert lesson_app.anthropic_key() == GOOD_KEY
+
+
+def test_saved_key_turns_claude_features_on(parent):
+    assert parent.post("/ai/homework", data={"csrf_token": csrf(parent), "subject": "math", "notes": "x",
+                                             "count": "5"}).status_code == 400  # no key yet
+    claude_settings(parent, api_key=GOOD_KEY)
+    lesson_app.require_claude()  # no longer raises
+
+
+def test_key_and_model_validation(parent):
+    assert claude_settings(parent, api_key="not-a-key").status_code == 400
+    assert claude_settings(parent, api_key=GOOD_KEY, model="gpt-4").status_code == 400
+
+
+def test_remove_key_falls_back_to_env(parent, monkeypatch):
+    claude_settings(parent, api_key=GOOD_KEY)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-from-env-0000000000000000")
+    toggle(parent, "/parent/claude/remove-key")
+    assert lesson_app.anthropic_key() == "sk-ant-from-env-0000000000000000"
+    assert "The .env key is still used." in parent.get("/parent").text
+
+
+def test_chosen_model_is_used(parent, claude):
+    fake = claude([("end_turn", [{"type": "text", "text": "ok"}])])
+    claude_settings(parent, model="claude-haiku-5-5")
+    ask_manager(parent, "math", "hi")
+    assert fake.calls[0]["model"] == "claude-haiku-5-5"
+
+
+def test_test_key_reports_results(parent, monkeypatch):
+    import anthropic
+    import httpx2
+    claude_settings(parent, api_key=GOOD_KEY)
+    outcomes = []
+
+    class Models:
+        def retrieve(self, model):
+            outcome = outcomes.pop(0)
+            if outcome:
+                raise outcome
+            return {"id": model}
+
+    monkeypatch.setattr(lesson_app, "claude_client", lambda: NS(models=Models()))
+    response = lambda code: httpx2.Response(code, request=httpx2.Request("GET", "https://api.anthropic.com/v1/models/m"))  # noqa: E731
+    cases = [(None, "The key works"),
+             (anthropic.AuthenticationError("bad", response=response(401), body=None), "rejected this key"),
+             (anthropic.NotFoundError("missing", response=response(404), body=None), "is not available to it")]
+    for error, text in cases:
+        outcomes.append(error)
+        toggle(parent, "/parent/claude/test")
+        assert text in parent.get("/parent").text
+
+
+def test_claude_settings_require_parent(client):
+    for path in ("/parent/claude", "/parent/claude/test", "/parent/claude/remove-key"):
+        assert client.post(path, data={}).status_code == 403

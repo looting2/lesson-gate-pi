@@ -380,7 +380,7 @@
         <details class="add-method" data-subjects="{{ kinds|join(' ') }}" data-open-for="math typing">
           <summary>From homework photos, with Claude</summary>
           <p>Upload up to 5 photos or screenshots of homework (JPG or PNG). Claude writes <b>new</b> 3rd-grade questions on the same skills as a draft set for you to review. The photos are sent to Anthropic for this request and are not saved on the Pi.</p>
-          {% if not ai_enabled %}<p class="error">ANTHROPIC_API_KEY is not set in .env.</p>{% endif %}
+          {% if not ai_enabled %}<p class="error">No Claude API key yet: add one in Settings > Claude.</p>{% endif %}
         <form action="/ai/homework" method="post" enctype="multipart/form-data">
           <input type="hidden" name="csrf_token" value="{{ csrf }}">
           <label class="subject-field">Subject
@@ -478,7 +478,30 @@
       </article>
     </section>
 
-    <section class="tab" id="settings" hidden>
+    <section class="tab stack" id="settings" hidden>
+      <article class="card">
+        <h2>Claude</h2>
+        <p>Status: {% if claude.source == 'settings' %}<span class="badge ok">API key saved {{ claude.hint }}</span>
+          {% elif claude.source == '.env' %}<span class="badge ok">using the key from .env {{ claude.hint }}</span>
+          {% else %}<span class="badge warn">no API key: Claude features are off</span>{% endif %}
+          · Spend this month: <b>${{ '%.2f'|format(claude_spend) }}</b>{% if claude_cap %} of ${{ '%.2f'|format(claude_cap) }} cap{% endif %}</p>
+        <p class="hintline">Create a key at console.anthropic.com (API Keys). Claude usage is billed to that account's API credit, not to a Claude.ai subscription.</p>
+        <form action="/parent/claude" method="post">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          <label>API key {% if claude.source %}(leave blank to keep the current one){% endif %}
+            <input type="password" name="api_key" autocomplete="off" maxlength="320" placeholder="sk-ant-…"></label>
+          <label>Model
+            <select name="model">{% for m, label in claude.models.items() %}<option value="{{ m }}" {{ 'selected' if m == claude.model }}>{{ label }}</option>{% endfor %}</select></label>
+          <button>Save</button>
+        </form>
+        <div class="row" style="margin-top:10px">
+          <form action="/parent/claude/test" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Test key</button></form>
+          {% if claude.source == 'settings' %}
+          <form action="/parent/claude/remove-key" method="post" onsubmit="return confirm('Remove the saved API key?')"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger">Remove key</button></form>
+          {% endif %}
+        </div>
+      </article>
+
       <article class="card">
         <h2>Settings</h2>
         <form action="/parent/settings" method="post">

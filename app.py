@@ -1179,7 +1179,8 @@ def parent(request: Request):
             "flash": request.session.pop("flash", ""),
             "new_token": request.session.pop("new_token", ""),
             "default_credentials": using_default_credentials(),
-            "ai_enabled": bool(os.getenv("ANTHROPIC_API_KEY")),
+            "ai_enabled": bool(anthropic_key()),
+            "claude": claude_settings_summary(c),
         }
     return templates.TemplateResponse(request, "parent.html", context)
 
@@ -1518,8 +1519,8 @@ def cap_reached(c) -> bool:
 
 def require_claude(feature: str = "") -> None:
     """Route guard for every Claude feature: a key must be set and the monthly cap not reached."""
-    if not os.getenv("ANTHROPIC_API_KEY"):
-        raise HTTPException(400, "Add ANTHROPIC_API_KEY to .env and restart the service")
+    if not anthropic_key():
+        raise HTTPException(400, "Add your Claude API key in Settings > Claude")
     with database() as c:
         if cap_reached(c):
             raise HTTPException(403, f"This month's Claude cap (${claude_cap(c):.2f}) has been reached. "
@@ -1536,14 +1537,32 @@ def estimate_cost(model: str, usage) -> float:
     return dollars + searches * WEB_SEARCH_PRICE
 
 
+def key_file() -> Path:
+    return data_dir() / "anthropic_api_key"
+
+
+def anthropic_key() -> str:
+    """The Claude API key saved in Settings (a file only the app's user can read), else the .env value."""
+    try:
+        saved = key_file().read_text().strip()
+    except OSError:
+        saved = ""
+    return saved or os.getenv("ANTHROPIC_API_KEY", "")
+
+
+def claude_model() -> str:
+    with database() as c:
+        return get_setting(c, "claude_model") or os.getenv("CLAUDE_MODEL", "claude-sonnet-5-5")
+
+
 def claude_client():
     from anthropic import Anthropic  # imported lazily so the app starts without the key
-    return Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY", ""))
+    return Anthropic(api_key=anthropic_key())
 
 
 def claude_create(feature: str, **kwargs):
     """Every Claude request goes through here: it checks the monthly cap first and records the cost."""
-    model = kwargs.pop("model", None) or os.getenv("CLAUDE_MODEL", "claude-sonnet-5-5")
+    model = kwargs.pop("model", None) or claude_model()
     with database() as c:
         if cap_reached(c):
             raise ClaudeCapReached("monthly cap reached")
@@ -2552,3 +2571,78 @@ def parent_screenshot(request: Request):
     with database() as c:
         log(c, "Parent viewed a screenshot of the screen")
     return Response(image, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+
+# --------------------------------------------------------------------------
+# Claude API key and model (Settings > Claude). The key is kept in data/anthropic_api_key (mode 600),
+# outside the database so it is not copied into database backups, and is never shown back in full.
+# --------------------------------------------------------------------------
+MODEL_LABELS = {
+    "claude-sonnet-5-5": "Claude Sonnet 5.5 (recommended: good and affordable)",
+    "claude-opus-5-5": "Claude Opus 5.5 (most capable, about twice the cost)",
+    "claude-haiku-5-5": "Claude Haiku 5.5 (cheapest, simpler questions)",
+}
+
+
+def claude_settings_summary(c) -> dict:
+    saved = key_file().exists()
+    key = anthropic_key()
+    return {
+        "source": "settings" if saved else (".env" if key else ""),
+        "hint": ("…" + key[-4:]) if len(key) >= 12 else "",
+        "model": get_setting(c, "claude_model") or os.getenv("CLAUDE_MODEL", "claude-sonnet-5-5"),
+        "models": MODEL_LABELS,
+    }
+
+
+@app.post("/parent/claude", dependencies=[Depends(parent_post)])
+def save_claude_settings(request: Request, api_key: str = Form(""), model: str = Form("claude-sonnet-5-5")):
+    api_key = api_key.strip()
+    if model not in MODEL_LABELS:
+        raise HTTPException(400, "Choose one of the listed models")
+    if api_key and not re.fullmatch(r"sk-ant-[A-Za-z0-9_\-]{20,300}", api_key):
+        raise HTTPException(400, "That does not look like a Claude API key (they start with sk-ant-)")
+    if api_key:  # blank keeps the saved key
+        path = key_file()
+        path.write_text(api_key + "\n")
+        path.chmod(0o600)
+    with database() as c:
+        set_setting(c, "claude_model", model)
+        log(c, "Claude settings saved" + (" (new API key)" if api_key else ""))
+    request.session["flash"] = "Claude settings saved." + (" Use Test key to check it." if api_key else "")
+    return back("settings")
+
+
+@app.post("/parent/claude/remove-key", dependencies=[Depends(parent_post)])
+def remove_claude_key(request: Request):
+    key_file().unlink(missing_ok=True)
+    with database() as c:
+        log(c, "Claude API key removed from Settings")
+    request.session["flash"] = ("API key removed." + (" The .env key is still used." if anthropic_key() else
+                                                     " Claude features are off until a key is added."))
+    return back("settings")
+
+
+@app.post("/parent/claude/test", dependencies=[Depends(parent_post)])
+def test_claude_key(request: Request):
+    """Checks the key and model with a free model lookup (no tokens are used)."""
+    import anthropic
+    if not anthropic_key():
+        message = "No API key is saved yet."
+    else:
+        model = claude_model()
+        try:
+            claude_client().models.retrieve(model)
+            message = f"The key works, and {model} is available."
+        except anthropic.AuthenticationError:
+            message = "Anthropic rejected this key. Check it in the Anthropic Console and paste it again."
+        except anthropic.PermissionDeniedError:
+            message = "This key is not allowed to use the API. Check the key's permissions in the Console."
+        except anthropic.NotFoundError:
+            message = f"The key works, but {model} is not available to it. Choose another model."
+        except anthropic.APIConnectionError:
+            message = "Could not reach Anthropic. Check the Pi's internet connection."
+        except anthropic.APIError as error:
+            message = f"Anthropic returned an error: {getattr(error, 'message', 'unknown')}"
+    request.session["flash"] = message
+    return back("settings")
