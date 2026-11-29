@@ -491,6 +491,43 @@ def test_manual_lock_blocks_rewards(parent):
     assert parent.get("/youtube-kids").status_code == 403 and tiles(parent.get("/").text) == 0
 
 
+def test_grounded_mode_keeps_missions_but_no_rewards(parent):
+    parent.post("/parent/rewards", data={"action": "ground", "days": "", "csrf_token": csrf(parent)})
+    page = parent.get("/").text
+    assert "grounded-chip" in page and "A parent will turn them back on" in page
+    assert 'id="round"' in page  # he can still answer questions
+    complete_all(parent)
+    page = parent.get("/").text
+    assert tiles(page) == 0 and "You finished today's missions" in page
+    assert parent.get("/youtube-kids").status_code == 403
+    parent.post("/parent/rewards", data={"action": "override", "csrf_token": csrf(parent)})
+    assert tiles(parent.get("/").text) == 0  # grounding wins over "Unlock for today"
+    assert "Grounded Mode on" in parent.get("/parent").text
+    parent.post("/parent/rewards", data={"action": "unground", "csrf_token": csrf(parent)})
+    page = parent.get("/").text
+    assert tiles(page) > 0 and "grounded-chip" not in page
+
+
+def test_grounded_mode_ends_by_itself(parent, monkeypatch):
+    parent.post("/parent/rewards", data={"action": "ground", "days": "2", "csrf_token": csrf(parent)})
+    complete_all(parent)
+    page = parent.get("/").text
+    assert tiles(page) == 0 and "They come back on " in page
+    day = lesson_app.date.fromisoformat(lesson_app.today())
+    monkeypatch.setattr(lesson_app, "today", lambda: (day + lesson_app.timedelta(days=1)).isoformat())
+    assert "They come back tomorrow" in parent.get("/").text
+    monkeypatch.setattr(lesson_app, "today", lambda: (day + lesson_app.timedelta(days=2)).isoformat())
+    with lesson_app.database() as c:
+        assert lesson_app.gate(c)["locked"] is False
+
+
+def test_grounded_mode_rejects_odd_lengths(parent):
+    r = parent.post("/parent/rewards", data={"action": "ground", "days": "365", "csrf_token": csrf(parent)})
+    assert r.status_code in (303, 400)
+    with lesson_app.database() as c:
+        assert lesson_app.gate(c)["locked"] is False
+
+
 def test_parent_output_is_escaped(parent):
     parent.post("/parent/settings", data={"csrf_token": csrf(parent), "child_name": "<script>x</script>", "typing_accuracy": 90})
     assert "<script>x</script>" not in parent.get("/parent").text
@@ -1805,14 +1842,14 @@ def test_guard_matches_steam_link_by_command_line():
     assert seen[-1] == ["pkill", "-f", "-i", "--", "steamlink"]
 
 
-# ---- a parent lock closes a reward that is already open ----------------------
+# ---- Grounded Mode closes a reward that is already open ----------------------
 def test_lock_closes_open_youtube(parent, clock):
     complete_all(parent)
     assert parent.get("/youtube-kids").status_code == 302
     assert beat(parent, clock)["action"] == "none"
     parent.post("/parent/rewards", data={"action": "lock", "csrf_token": csrf(parent)})
     reply = beat(parent, clock)
-    assert reply["action"] == "stop" and reply["say"] == "Rewards are paused by a parent."
+    assert reply["action"] == "stop" and reply["say"].startswith("Grounded Mode is on")
     assert beat(parent, clock)["active"] is False  # session ended, time no longer counted
 
 

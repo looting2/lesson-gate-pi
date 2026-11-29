@@ -277,15 +277,35 @@ def gate(c) -> dict:
     missions = today_missions(c)
     required = [m for m in missions if m["required"]]
     complete = bool(required) and all(m["status"] == "complete" for m in required)
-    locked = get_setting(c, "rewards_locked") == "1"
+    until = get_setting(c, "grounded_until", "")
+    locked = get_setting(c, "rewards_locked") == "1" and (not until or today() <= until)
     override = get_setting(c, "override_day") == today()
     return {
         "missions": missions,
         "complete": complete,
-        "locked": locked,
+        "locked": locked,  # Grounded Mode: missions still work, rewards stay closed
+        "grounded_until": until if locked else "",
+        "rewards_back": rewards_back(until) if locked else "",
         "override": override,
         "unlocked": (not locked) and (complete or override),
     }
+
+
+GROUNDED_DAYS = {"": "Until I turn it off", "1": "Today only", "2": "Today and tomorrow",
+                 "3": "3 days", "7": "1 week"}
+
+
+def rewards_back(until: str) -> str:
+    """When rewards return after Grounded Mode, in words an 8-year-old reads: 'tomorrow', 'on Friday'."""
+    if not until:
+        return ""
+    back = date.fromisoformat(until) + timedelta(days=1)
+    days = (back - date.fromisoformat(today())).days
+    if days <= 1:
+        return "tomorrow"
+    if days < 7:
+        return "on " + back.strftime("%A")
+    return "on " + back.strftime("%A, %B ") + str(back.day)
 
 
 def add_question(c, subject, raw, status, source="parent", batch_id=None, list_tag=None,
@@ -580,11 +600,14 @@ def in_maintenance(c) -> bool:
     return maintenance_until(c) > now_ts()
 
 
+STOP_WORDS = {"grounded": "Grounded Mode is on, so rewards are off for now. You can still do your missions."}
+
+
 def reward_paused_reason(c, session) -> str:
     """Why an open reward must close now even though time is left: the parent locked rewards (or the
     day's unlock ended), or switched that service off."""
     if not gate(c)["unlocked"]:
-        return "rewards locked"
+        return "grounded" if gate(c)["locked"] else "rewards locked"
     service = {"games": "games", "youtube": "youtube"}.get(session["service"])
     if service and not service_on(c, service):
         return f"{service} turned off"
@@ -629,7 +652,8 @@ async def kiosk_heartbeat(request: Request):
                     else f"Reward time used up ({session['label']})")
                 pause_key = session["pause_key"] if session["service"] == "games" else ""
                 reply.update(action="stop", delay=2 if pause_key else 0,
-                             say="Rewards are paused by a parent." if paused else "Time is up. Great job today!")
+                             say=STOP_WORDS.get(paused, "Rewards are paused by a parent.") if paused
+                             else "Time is up. Great job today!")
             elif remaining is not None and remaining <= WARN_SECONDS and not session["warned"]:
                 c.execute("update reward_sessions set warned=1 where id=?", (session["id"],))
                 reply["action"] = "warn"
@@ -1336,7 +1360,7 @@ def parent(request: Request):
                           ("6", "Sun")],
             "needs_practice": needs_practice,
             "speech_available": bool(speech_engine(c)),
-            "pause_keys": PAUSE_KEYS,
+            "pause_keys": PAUSE_KEYS, "grounded_days": GROUNDED_DAYS,
             "claude_spend": round(month_spend(c), 2),
             "manager_chats": {k: [dict(r) for r in c.execute(
                 "select role, display from manager_messages where subject=? and conversation=? and display != '' "
@@ -1518,19 +1542,26 @@ def reset_mission(kind: str):
 
 
 @app.post("/parent/rewards", dependencies=[Depends(parent_post)])
-def rewards_control(action: str = Form(...)):
+def rewards_control(action: str = Form(...), days: str = Form("")):
     with database() as c:
-        if action == "lock":
+        if action in ("ground", "lock"):
+            if days not in GROUNDED_DAYS:
+                raise HTTPException(400, "Choose how long Grounded Mode lasts")
+            until = (date.fromisoformat(today()) + timedelta(days=int(days) - 1)).isoformat() if days else ""
             set_setting(c, "rewards_locked", "1")
-        elif action == "unlock":
+            set_setting(c, "grounded_until", until)
+            action = f"Grounded Mode on ({GROUNDED_DAYS[days].lower()})"
+        elif action in ("unground", "unlock"):
             set_setting(c, "rewards_locked", "0")
+            set_setting(c, "grounded_until", "")
+            action = "Grounded Mode off"
         elif action == "override":
             set_setting(c, "override_day", today())
         elif action == "clear_override":
             set_setting(c, "override_day", "")
         else:
             raise HTTPException(400, "Unknown action")
-        log(c, f"Rewards control: {action}")
+        log(c, action if action.startswith("Grounded") else f"Rewards control: {action}")
     return back("today")
 
 

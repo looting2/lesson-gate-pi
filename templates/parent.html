@@ -97,14 +97,25 @@
         <h2>Rewards</h2>
         <p>
           Missions complete: <span class="badge {{ 'ok' if state.complete }}">{{ 'yes' if state.complete else 'no' }}</span>
-          Manual lock: <span class="badge">{{ 'on' if state.locked else 'off' }}</span>
+          Grounded Mode: <span class="badge {{ 'warn' if state.locked }}">{% if state.locked %}on{% if state.grounded_until %}, rewards back {{ state.rewards_back }}{% endif %}{% else %}off{% endif %}</span>
           Unlock for today: <span class="badge">{{ 'on' if state.override else 'off' }}</span>
           Child sees rewards: <span class="badge {{ 'ok' if state.unlocked }}">{{ 'yes' if state.unlocked else 'no' }}</span>
         </p>
+        <p class="hintline">Grounded Mode: he can still do his missions and practice, but rewards stay closed, even if you unlock for today. His screen shows a small "Grounded" note so he knows why.</p>
+        {% if state.locked %}
         <form action="/parent/rewards" method="post" class="row">
           <input type="hidden" name="csrf_token" value="{{ csrf }}">
-          {% if state.locked %}<button name="action" value="unlock">Remove lock</button>
-          {% else %}<button name="action" value="lock" class="danger">Lock rewards</button>{% endif %}
+          <button name="action" value="unground">End Grounded Mode</button>
+        </form>
+        {% else %}
+        <form action="/parent/rewards" method="post" class="row">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          <label>How long <select name="days" style="width:auto">{% for k, label in grounded_days.items() %}<option value="{{ k }}">{{ label }}</option>{% endfor %}</select></label>
+          <button name="action" value="ground" class="danger">Start Grounded Mode</button>
+        </form>
+        {% endif %}
+        <form action="/parent/rewards" method="post" class="row">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
           {% if state.override %}<button name="action" value="clear_override" class="secondary">Cancel today's unlock</button>
           {% else %}<button name="action" value="override" class="secondary">Unlock for today</button>{% endif %}
         </form>

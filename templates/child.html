@@ -11,8 +11,14 @@
   <header class="topbar">
     <div>
       <h1>Hi, {{ child_name }}!</h1>
-      <p>{% if state.unlocked %}All done for today. Enjoy your reward.{% else %}Finish today's missions to unlock your reward.{% endif %}</p>
+      <p>{% if state.unlocked %}All done for today. Enjoy your reward.{% elif state.locked %}You can still do your missions. Learning counts every day!{% else %}Finish today's missions to unlock your reward.{% endif %}</p>
     </div>
+    {% if state.locked %}
+    <div class="grounded-chip" role="note">
+      <strong>Grounded</strong>
+      <span>Your missions still count, but rewards like games and videos are off {% if state.rewards_back %}today. They come back {{ state.rewards_back }}.{% else %}for now. A parent will turn them back on.{% endif %}</span>
+    </div>
+    {% endif %}
     <a class="parent-link" href="/parent">Parent</a>
   </header>
 
@@ -92,8 +98,8 @@
           <div id="q-body"></div>
         </div>
       {% elif state.complete and state.locked %}
-        <h2>Great work!</h2>
-        <p class="lead">Rewards are paused right now. Ask a parent.</p>
+        <h2>Great work! You finished today's missions.</h2>
+        <p class="lead">You're grounded, so there are no rewards {% if state.rewards_back %}today. They come back {{ state.rewards_back }}{% else %}for now{% endif %}. Every question you answered still made your brain stronger!</p>
       {% else %}
         <h2>No missions yet</h2>
         <p class="lead">Ask a parent to set up today's missions.</p>
