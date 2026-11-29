@@ -30,7 +30,7 @@ main() {
 
   sudo systemctl restart lesson-gate
   for _ in $(seq 1 15); do
-    if systemctl is-active --quiet lesson-gate && curl -fsS -o /dev/null http://127.0.0.1:8000/; then
+    if systemctl is-active --quiet lesson-gate && curl -fs -o /dev/null http://127.0.0.1:8000/; then  # quiet while the app is still starting
       echo "Lesson Gate updated and running."; return 0
     fi
     sleep 1
