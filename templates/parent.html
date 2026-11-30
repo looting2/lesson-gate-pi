@@ -47,6 +47,20 @@
 
   <main class="parent-main">
     <section class="tab stack" id="today">
+      {% if night.on or night.enabled %}
+      <article class="card">
+        <p>{% if night.on %}<span class="badge">Night mode is on</span> until {{ night.end }}{% if not night.playable %} (no playlist set: a calm "Good night" screen){% endif %}.
+           {% else %}Night mode starts at {{ night.start }} and ends at {{ night.end }}.{% endif %}</p>
+        <div class="row">
+          {% if night.on %}
+            <form action="/parent/night/now" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="action" value="skip"><button class="secondary">Turn off until the morning</button></form>
+          {% else %}
+            <form action="/parent/night/now" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="action" value="start"><button class="secondary">Start night mode now</button></form>
+          {% endif %}
+          <form action="/parent/night/now" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="action" value="schedule"><button class="secondary">Follow the schedule</button></form>
+        </div>
+      </article>
+      {% endif %}
       <div class="grid">
         {% for c in configs if c.active %}
           {% set m = status.get(c.kind) %}
@@ -54,6 +68,7 @@
             <small>{{ c.kind }}{% if not c.required %} (optional){% endif %}</small>
             <h3>{{ m.status if m else 'pending' }}</h3>
             <p>{{ '%.0f'|format(m.score if m else 0) }}%</p>
+            {% if todays_passages.get(c.kind) %}<p><small>Today's {{ 'story' if c.kind == 'reading' else 'Learn card' }}: <b>{{ todays_passages[c.kind] }}</b></small></p>{% endif %}
             <form action="/parent/mission/{{ c.kind }}/reset" method="post">
               <input type="hidden" name="csrf_token" value="{{ csrf }}">
               <button class="secondary">Reopen</button>
@@ -165,7 +180,7 @@
                 <label>Questions per round <input type="number" name="round_size" min="1" max="20" value="{{ c.round_size or '' }}" placeholder="{{ s.round_size }}" style="width:90px"></label>
                 <label>Right answers needed <input type="number" name="round_pass" min="1" max="20" value="{{ c.round_pass or '' }}" placeholder="{{ s.round_pass }}" style="width:90px"></label>
               </div>
-              <p class="hintline">Leave both empty to use the general setting (Settings tab: {{ s.round_size }} questions, {{ s.round_pass }} right).</p>
+              <p class="hintline">For example 10 questions per round and 8 right answers needed. Leave both empty to use the general setting (Settings tab: {{ s.round_size }} questions, {{ s.round_pass }} right). Leave "right answers needed" empty to keep the same share ({{ s.round_pass }} of {{ s.round_size }}).</p>
               <input type="hidden" name="days_present" value="1">
               <div class="day-pills">
                 {% for d, name in day_names %}
@@ -558,7 +573,7 @@
           <details class="bank-group" data-subjects="{{ k }}" data-open-for="{{ k }}">
             <summary>{{ k|capitalize }} ({{ counts[k] }} approved)</summary>
             {% for d in bank if d.subject == k %}
-              <div class="bank-item">
+              <div class="bank-item" data-anchor="q{{ d.id }}">
                 {% if d.has_visual %}<img class="q-thumb" src="/parent/questions/{{ d.id }}/visual.svg?v={{ v }}" alt="Question picture">{% endif %}
                 {% if d.image %}<img class="q-thumb" src="/parent/questions/{{ d.id }}/image?f={{ d.image }}" alt="Question picture" loading="lazy">{% endif %}
                 <p><span class="badge {{ 'ok' if d.status == 'approved' }}">{{ d.status }}</span> <span class="badge">{{ d.type_label }}</span>{% if d.standard %} <span class="badge std" title="{{ d.standard }}">{{ d.standard.split(' ')[0] }}</span>{% endif %}
@@ -582,6 +597,22 @@
     </section>
 
     <section class="tab stack" id="settings" hidden>
+      <article class="card">
+        <h2>Night time</h2>
+        <p>At bedtime Lesson Gate closes rewards (a game is paused and Steam Link closes, with "It's bedtime"), and his screen plays the playlist below full screen until the morning. The browser can then open only the video player, not the rest of YouTube.</p>
+        <form action="/parent/night" method="post">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          <label><input type="checkbox" name="enabled" value="1" {{ 'checked' if night.enabled }}> Night mode on a schedule</label>
+          <div class="row">
+            <label>Starts at <input type="time" name="start" value="{{ night.start }}" required style="width:auto"></label>
+            <label>Ends at <input type="time" name="end" value="{{ night.end }}" required style="width:auto"></label>
+          </div>
+          <label>Videos, one YouTube link per line (a playlist link works too)
+            <textarea name="playlist" rows="5" placeholder="https://www.youtube.com/watch?v=...&#10;https://youtu.be/...&#10;https://www.youtube.com/playlist?list=...">{{ night.playlist }}</textarea></label>
+          <p class="hintline">Each night it picks one at random and plays it with sound; when a video ends, another one from your list plays, in a new random order every night, round and round until the morning. If the night picks a playlist line, that playlist plays. Without links, his screen shows a calm "Good night" screen.</p>
+          <button>Save night time</button>
+        </form>
+      </article>
       <article class="card">
         <h2>Voice</h2>
         <p>Status:

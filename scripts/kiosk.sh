@@ -55,6 +55,7 @@ while true; do
     --disable-pinch \
     --overscroll-history-navigation=0 \
     --ozone-platform-hint=auto \
+    --autoplay-policy=no-user-gesture-required \
     "$URL"
 
   sleep 2

@@ -21,6 +21,31 @@ def contains(needle: str, haystack: str, min_words: int = MIN_QUOTE_WORDS) -> bo
     return f" {' '.join(n)} " in f" {' '.join(words(haystack))} "
 
 
+# Page numbers, illustration captions and footnote marks that public-domain pages put inside the text
+MARKER_RE = re.compile(r"\[(?:pg\.?|page|p\.|illustration|footnote|sidenote|transcriber)[^\]]*\]|\[\d+\]|\{\d+\}", re.I)
+
+
+def plain_words(text: str) -> list:
+    """words() of a story as printed: without page/illustration/footnote marks, with hyphenated old spellings
+    and words split across a line joined up ("to-day" and "today" are the same word here)."""
+    text = MARKER_RE.sub(" ", text or "")
+    text = re.sub(r"(?<=\w)-[ \t]*\r?\n\s*(?=\w)", "", text)
+    text = re.sub(r"(?<=[A-Za-z])[-\u2010\u2011](?=[A-Za-z])", "", text)
+    return words(text)
+
+
+def copied_from(passage: str, source: str, title: str = "", min_words: int = 20) -> bool:
+    """True if the passage is word for word a stretch of the source (ignoring case, punctuation, spacing,
+    page/illustration/footnote marks and hyphenation; a title line on top of the passage is allowed)."""
+    lines = (passage or "").strip().splitlines()
+    if title and lines and words(lines[0]) == words(title):
+        passage = "\n".join(lines[1:])
+    p = plain_words(passage)
+    if len(p) < min_words:
+        return False
+    return f" {' '.join(p)} " in f" {' '.join(plain_words(source))} "
+
+
 def copies_too_much(passage: str, source: str, run: int = MAX_COPIED_WORDS) -> bool:
     """True if the passage repeats `run` or more consecutive words from the source."""
     p, s = words(passage), words(source)

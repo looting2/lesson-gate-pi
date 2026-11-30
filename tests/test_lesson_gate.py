@@ -3672,8 +3672,14 @@ def test_each_mission_can_have_its_own_round_size(parent):
         assert lesson_app.round_rules(c, "math") == (3, 3)
         assert lesson_app.round_rules(c, "spelling") == (5, 4)  # the others keep the general setting
         assert lesson_app.pass_mark(c, 3, "math") == 3
-    for size, needed in (("5", "6"), ("0", "0"), ("21", "3"), ("4", ""), ("x", "2")):
-        assert mission_form(parent, "math", rules_present="1", round_size=size, round_pass=needed).status_code == 400
+    for size, needed, says in (("5", "6", "can't be more than the questions per round (5)"),
+                               ("0", "0", "between 1 and 20 (you entered 0)"), ("21", "3", "you entered 21"),
+                               ("x", "2", "must be a whole number"), ("5", "0", "at least 1")):
+        r = mission_form(parent, "math", rules_present="1", round_size=size, round_pass=needed)
+        assert r.status_code == 400 and says in r.text, (size, needed, r.text)
+    assert mission_form(parent, "math", rules_present="1", round_size="10", round_pass="").status_code == 303
+    with lesson_app.database() as c:
+        assert lesson_app.round_rules(c, "math") == (10, 8)  # the same share as the general 4 of 5
     assert mission_form(parent, "math", rules_present="1", round_size="", round_pass="").status_code == 303  # back to the general one
     with lesson_app.database() as c:
         assert lesson_app.round_rules(c, "math") == (5, 4)
@@ -3825,3 +3831,153 @@ def test_he_sees_the_picture_with_his_question(parent, client):
         qid = c.execute("select id from questions where prompt='How many arrows?'").fetchone()["id"]
     assert parent.get(f"/parent/questions/{qid}/image").status_code == 403  # the parent view needs the login
     parent.post("/parent/questions/1/delete", data={})  # (not logged in: refused)
+
+
+# ---- public-domain stories: word for word, as printed -------------------------------
+def test_word_for_word_allows_print_formatting_but_not_changes():
+    source = ("THE LION AND THE MOUSE [Pg 12]\n\nA Lion lay asleep in the forest, his great head resting on his paws. "
+              "A timid little Mouse came upon him unexpectedly, and in her fright and haste to get away, ran "
+              "across the Lion's nose. Roused from his nap, the Lion laid his huge paw angrily on the tiny "
+              "creature to kill her. [Illustration: The Lion and the Mouse] \"Spare me!\" begged the poor Mouse. "
+              "\"Please let me go and some day I will surely repay you,\" she said to-day.")
+    story = ("A Lion lay asleep in the forest, his great head resting on his paws. A timid little Mouse came upon "
+             "him unexpectedly, and in her fright and haste to get away, ran across the Lion's nose. Roused from "
+             "his nap, the Lion laid his huge paw angrily on the tiny creature to kill her. “Spare me!” "
+             "begged the poor Mouse. “Please let me go and some day I will surely repay you,” she said today.")
+    assert sources.copied_from(story, source)  # markers, curly quotes and "to-day" don't count as changes
+    assert sources.copied_from("The Lion and the Mouse\n" + story, source, title="The Lion and the Mouse")
+    assert not sources.copied_from(story.replace("timid little Mouse", "tiny brave Mouse"), source)
+    assert not sources.copied_from(story.replace("his great head resting on his paws. ", ""), source)  # skipped words
+    assert not sources.copied_from("A Lion lay asleep in the forest.", source)  # too short to count
+
+
+def test_a_public_domain_copy_that_fails_gets_one_more_try(parent, sourcing, monkeypatch):
+    sourcing["pages"] = {GUTENBERG_URL: {"title": "Aesop", "text": "THE LION AND THE MOUSE\n\n" + FABLE + " The end."}}
+    question = {"qtype": "choice", "prompt": "Who was asleep?", "answer": "A Lion", "wrong_choices": ["A Mouse", "A Fox"],
+                "items": [], "groups": [], "sort_items": [], "hint": "", "explanation": "",
+                "evidence": "A Lion lay asleep in the forest", "source_quote": "", "source_url": GUTENBERG_URL}
+    good = {"title": "The Lion and the Mouse", "source_title": "Aesop's Fables", "source_url": GUTENBERG_URL,
+            "passage": FABLE, "questions": [question]}
+    bad = {**good, "passage": FABLE.replace("timid little Mouse", "tiny brave Mouse")}
+    notes = []
+    replies = [bad, good]
+    monkeypatch.setattr(lesson_app, "call_claude_sourced",
+                        lambda subject, mode, topic, pages, count, note="": notes.append(note) or replies.pop(0))
+    assert sourced(parent, subject="reading", mode="public_domain", topic="").status_code == 303
+    assert notes[0] == "" and "failed Lesson Gate's check" in notes[1]
+
+
+# ---- reading: one story a day, cycling --------------------------------------------
+def test_one_story_a_day_and_they_cycle(parent, own_text_claude, monkeypatch):
+    day = {"d": "2026-12-01"}
+    monkeypatch.setattr(lesson_app, "today", lambda: day["d"])
+    mission_form(parent, "reading", title="Reading", days_present="1", days=list("0123456"))
+    for n, title in enumerate(("Story A", "Story B")):
+        own_text(parent, subject="reading", title=title)
+        parent.post(f"/parent/batches/{n + 1}/approve", data={"csrf_token": csrf(parent)})
+
+    def story():
+        return current(parent, "reading")["passage"]["title"]
+
+    first = story()
+    assert f"Today's story: <b>{first}</b>" in parent.get("/parent").text
+    # failing the round keeps the same story for the rest of the day
+    for _ in range(current(parent, "reading")["total"]):
+        q = current(parent, "reading")["question"]
+        reply = post_answer(parent, "reading", q["id"], "zzz").json()
+        while not reply["advance"]:
+            reply = post_answer(parent, "reading", q["id"], "zzz").json()
+    assert reply["round_failed"] and story() == first
+    seen = [first]
+    for d in ("2026-12-02", "2026-12-03"):  # midnight: a new day, the next story
+        day["d"] = d
+        seen.append(story())
+    assert seen[1] != seen[0] and seen[2] == seen[0]  # every story comes round before any repeats
+
+
+# ---- night mode ------------------------------------------------------------------
+from datetime import datetime as _dt  # noqa: E402
+
+V1, V2, V3 = "aaaaaaaaaa1", "bbbbbbbbbb2", "ccccccccc_3"
+NIGHT_LIST = (f"https://www.youtube.com/watch?v={V1}\nhttps://youtu.be/{V2}\n"
+              f"https://www.youtube.com/watch?v={V3}&list=PLzzzzzzzzzzzzzzzzz")
+
+
+def night_form(client, **extra):
+    data = {"csrf_token": csrf(client), "enabled": "1", "start": "20:00", "end": "07:00", "playlist": NIGHT_LIST}
+    data.update(extra)
+    return client.post("/parent/night", data=data)
+
+
+def at(clock, hour, minute=0, day=1):
+    clock.t = _dt(2026, 12, day, hour, minute).timestamp()
+
+
+def test_night_mode_follows_the_schedule(parent, clock):
+    assert night_form(parent).status_code == 303
+    for (hour, minute), night in (((19, 59), False), ((20, 0), True), ((23, 30), True), ((6, 59), True),
+                                  ((7, 0), False), ((12, 0), False)):
+        at(clock, hour, minute)
+        with lesson_app.database() as c:
+            assert lesson_app.in_night(c) is night, (hour, minute)
+    at(clock, 21)
+    page = parent.get("/").text
+    assert "Good night, Sam" in page or "Good night," in page
+    assert "youtube-nocookie.com/embed/" in page and 'data-night="1"' in page
+    assert parent.get("/child/state").json()["night"] is True
+    with lesson_app.database() as c:
+        allowed = lesson_app.policy_document(c)["URLAllowlist"]
+    assert "youtube-nocookie.com" in allowed and "youtube.com" not in allowed  # the player only, no browsing
+    assert night_form(parent, enabled="").status_code == 303  # switched off
+    with lesson_app.database() as c:
+        assert not lesson_app.in_night(c)
+
+
+def test_bedtime_closes_rewards_and_games(parent, clock, steam, monkeypatch):
+    monkeypatch.setattr(lesson_app, "pause_game_on_pc", lambda key: None)
+    at(clock, 19)
+    add_game(parent)
+    complete_all(parent)
+    night_form(parent)
+    assert parent.post("/play/1").status_code == 200
+    at(clock, 20, 1)
+    reply = beat(parent, clock, steam=True)
+    assert reply["action"] == "stop" and reply["say"].startswith("It's bedtime")
+    assert parent.post("/play/1").status_code == 403
+    assert "bedtime" in parent.post("/play/1").text
+    assert parent.get("/youtube-kids").status_code == 403
+
+
+def test_a_parent_can_start_or_skip_night_mode(parent, clock):
+    night_form(parent)
+    at(clock, 15)
+    parent.post("/parent/night/now", data={"csrf_token": csrf(parent), "action": "start"})
+    with lesson_app.database() as c:
+        assert lesson_app.in_night(c)
+    at(clock, 7, 0, day=2)  # it ends in the morning like a scheduled night
+    with lesson_app.database() as c:
+        assert not lesson_app.in_night(c)
+    at(clock, 21, 0, day=2)
+    parent.post("/parent/night/now", data={"csrf_token": csrf(parent), "action": "skip"})
+    with lesson_app.database() as c:
+        assert not lesson_app.in_night(c)
+    parent.post("/parent/night/now", data={"csrf_token": csrf(parent), "action": "schedule"})
+    with lesson_app.database() as c:
+        assert lesson_app.in_night(c)
+    assert "Night mode is on" in parent.get("/parent").text
+
+
+def test_night_videos_are_shuffled_and_checked(parent, monkeypatch):
+    urls = {lesson_app.night_embed_url(NIGHT_LIST) for _ in range(40)}
+    firsts = {u.split("/embed/")[1][:11] for u in urls}
+    assert firsts == {V1, V2, V3}  # a random one first
+    for url in urls:
+        order = url.split("playlist=")[1].split("&")[0].split(",")
+        assert sorted(order) == sorted([V1, V2, V3])  # then the others, so one ends and another plays
+    playlist = lesson_app.night_embed_url("https://www.youtube.com/playlist?list=PLabcdefghijk123")
+    assert "videoseries?list=PLabcdefghijk123" in playlist
+    assert lesson_app.night_embed_url("") == ""
+    r = night_form(parent, playlist=f"https://youtu.be/{V1}\nnot a link")
+    assert r.status_code == 400 and "Line 2" in r.text
+    assert night_form(parent, start="25:00").status_code == 400
+    assert night_form(parent, end="20:00").status_code == 400

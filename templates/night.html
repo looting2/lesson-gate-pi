@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Good night</title>
+  <style>
+    html, body { margin: 0; height: 100%; background: #05081a; color: #c7d2fe; overflow: hidden;
+                 font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+    .player { position: fixed; inset: 0; width: 100vw; height: 100vh; border: 0; background: #000; }
+    .hello { position: fixed; left: 50%; top: 40%; transform: translate(-50%, -50%); text-align: center;
+             transition: opacity 2s ease; pointer-events: none; }
+    .hello.over-video { top: auto; bottom: 6vh; transform: translateX(-50%); background: rgba(5, 8, 26, .7);
+                        padding: 14px 28px; border-radius: 16px; }
+    .hello.gone { opacity: 0; }
+    .moon { font-size: 72px; line-height: 1; }
+    h1 { margin: 12px 0 6px; font-size: 34px; font-weight: 600; color: #e0e7ff; }
+    p { margin: 0; font-size: 18px; color: #a5b4fc; }
+    #status { display: none; }
+  </style>
+</head>
+<body data-state="{{ state_key }}" data-unlocked="0" data-night="1">
+  {% if embed %}
+    <iframe class="player" src="{{ embed }}" title="Bedtime videos"
+            allow="autoplay; encrypted-media; fullscreen; picture-in-picture" allowfullscreen
+            referrerpolicy="strict-origin-when-cross-origin"></iframe>
+  {% endif %}
+  <div class="hello{{ ' over-video' if embed }}" id="hello">
+    <div class="moon" aria-hidden="true">&#127769;</div>
+    <h1>Good night, {{ child_name }}</h1>
+    <p>Time to relax. Lesson Gate is back at {{ ends }}.</p>
+  </div>
+  <p id="status" role="status"></p>
+  {% if embed %}<script>setTimeout(() => document.getElementById('hello').classList.add('gone'), 8000);</script>{% endif %}
+  <script src="/static/child.js?v={{ v }}"></script>
+</body>
+</html>

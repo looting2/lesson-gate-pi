@@ -202,6 +202,44 @@
   if (printButton) printButton.addEventListener('click', () => window.print());
   open(location.hash.slice(1) || recall('lg-tab') || 'today');
 
+  // After a button that reloads the page (Retire, Delete, Approve, Save...), come back to the same place,
+  // with the same sections open, instead of the top of the page. The question it was on (or the one next to
+  // it, after a delete) is put back at the same height on the screen, even as pictures above it load.
+  const detailsKey = (d) => [d.className, d.dataset.subjects || '',
+    (d.querySelector('summary') || {}).textContent || ''].join('|').replace(/\d+/g, '#').replace(/\s+/g, ' ');
+  document.addEventListener('submit', (event) => {
+    const form = event.target;
+    if (event.defaultPrevented || (form.method || '').toLowerCase() !== 'post' || form.classList.contains('claude-form')) return;
+    const openState = {};
+    document.querySelectorAll('details').forEach((d) => { openState[detailsKey(d)] = d.open; });
+    const item = form.closest('[data-anchor]');
+    const anchors = item ? [item, item.nextElementSibling, item.previousElementSibling]
+      .filter((n) => n && n.dataset && n.dataset.anchor)
+      .map((n) => ({id: n.dataset.anchor, top: n.getBoundingClientRect().top})) : [];
+    remember('lg-return', JSON.stringify({at: Date.now(), tab: location.hash, y: window.scrollY, open: openState, anchors}));
+  });
+  let back = null;
+  try { back = JSON.parse(recall('lg-return') || 'null'); } catch (e) { back = null; }
+  remember('lg-return', '');
+  if (back && Date.now() - back.at < 60000 && back.tab.split('/')[0] === location.hash.split('/')[0]) {
+    document.querySelectorAll('details').forEach((d) => {
+      const key = detailsKey(d);
+      if (key in back.open) d.open = back.open[key];
+    });
+    const place = () => {
+      for (const a of back.anchors || []) {
+        const node = document.querySelector('[data-anchor="' + a.id + '"]');
+        if (node && node.offsetParent !== null) {
+          window.scrollBy(0, node.getBoundingClientRect().top - a.top);
+          return;
+        }
+      }
+      window.scrollTo(0, back.y);
+    };
+    place();
+    window.addEventListener('load', place, {once: true});  // again once every picture above has loaded
+  }
+
   // After Claude finishes (form or chat), scroll to the newest draft set and highlight it.
   if (document.body.dataset.scrollReview || recall('lg-scroll-review') === '1') {
     remember('lg-scroll-review', '');

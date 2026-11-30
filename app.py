@@ -299,14 +299,16 @@ def gate(c) -> dict:
     until = get_setting(c, "grounded_until", "")
     locked = get_setting(c, "rewards_locked") == "1" and (not until or today() <= until)
     override = get_setting(c, "override_day") == today()
+    night = in_night(c)
     return {
         "missions": missions,
+        "night": night,  # bedtime: rewards stay closed and his screen shows the night screen
         "complete": complete,
         "locked": locked,  # Grounded Mode: missions still work, rewards stay closed
         "grounded_until": until if locked else "",
         "rewards_back": rewards_back(until) if locked else "",
         "override": override,
-        "unlocked": (not locked) and (complete or override),
+        "unlocked": (not locked) and (not night) and (complete or override),
     }
 
 
@@ -568,6 +570,8 @@ def start_session(c, service: str, label: str, pause_key: str = "", app_id: str 
 
 
 def require_reward_access(c, service: str) -> None:
+    if in_night(c):
+        raise HTTPException(403, "It's bedtime")
     if not gate(c)["unlocked"]:
         raise HTTPException(403, "Complete all learning missions first")
     if service in ("games", "youtube") and not service_on(c, service):
@@ -631,12 +635,99 @@ def in_maintenance(c) -> bool:
     return maintenance_until(c) > now_ts()
 
 
-STOP_WORDS = {"grounded": "Grounded Mode is on, so rewards are off for now. You can still do your missions."}
+# --------------------------------------------------------------------------
+# Night mode: at the time a parent chooses, rewards close and his screen plays a calm playlist until morning
+# --------------------------------------------------------------------------
+NIGHT_HOSTS = ["youtube-nocookie.com", "googlevideo.com", "ytimg.com", "ggpht.com", "gstatic.com"]  # the player only
+
+
+def parse_clock_time(text: str):
+    """'20:30' -> (20, 30); None if it isn't a time."""
+    m = re.fullmatch(r"([01]?\d|2[0-3]):([0-5]\d)", (text or "").strip())
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def night_settings(c) -> dict:
+    return {"enabled": get_setting(c, "night_enabled") == "1", "start": get_setting(c, "night_start", "20:00"),
+            "end": get_setting(c, "night_end", "07:00"), "playlist": get_setting(c, "night_playlist")}
+
+
+def night_scheduled(settings: dict, moment: datetime) -> bool:
+    start, end = parse_clock_time(settings["start"]), parse_clock_time(settings["end"])
+    if not (settings["enabled"] and start and end) or start == end:
+        return False
+    now = (moment.hour, moment.minute)
+    return start <= now < end if start < end else now >= start or now < end
+
+
+def next_morning_ts(c, moment: datetime) -> float:
+    """When the night that is on now (or tonight's) ends: the next end time."""
+    end = parse_clock_time(night_settings(c)["end"]) or (7, 0)
+    stop = moment.replace(hour=end[0], minute=end[1], second=0, microsecond=0)
+    if stop <= moment:
+        stop += timedelta(days=1)
+    return stop.timestamp()
+
+
+def in_night(c) -> bool:
+    """Night mode is on now: by the schedule, or because a parent started or skipped it (until the morning).
+    Never during maintenance mode."""
+    if in_maintenance(c):
+        return False
+    moment = datetime.fromtimestamp(now_ts())
+    try:
+        override = json.loads(get_setting(c, "night_override") or "{}")
+    except ValueError:
+        override = {}
+    if isinstance(override, dict) and float(override.get("until") or 0) > now_ts():
+        return override.get("mode") == "on"
+    return night_scheduled(night_settings(c), moment)
+
+
+def night_entry(line: str):
+    """One line of the night list: ("playlist", id) or ("video", id); None if it isn't a YouTube link."""
+    line = (line or "").strip()
+    playlist = re.search(r"[?&]list=([A-Za-z0-9_-]{10,64})", line) or re.fullmatch(r"(PL[A-Za-z0-9_-]{10,62})", line)
+    video = re.search(r"(?:[?&]v=|youtu\.be/|/embed/|/shorts/|/live/)([A-Za-z0-9_-]{11})", line) \
+        or re.fullmatch(r"([A-Za-z0-9_-]{11})", line)
+    if video and "watch" in line or video and not playlist:
+        return "video", video.group(1)  # a video link (even one opened from a playlist) is that video
+    if playlist:
+        return "playlist", playlist.group(1)
+    return None
+
+
+def night_entries(text: str) -> list:
+    return [e for e in (night_entry(line) for line in (text or "").splitlines()) if e]
+
+
+def night_embed_url(text: str) -> str:
+    """The night player for the parent's list (one YouTube link per line), chosen at random each time his screen
+    switches to night: a playlist line plays that playlist; otherwise every video, shuffled, back to back, in a
+    loop (so when one ends another random one starts). Privacy-enhanced player; "" when the list is empty."""
+    entries = night_entries(text)
+    if not entries:
+        return ""
+    first = random.choice(entries)
+    if first[0] == "playlist":
+        return (f"https://www.youtube-nocookie.com/embed/videoseries?list={first[1]}"
+                "&autoplay=1&loop=1&rel=0&playsinline=1")
+    videos = list(dict.fromkeys(vid for kind, vid in entries if kind == "video"))
+    random.shuffle(videos)
+    order = [first[1]] + [v for v in videos if v != first[1]]
+    return (f"https://www.youtube-nocookie.com/embed/{order[0]}?autoplay=1&loop=1&playlist={','.join(order)}"
+            "&rel=0&playsinline=1")
+
+
+STOP_WORDS = {"grounded": "Grounded Mode is on, so rewards are off for now. You can still do your missions.",
+              "bedtime": "It's bedtime. Time to relax. Good night!"}
 
 
 def reward_paused_reason(c, session) -> str:
     """Why an open reward must close now even though time is left: the parent locked rewards (or the
     day's unlock ended), or switched that service off."""
+    if in_night(c):
+        return "bedtime"
     if not gate(c)["unlocked"]:
         return "grounded" if gate(c)["locked"] else "rewards locked"
     service = {"games": "games", "youtube": "youtube"}.get(session["service"])
@@ -759,8 +850,10 @@ def policy_document(c) -> dict:
         return {}  # a parent is using the desktop; the lock returns when maintenance ends
     if get_setting(c, "enforce_allowlist", "1") != "1":
         return dict(BROWSER_LOCKDOWN)
-    return {**BROWSER_LOCKDOWN, "URLBlocklist": ["*", "chrome://*"],
-            "URLAllowlist": allowed_patterns(c, rewards_open(c))}
+    allowed = allowed_patterns(c, rewards_open(c))
+    if in_night(c) and night_embed_url(night_settings(c)["playlist"]):
+        allowed = sorted(set(LESSON_GATE_HOSTS + NIGHT_HOSTS))  # the night player and nothing else
+    return {**BROWSER_LOCKDOWN, "URLBlocklist": ["*", "chrome://*"], "URLAllowlist": allowed}
 
 
 def sync_url_policy(c) -> None:
@@ -792,6 +885,15 @@ def child(request: Request, m: str = "", practice: str = ""):
         name = get_setting(c, "child_name", "Buddy")
         remaining = remaining_seconds(c)
         sync_url_policy(c)
+        if state["night"]:
+            night = night_settings(c)
+            state_key = child_state_key(c)
+    if state["night"]:
+        response = templates.TemplateResponse(request, "night.html", {
+            "child_name": name, "embed": night_embed_url(night["playlist"]), "ends": night["end"],
+            "state_key": state_key})
+        response.headers["Cache-Control"] = "no-store"
+        return response
     missions = state["missions"]
     pending = [x for x in missions if x["status"] != "complete"]
     selected = None
@@ -913,16 +1015,36 @@ def record_result(c, question_id: int, result: str) -> None:
     )
 
 
+USABLE_PASSAGE = """select p.* from passages p where p.subject=? and p.status='approved'
+    and exists(select 1 from questions q where q.passage_id=p.id and q.status='approved')"""
+
+
 def pick_passage(c, kind: str):
-    """An approved passage with approved questions: one with a question due for review first,
-    otherwise the least recently used."""
-    return c.execute(
-        """select p.* from passages p
-           where p.subject=? and p.status='approved'
-             and exists(select 1 from questions q where q.passage_id=p.id and q.status='approved')
-           order by exists(select 1 from questions q join question_stats s on s.question_id=q.id
-                           where q.passage_id=p.id and q.status='approved' and s.due_day <= ?) desc,
-                    coalesce(p.last_used_day, ''), random() limit 1""", (kind, today())).fetchone()
+    """Today's story (reading) or Learn card (science): one per day, the same for every round that day (a retry
+    gets the same story). Each new day takes the one he hasn't had for the longest, so they all come round
+    before any repeats."""
+    saved = get_setting(c, f"passage_of_day_{kind}")
+    day, _, passage_id = saved.partition(":")
+    if day == today() and passage_id.isdigit():
+        row = c.execute(USABLE_PASSAGE + " and p.id=?", (kind, int(passage_id))).fetchone()
+        if row:
+            return row
+    row = c.execute(USABLE_PASSAGE + " order by coalesce(p.last_used_day, ''), p.id limit 1", (kind,)).fetchone()
+    if row:
+        set_setting(c, f"passage_of_day_{kind}", f"{today()}:{row['id']}")
+    return row
+
+
+def todays_passages(c) -> dict:
+    """{subject: title} of the story / Learn card chosen for today, for the parent's Today tab."""
+    found = {}
+    for kind in PASSAGE_KINDS:
+        day, _, passage_id = get_setting(c, f"passage_of_day_{kind}").partition(":")
+        if day == today() and passage_id.isdigit():
+            row = c.execute("select title from passages where id=?", (int(passage_id),)).fetchone()
+            if row:
+                found[kind] = row["title"] or "Untitled"
+    return found
 
 
 def round_rules(c, kind: str) -> tuple:
@@ -1586,7 +1708,10 @@ def parent(request: Request):
                 "rewards": allowed_patterns(c, True),
             },
             "screen": screen_time_summary(c),
+            "night": {**night_settings(c), "on": in_night(c),
+                      "playable": bool(night_embed_url(night_settings(c)["playlist"]))},
             "kinds": KINDS,
+            "todays_passages": todays_passages(c),
             "type_labels": qlib.TYPE_LABELS,
             "picture_labels": visuals.LABELS,
             "picture_examples": visuals.EXAMPLES,
@@ -1705,6 +1830,69 @@ def save_settings(
     return back("settings")
 
 
+def mission_round_rules(size_text: str, pass_text: str) -> tuple:
+    """A mission's own (questions per round, right answers needed) from the form; (None, None) when both are
+    empty (the general setting). One empty box gets a default; a clear message says what is wrong otherwise."""
+    size_text, pass_text = size_text.strip(), pass_text.strip()
+    if not size_text and not pass_text:
+        return None, None
+    with database() as c:
+        general_size, general_pass = int(get_setting(c, "round_size", "5")), int(get_setting(c, "round_pass", "4"))
+    numbers = []
+    for text, name in ((size_text, "Questions per round"), (pass_text, "Right answers needed")):
+        if text and not text.isdigit():
+            raise HTTPException(400, f"{name} must be a whole number (you entered \"{text[:10]}\").")
+        numbers.append(int(text) if text else None)
+    size, needed = numbers
+    if size is None:
+        size = general_size
+    if not 1 <= size <= MAX_ROUND_SIZE:
+        raise HTTPException(400, f"Questions per round must be between 1 and {MAX_ROUND_SIZE} (you entered {size}).")
+    if needed is None:  # the same share as the general setting, e.g. 4 of 5 -> 8 of 10
+        needed = min(size, max(1, round(size * general_pass / general_size)))
+    if needed < 1:
+        raise HTTPException(400, "Right answers needed must be at least 1.")
+    if needed > size:
+        raise HTTPException(400, f"Right answers needed ({needed}) can't be more than the questions per round "
+                                 f"({size}). For example: 10 questions per round, 8 right answers needed.")
+    return size, needed
+
+
+@app.post("/parent/night", dependencies=[Depends(parent_post)])
+def save_night(enabled: str = Form(""), start: str = Form(...), end: str = Form(...), playlist: str = Form("")):
+    if not parse_clock_time(start) or not parse_clock_time(end):
+        raise HTTPException(400, "Choose a start and an end time, like 20:00 and 07:00")
+    if parse_clock_time(start) == parse_clock_time(end):
+        raise HTTPException(400, "The start and end times must be different")
+    lines = [line.strip() for line in playlist.splitlines() if line.strip()]
+    if len(lines) > 50:
+        raise HTTPException(400, "Up to 50 links, please")
+    for number, line in enumerate(lines, 1):
+        if not night_entry(line):
+            raise HTTPException(400, f"Line {number} isn't a YouTube video or playlist link: {line[:80]}")
+    playlist = "\n".join(line[:300] for line in lines)
+    with database() as c:
+        for key, value in (("night_enabled", "1" if enabled else "0"), ("night_start", start.strip()),
+                           ("night_end", end.strip()), ("night_playlist", playlist)):
+            set_setting(c, key, value)
+        log(c, f"Night mode {'on' if enabled else 'off'}: {start.strip()} to {end.strip()}")
+    return back("settings")
+
+
+@app.post("/parent/night/now", dependencies=[Depends(parent_post)])
+def night_now(action: str = Form(...)):
+    """Start night mode now, or skip it, until the next morning; or go back to the schedule."""
+    if action not in ("start", "skip", "schedule"):
+        raise HTTPException(400)
+    with database() as c:
+        until = next_morning_ts(c, datetime.fromtimestamp(now_ts()))
+        override = {"start": {"mode": "on", "until": until}, "skip": {"mode": "off", "until": until}}.get(action)
+        set_setting(c, "night_override", json.dumps(override) if override else "")
+        log(c, {"start": "Night mode started by a parent", "skip": "Night mode turned off until the morning",
+                "schedule": "Night mode back on its schedule"}[action])
+    return back("today")
+
+
 @app.post("/parent/mission/{kind}", dependencies=[Depends(parent_post)])
 def save_mission(kind: str, title: str = Form(...), active: str = Form(""), required: str = Form(""),
                  days: list[str] = Form(default=[]), days_present: str = Form(""),
@@ -1715,18 +1903,8 @@ def save_mission(kind: str, title: str = Form(...), active: str = Form(""), requ
     if not title:
         raise HTTPException(400, "A title is required")
     rules = None
-    if rules_present:  # both empty: use the general setting
-        if not round_size.strip() and not round_pass.strip():
-            rules = (None, None)
-        else:
-            try:
-                rules = (int(round_size), int(round_pass))
-            except ValueError:
-                raise HTTPException(400, "Enter both numbers (questions per round and right answers needed), "
-                                         "or leave both empty to use the general setting")
-            if not (1 <= rules[0] <= MAX_ROUND_SIZE and 1 <= rules[1] <= rules[0]):
-                raise HTTPException(400, f"Questions per round must be 1 to {MAX_ROUND_SIZE}, and right answers "
-                                         "needed from 1 up to that number")
+    if rules_present:
+        rules = mission_round_rules(round_size, round_pass)
     with database() as c:
         if rules:
             c.execute("update mission_config set round_size=?, round_pass=? where kind=?", (*rules, kind))
@@ -2646,6 +2824,14 @@ def call_claude_passage_questions(subject: str, title: str, text: str, count: in
     return response_json(message)
 
 
+def used_titles(subject: str) -> str:
+    """The titles of this subject's passages (newest first), so Claude picks something new; "" if none."""
+    with database() as c:
+        titles = [r["title"] for r in c.execute(
+            "select distinct title from passages where subject=? and title != '' order by id desc limit 40", (subject,))]
+    return "; ".join(titles)
+
+
 def call_claude_story(topic: str, count: int) -> dict:
     """An original short story for a 3rd grader with comprehension questions, like a class reading worksheet."""
     prompt = (
@@ -2654,6 +2840,7 @@ def call_claude_story(topic: str, count: int) -> dict:
         "problem that gets solved, clear order of events, a few descriptive words, and simple dialogue. "
         "Kind and age-appropriate; no real people, brands or scary content. Do not retell a story that already "
         "exists." + (f" The story is about: {topic}." if topic else " Choose an everyday topic a child enjoys.")
+        + (f" He already has these stories, so make this one clearly different: {used}." if (used := used_titles("reading")) else "")
         + f"\nPut the title in 'title' and the story in 'passage' (blank lines between paragraphs). Then write "
         f"{count} questions about it, mixed like a worksheet: the main idea, a character's feelings or why "
         "they did something, details, the meaning of a word in the story, and, if possible, one 'order' "
@@ -2793,15 +2980,17 @@ def research_sources(goal: str, domains: list) -> dict:
     return pages
 
 
-def call_claude_sourced(subject: str, mode: str, topic: str, pages: dict, count: int) -> dict:
+def call_claude_sourced(subject: str, mode: str, topic: str, pages: dict, count: int, note: str = "") -> dict:
     """Step 2: write the passage and questions from the fetched pages only (structured output, no tools)."""
     source_text = "\n\n".join(
         f'<source url="{url}" title="{page["title"]}">\n{page["text"]}\n</source>' for url, page in pages.items())
     if mode == "public_domain":
         task = ("Choose ONE short, complete piece from the sources (a fable, poem, or story excerpt of 80 to 300 "
                 "words) that suits a 3rd grade child" + (f", about: {topic}" if topic else "") + ". Copy it into "
-                "'passage' EXACTLY, word for word, and set 'title', 'source_title' and 'source_url'. "
-                "Leave each question's 'source_quote' empty.")
+                "'passage' EXACTLY, word for word, from the source text above, never from memory: choose a piece "
+                "whose whole text is inside one source. Keep its spelling as printed; leave out page numbers, "
+                "footnote marks and illustration captions. Set 'title', 'source_title' and 'source_url'. "
+                "Leave each question's 'source_quote' empty." + (f"\n{note}" if note else ""))
     else:
         size = "60 to 150 words, a short 'Learn' card" if subject == "science" else "120 to 220 words"
         task = (f"Write an original passage of {size} about: {topic}, for a 3rd grade child, in your own "
@@ -2834,7 +3023,7 @@ def check_sourced_passage(mode: str, result: dict, pages: dict, public_domains: 
     if mode == "public_domain":
         if not sources.host_allowed(url, public_domains):
             raise ValueError("a word-for-word passage must come from a public-domain site")
-        if not sources.contains(passage, pages[url]["text"], min_words=20):
+        if not sources.copied_from(passage, pages[url]["text"], str(result.get("title") or "")):
             raise ValueError("the passage is not word for word from its source")
     elif any(sources.copies_too_much(passage, page["text"]) for page in pages.values()):
         raise ValueError("the passage copies too much text from a source")
@@ -2849,8 +3038,11 @@ def create_sourced_passage(subject: str, mode: str, topic: str, count: int) -> s
     with database() as c:
         public_domains = domain_list(c, "public_domain_domains")
         domains = public_domains if mode == "public_domain" else domain_list(c, "science_domains")
+    used = used_titles(subject)
     goal = (f"Find public-domain children's reading (fables, poems or short stories) suitable for a 3rd grader"
-            + (f" about: {topic}." if topic else ".")) if mode == "public_domain" else \
+            + (f" about: {topic}." if topic else ", any topic; pick something less well known than the usual first "
+               "choices.") + (f" He already has these, so find a different one: {used}." if used else "")) \
+        if mode == "public_domain" else \
            f"Find kid-friendly, accurate pages about: {topic} (for a 3rd grade {subject} lesson)."
     try:
         pages = research_sources(goal, domains)
@@ -2858,13 +3050,23 @@ def create_sourced_passage(subject: str, mode: str, topic: str, count: int) -> s
         raise ValueError("Claude could not search the approved sites. Try again later.")
     if not pages:
         raise ValueError("No usable pages were found on the approved sites. Try a different topic.")
+    note = ""
+    for attempt in (1, 2):  # a public-domain copy that fails the word-for-word check gets one more try
+        try:
+            result = call_claude_sourced(subject, mode, topic, pages, count, note)
+            raw_questions = [q for q in result.get("questions", []) if isinstance(q, dict)]
+        except Exception:
+            raise ValueError("Claude could not write from the sources. Try again.")
+        try:
+            passage, url, title = check_sourced_passage(mode, result, pages, public_domains)
+            break
+        except ValueError as error:
+            if attempt == 1 and mode == "public_domain":
+                note = (f"Your previous passage failed Lesson Gate's check: {error}. This time copy it exactly from "
+                        "one <source> above, a piece that is complete inside that source, changing nothing.")
+                continue
+            raise ValueError(f"The draft did not pass the source checks: {error}. Try again.")
     try:
-        result = call_claude_sourced(subject, mode, topic, pages, count)
-        raw_questions = [q for q in result.get("questions", []) if isinstance(q, dict)]
-    except Exception:
-        raise ValueError("Claude could not write from the sources. Try again.")
-    try:
-        passage, url, title = check_sourced_passage(mode, result, pages, public_domains)
         with database() as c:
             _, saved, dropped = save_passage_set(
                 c, subject, mode, str(result.get("title") or topic or "Passage"), passage, title, url,
@@ -3680,7 +3882,7 @@ def voice_summary(c) -> dict:
 def child_state_key(c) -> str:
     state = gate(c)
     remaining = remaining_seconds(c)
-    parts = [state["unlocked"], state["locked"], remaining is not None and remaining <= 0,
+    parts = [state["unlocked"], state["locked"], state["night"], remaining is not None and remaining <= 0,
              service_on(c, "games"), service_on(c, "youtube"), in_maintenance(c),
              [(m["kind"], m["status"]) for m in state["missions"]],
              [r[0] for r in c.execute("select id from websites where enabled=1 order by id")],
@@ -3691,4 +3893,5 @@ def child_state_key(c) -> str:
 @app.get("/child/state")
 def child_state():
     with database() as c:
-        return {"key": child_state_key(c), "unlocked": gate(c)["unlocked"]}
+        state = gate(c)
+        return {"key": child_state_key(c), "unlocked": state["unlocked"], "night": state["night"]}

@@ -44,12 +44,14 @@
   // During a question only an unlock/lock change reloads, so small changes never cost a half-typed answer.
   const initialState = document.body.dataset.state;
   const initiallyUnlocked = document.body.dataset.unlocked === '1';
+  const initiallyNight = document.body.dataset.night === '1';
   if (initialState) {
     setInterval(async () => {
       try {
         const {data} = await api('/child/state');
         const onQuestion = !!document.getElementById('round');
-        if (data.unlocked !== initiallyUnlocked || (!onQuestion && data.key && data.key !== initialState)) {
+        if (data.unlocked !== initiallyUnlocked || (data.night === true) !== initiallyNight ||
+            (!onQuestion && data.key && data.key !== initialState)) {
           window.location.reload();
         }
       } catch (e) { /* Lesson Gate restarting; try again */ }
