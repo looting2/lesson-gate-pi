@@ -11,6 +11,7 @@
   <header class="topbar">
     <div>
       <h1>Hi, {{ child_name }}!</h1>
+      <p class="shelf" aria-label="Your progress"><span title="Stars">&#11088; {{ progress.available }}</span>{% if progress.streak %}<span title="Days in a row with every mission done">&#128293; {{ progress.streak }} day{{ '' if progress.streak == 1 else 's' }} in a row</span>{% endif %}{% for t in progress.trophies[-3:] %}<span class="trophy" title="Trophy">&#127942; {{ t }}</span>{% endfor %}</p>
       <p>{% if state.unlocked %}All done for today. Enjoy your reward.{% elif state.locked %}You can still do your missions. Learning counts every day!{% else %}Finish today's missions to unlock your reward.{% endif %}</p>
     </div>
     {% if state.locked %}
@@ -38,6 +39,34 @@
       {% if state.unlocked %}
         <a class="mission-btn{{ '' if practicing else ' selected' }}" {% if not practicing %}aria-current="page" {% endif %}href="/">Rewards</a>
       {% endif %}
+      {% if goal or goals %}
+      <section class="goal-card" aria-label="My star goal">
+        {% if goal %}
+          <p class="word-label">My goal</p>
+          <p class="goal-title">{{ goal.name }}</p>
+          <div class="goal-bar" role="progressbar" aria-valuemin="0" aria-valuemax="{{ goal.cost }}" aria-valuenow="{{ goal.have }}"><span style="width:{{ goal.percent }}%"></span></div>
+          <p class="goal-count">&#11088; {{ goal.have }} of {{ goal.cost }}</p>
+          {% if goal.asked %}<p class="word-done">A parent knows! Waiting...</p>
+          {% elif goal.reached %}<button type="button" data-goal-ask>I did it! Tell a parent</button>
+          {% else %}<a class="goal-change" href="/?m=goals">Change goal</a>{% endif %}
+        {% else %}
+          <a class="goal-change" href="/?m=goals">&#11088; Pick a star goal</a>
+        {% endif %}
+      </section>
+      {% endif %}
+      {% if word %}
+      <section class="word-card" aria-label="Word of the day">
+        <p class="word-label">Word of the day</p>
+        <p class="word">{{ word.word }}</p>
+        <p class="word-meaning">{{ word.meaning }}</p>
+        <p class="word-sentence">{{ word.sentence }}</p>
+        <button type="button" class="secondary" data-hear-word>Hear it</button>
+        {% if word.quiz_total %}
+          {% if word.quiz_left %}<a class="word-quiz-link" href="/?m=words">Word quiz: {{ word.quiz_left }} to go &#11088;</a>
+          {% else %}<p class="word-done">Word quiz done: {{ word.quiz_right }} of {{ word.quiz_total }} &#11088;</p>{% endif %}
+        {% endif %}
+      </section>
+      {% endif %}
     </nav>
 
     <main class="workspace">
@@ -57,9 +86,37 @@
           <p class="lead">No games yet. Ask a parent to add some.</p>
         {% endif %}
         <p class="lead"><a href="/">Back</a></p>
+      {% elif show_switch %}
+        <h2>Nintendo Switch</h2>
+        <p class="lead">How much of your reward time do you want to move to your Switch? It's added to your Switch's time for today.{% if minutes_left is not none %} You have {{ minutes_left }} minute{{ '' if minutes_left == 1 else 's' }} left.{% endif %}</p>
+        <div class="switch-choices">
+          {% for minutes in switch_options %}
+            <button type="button" class="switch-btn" data-switch-minutes="{{ minutes }}">{% if minutes_left is not none and minutes == minutes_left %}All {{ minutes }} min{% else %}{{ minutes }} min{% endif %}</button>
+          {% endfor %}
+        </div>
+        <p class="lead"><a href="/">Back</a></p>
+      {% elif show_goals %}
+        <h2>Pick a Star Goal</h2>
+        <p class="lead">What do you want to save your stars for? You have {{ progress.available }} star{{ '' if progress.available == 1 else 's' }}.</p>
+        {% if goals %}
+        <div class="goal-list">
+          {% for g in goals %}
+            <button type="button" class="goal-btn{{ ' current' if goal and goal.id == g.id }}" data-goal-id="{{ g.id }}"{% if goal and goal.asked %} disabled{% endif %}>
+              <span class="goal-name">{{ g.name }}</span><span class="goal-cost">&#11088; {{ g.cost }}</span>
+            </button>
+          {% endfor %}
+        </div>
+        {% else %}<p class="lead">No goals yet. Ask a parent to add some!</p>{% endif %}
+        <p class="lead"><a href="/">Back</a></p>
+      {% elif show_words %}
+        <h2>Word Quiz</h2>
+        <p class="lead">What do this week's words mean? Each one you get right is a star.</p>
+        <div id="word-quiz"><p class="lead">Loading...</p></div>
+        <p class="lead"><a href="/">Back</a></p>
       {% elif practicing %}
         <h2>Practice: {{ selected.title }}</h2>
         <p class="lead">Just for practice. Today's mission is already done{% if state.unlocked %} and your rewards stay open{% endif %}.</p>
+        {% if facts %}{% include "_facts_grid.html" %}{% endif %}
         <div id="round" data-kind="{{ selected.kind }}" data-practice="1">
           <div class="dots" id="dots" aria-label="Your progress"></div>
           <section class="passage" id="passage" hidden>
@@ -74,11 +131,23 @@
       {% elif state.unlocked and time_up %}
         <h2>Time's up for today!</h2>
         <p class="lead">Great work today. Your reward time is used up. See you tomorrow!</p>
+        {% if can_ask %}
+          {% if time_request == 'pending' %}<p class="lead">You asked a parent for more time. Let's wait for an answer.</p>
+          {% elif time_request == 'denied' %}<p class="lead">A parent said not this time. See you tomorrow!</p>
+          {% else %}<button type="button" class="ask-time" data-ask-time>Ask a parent for 15 more minutes</button>{% endif %}
+        {% endif %}
       {% elif state.unlocked %}
         <h2>Choose What You Want to Do</h2>
-        <p class="lead">Great work! Pick one. Want more practice? Tap a finished mission on the left.{% if minutes_left is not none %} You have {{ minutes_left }} minute{{ '' if minutes_left == 1 else 's' }} left today.{% endif %}</p>
-        {% if games_on or youtube_on or sites %}
+        <p class="lead">Great work! Pick one. Want more practice? Tap a finished mission on the left.{% if minutes_left is not none %} You have {{ minutes_left }} minute{{ '' if minutes_left == 1 else 's' }} left today{% if bank.left %}, with {{ bank.left }} saved from the week{% endif %}.{% endif %}</p>
+        {% if bank.enabled and not bank.weekend %}<p class="lead bank-note">&#127974; Saved for the weekend so far: {{ bank.saved }} minute{{ '' if bank.saved == 1 else 's' }}{% if bank.saved >= bank.cap %} (that's the most you can save){% endif %}. Time you don't use today gets saved too!</p>{% endif %}
+        {% if games_on or youtube_on or sites or switch_on %}
         <div class="tiles">
+          {% if switch_on %}
+          <a class="tile tile-switch" id="tile-switch" href="/?m=switch" data-reward-tile>
+            <img src="/static/icons/switch.svg?v={{ v }}" width="96" height="96" alt="">
+            <span>Nintendo Switch</span>
+          </a>
+          {% endif %}
           {% if games_on %}
           <a class="tile tile-games" id="tile-games" href="/?m=games" data-reward-tile>
             <img src="/static/icons/games.svg?v={{ v }}" width="96" height="96" alt="">
@@ -103,6 +172,7 @@
         {% endif %}
       {% elif selected %}
         <h2>{{ selected.title }}</h2>
+        {% if facts %}{% include "_facts_grid.html" %}{% endif %}
         <div id="round" data-kind="{{ selected.kind }}" data-practice="0">
           <div class="dots" id="dots" aria-label="Your progress"></div>
           <section class="passage" id="passage" hidden>

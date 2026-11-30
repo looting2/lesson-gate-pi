@@ -29,24 +29,30 @@ from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Upload
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from starlette.concurrency import run_in_threadpool
 from starlette.middleware.sessions import SessionMiddleware
 
 import questions as qlib
 import sources
+import facts_bank
+import words_bank
 import measurement_bank
+import switch_control
 import visuals
 from scripts import virtual_keyboard
 
 ROOT = Path(__file__).resolve().parent
 load_dotenv(ROOT / ".env")
 
-KINDS = ("math", "typing", "spelling", "reading", "science", "measurement")
+KINDS = ("math", "typing", "spelling", "reading", "science", "measurement", "facts")
 PASSAGE_KINDS = ("reading", "science")  # rounds built around a passage or Learn card
 NEW_SUBJECTS = {  # off until a parent switches them on; days are Python weekdays (Mon=0)
     "reading": ("Reading", "024"),
     "science": ("Science", "13"),
     "measurement": ("Time & Measurement", "0123456"),
+    "facts": ("Times Tables", "01234"),
 }
+NEW_SUBJECT_ROUNDS = {"facts": (10, 9)}  # (questions per round, right answers needed): a quick drill
 EVERY_DAY = "0123456"
 DEFAULT_YOUTUBE_URL = "https://families.youtube.com/"
 WEAK_SECRETS = {"", "change-this", "replace-with-long-random-value"}
@@ -149,6 +155,11 @@ def init_schema(c: sqlite3.Connection) -> None:
         create table if not exists rounds(
             mission_id integer primary key, question_ids text not null, position integer default 0,
             results text default '[]', misses integer default 0);
+        create table if not exists word_answers(
+            week text, word text, choice text, right integer, ts text, primary key(week, word));
+        create table if not exists star_goals(
+            id integer primary key, name text not null, cost integer not null, status text default 'open',
+            again integer default 0, created_at text, asked_at text, given_at text);
         create table if not exists mission_config(
             kind text primary key, title text, active integer default 1,
             required integer default 1, prompt text, answer text,
@@ -157,6 +168,7 @@ def init_schema(c: sqlite3.Connection) -> None:
     )
     add_column(c, "questions", "list_tag", "text")
     add_column(c, "questions", "image", "text default ''")  # a picture the parent uploaded (data/question-images)
+    add_column(c, "passages", "image", "text default ''")   # the story's picture (its page's, or the parent's)
     add_column(c, "games", "pause_key", "text default ''")
     add_column(c, "questions", "passage_id", "integer")
     add_column(c, "questions", "evidence", "text default ''")
@@ -177,8 +189,10 @@ def init_schema(c: sqlite3.Connection) -> None:
     for order, kind in enumerate(KINDS):
         if kind in NEW_SUBJECTS:
             title, days = NEW_SUBJECTS[kind]
+            size, needed = NEW_SUBJECT_ROUNDS.get(kind, (None, None))
             c.execute("insert or ignore into mission_config(kind, title, active, required, prompt, answer, "
-                      "sort_order, days) values(?,?,0,1,'','',?,?)", (kind, title, order, days))
+                      "sort_order, days, round_size, round_pass) values(?,?,0,1,'','',?,?,?,?)",
+                      (kind, title, order, days, size, needed))
             continue
         title, prompt, answer, hint = DEFAULT_MISSIONS[kind]
         # Carry forward a question published before mission_config existed.
@@ -212,6 +226,10 @@ def seed_question_bank(c) -> None:
             except ValueError:
                 continue
         set_setting(c, "bank_seeded_measurement", "1")
+    if not get_setting(c, "bank_seeded_facts"):  # all 100 times-table facts, 1 x 1 to 10 x 10 (3.OA.C.7)
+        for raw in facts_bank.questions():
+            add_question(c, "facts", raw, "approved", source="seed")
+        set_setting(c, "bank_seeded_facts", "1")
     for kind in KINDS:
         if get_setting(c, "bank_seeded_" + kind) or kind in NEW_SUBJECTS:
             continue
@@ -300,6 +318,9 @@ def gate(c) -> dict:
     locked = get_setting(c, "rewards_locked") == "1" and (not until or today() <= until)
     override = get_setting(c, "override_day") == today()
     night = in_night(c)
+    unlocked = (not locked) and (not night) and (complete or override)
+    if unlocked:
+        note_rewards_open(c)
     return {
         "missions": missions,
         "night": night,  # bedtime: rewards stay closed and his screen shows the night screen
@@ -308,7 +329,7 @@ def gate(c) -> dict:
         "grounded_until": until if locked else "",
         "rewards_back": rewards_back(until) if locked else "",
         "override": override,
-        "unlocked": (not locked) and (not night) and (complete or override),
+        "unlocked": unlocked,
     }
 
 
@@ -528,12 +549,394 @@ def budget_seconds(c):
     minutes = int(get_setting(c, "reward_minutes", "45"))
     if minutes <= 0:
         return None  # no limit
-    bonus = int(get_setting(c, "bonus_minutes", "0") or 0) if get_setting(c, "bonus_day") == today() else 0
-    return (minutes + bonus) * 60
+    return (day_budget_minutes(c, today(), minutes) + time_bank(c)["left"]) * 60
+
+
+def day_budget_minutes(c, day: str, minutes: int) -> int:
+    """That day's own reward minutes: the daily amount, a parent's "+ minutes" (kept for the latest day only)
+    and minutes earned with routines. Without the weekend time bank."""
+    bonus = int(get_setting(c, "bonus_minutes", "0") or 0) if get_setting(c, "bonus_day") == day else 0
+    return minutes + bonus + earned_minutes(c, day)
+
+
+# --------------------------------------------------------------------------
+# Weekend time bank: reward minutes he didn't use on school days (Mon-Fri) carry over to Saturday and Sunday
+# --------------------------------------------------------------------------
+def time_bank_settings(c) -> dict:
+    try:
+        cap = max(0, min(600, int(get_setting(c, "time_bank_cap", "60") or 0)))
+    except ValueError:
+        cap = 60
+    return {"enabled": get_setting(c, "time_bank", "0") == "1", "cap": cap}
+
+
+def note_rewards_open(c) -> None:
+    """Remember that his rewards were open today (only those days' unused minutes go in the bank)."""
+    key = f"rewards_open_{today()}"
+    if not get_setting(c, key):
+        set_setting(c, key, "1")
+
+
+def used_on(c, day: str) -> float:
+    return c.execute("select coalesce(sum(seconds), 0) from reward_sessions where day=?", (day,)).fetchone()[0]
+
+
+def time_bank(c) -> dict:
+    """{'saved': minutes saved from this week's school days so far (up to the cap), 'left': what he can still use
+    of them today (Saturday: all; Sunday: what Saturday didn't use; other days 0), 'weekend': True on Sat/Sun}."""
+    settings = time_bank_settings(c)
+    minutes = int(get_setting(c, "reward_minutes", "45") or 0)
+    d = date.fromisoformat(today())
+    weekend = d.weekday() >= 5
+    if not settings["enabled"] or minutes <= 0:
+        return {"saved": 0, "left": 0, "weekend": weekend, **settings}
+    monday = d - timedelta(days=d.weekday())
+    saved = 0
+    for k in range(5):
+        day = (monday + timedelta(days=k)).isoformat()
+        if day >= today() or not get_setting(c, f"rewards_open_{day}"):
+            continue  # today isn't over yet; and days his rewards never opened don't count
+        saved += max(0, day_budget_minutes(c, day, minutes) - int(used_on(c, day) // 60))
+    saved = min(saved, settings["cap"])
+    left = 0
+    if d.weekday() == 5:
+        left = saved
+    elif d.weekday() == 6:
+        saturday = (d - timedelta(days=1)).isoformat()
+        over = max(0, int(used_on(c, saturday) // 60) - day_budget_minutes(c, saturday, minutes))
+        left = max(0, saved - over)
+    return {"saved": saved, "left": left, "weekend": weekend, **settings}
+
+
+@app.post("/parent/time-bank", dependencies=[Depends(parent_post)])
+def save_time_bank(enabled: str = Form(""), cap: int = Form(60)):
+    if not 0 <= cap <= 600:
+        raise HTTPException(400, "The most he can save is between 0 and 600 minutes")
+    with database() as c:
+        set_setting(c, "time_bank", "1" if enabled else "0")
+        set_setting(c, "time_bank_cap", str(cap))
+        log(c, f"Weekend time bank {'on' if enabled else 'off'} (up to {cap} minutes)")
+    return back("settings")
+
+
+@app.post("/parent/word-of-day", dependencies=[Depends(parent_post)])
+def save_word_of_day(enabled: str = Form("")):
+    with database() as c:
+        set_setting(c, "word_of_day", "1" if enabled else "0")
+    return back("settings")
+
+
+def earned_minutes(c, day: str) -> int:
+    """Reward minutes he earned for that day (finished routines)."""
+    try:
+        return max(0, int(get_setting(c, f"earned_minutes_{day}", "0") or 0))
+    except ValueError:
+        return 0
+
+
+def earn_minutes(c, day: str, minutes: int) -> None:
+    set_setting(c, f"earned_minutes_{day}", str(min(earned_minutes(c, day) + minutes, 240)))
+
+
+# --------------------------------------------------------------------------
+# Stars, streaks and trophies: his progress, shown on his screen
+# --------------------------------------------------------------------------
+STAR_MILESTONES = (50, 100, 250, 500, 1000, 2500, 5000)
+STREAK_MILESTONES = (3, 7, 14, 30, 60, 100)
+
+
+SKILL_ORDER = {"Needs practice": 0, "Practicing": 1, "Not started": 2, "Mastered": 3}
+
+
+def skills_map(c) -> list:
+    """His approved questions grouped by Common Core standard (or by subject when a question has none), with how
+    he does on them: questions, seen, right first time, mastered, and a plain status."""
+    skills = {}
+    for row in c.execute("""select q.subject, q.payload, s.box, s.seen, s.right_first, s.misses, s.last_result
+                            from questions q left join question_stats s on s.question_id = q.id
+                            where q.status = 'approved'"""):
+        standard = str(json.loads(row["payload"]).get("standard") or "").strip()
+        code, _, about = standard.partition(" ")
+        if not re.match(r"\d", code):
+            code, about = row["subject"].capitalize(), ""
+        skill = skills.setdefault(code, {"code": code, "about": about, "subject": row["subject"], "questions": 0,
+                                         "seen": 0, "tries": 0, "right_first": 0, "mastered": 0, "struggling": 0})
+        skill["about"] = skill["about"] or about
+        skill["questions"] += 1
+        if row["seen"]:
+            skill["seen"] += 1
+            skill["tries"] += row["seen"]
+            skill["right_first"] += row["right_first"] or 0
+            skill["mastered"] += (row["box"] or 0) >= MASTERED_BOX
+            skill["struggling"] += bool(row["misses"]) and row["last_result"] != "first"
+    for skill in skills.values():
+        rate = skill["right_first"] / skill["tries"] if skill["tries"] else None
+        skill["rate"] = None if rate is None else round(rate * 100)
+        if not skill["seen"]:
+            skill["status"] = "Not started"
+        elif skill["mastered"] >= 0.8 * skill["questions"]:
+            skill["status"] = "Mastered"
+        elif rate < 0.6 or skill["struggling"] >= 2:
+            skill["status"] = "Needs practice"
+        else:
+            skill["status"] = "Practicing"
+    return sorted(skills.values(), key=lambda s: (SKILL_ORDER[s["status"]], s["code"]))
+
+
+FACT_STATES = {"known": "Knows it", "learning": "Learning", "missed": "Needs practice", "new": "Not yet"}
+
+
+def facts_grid(c) -> dict:
+    """The times-table grid: rows 1-10 by columns 1-10, each fact 'known' (right first time on its last two
+    tries or more), 'learning', 'missed' (last try not right first time) or 'new'. Never the answers."""
+    state = {}
+    for row in c.execute("""select q.prompt, s.box, s.seen, s.last_result from questions q
+                            left join question_stats s on s.question_id = q.id
+                            where q.subject='facts' and q.status='approved'"""):
+        fact = facts_bank.fact_of(row["prompt"])
+        if not fact:
+            continue
+        if not row["seen"]:
+            value = "new"
+        elif row["last_result"] != "first":
+            value = "missed"
+        elif (row["box"] or 0) >= 2:
+            value = "known"
+        else:
+            value = "learning"
+        state[fact] = value
+    size = facts_bank.SIZE
+    rows = [[{"a": a, "b": b, "state": state.get((a, b), "new")} for b in range(1, size + 1)]
+            for a in range(1, size + 1)]
+    counts = {k: sum(cell["state"] == k for r in rows for cell in r) for k in FACT_STATES}
+    return {"rows": rows, "counts": counts, "total": size * size, "labels": FACT_STATES}
+
+
+def mission_days(c) -> dict:
+    """{day: True if every mission that day was completed} for days with missions."""
+    days = {}
+    for row in c.execute("select day, min(status = 'complete') as done from missions group by day"):
+        days[row["day"]] = bool(row["done"])
+    return days
+
+
+def progress_summary(c) -> dict:
+    """Stars (1 per first-try answer, 5 per finished mission, 3 per finished routine), the current and best
+    streak of days with every mission done, and the trophies those have earned."""
+    first = c.execute("select count(*) from answer_log where result='first'").fetchone()[0]
+    missions = c.execute("select count(*) from missions where status='complete'").fetchone()[0]
+    routines = c.execute("select count(*) from settings where key like 'routine\\_%\\_finished\\_%' escape '\\'"
+                         ).fetchone()[0]
+    words = c.execute("select count(*) from word_answers where right=1").fetchone()[0]
+    stars = first + 5 * missions + 3 * routines + words
+    days = mission_days(c)
+    streak = best = run = 0
+    previous = None
+    for day in sorted(days):
+        current = date.fromisoformat(day)
+        if not days[day]:
+            run = 0
+        elif run and previous and (current - previous).days == 1:
+            run += 1  # the day after a finished day
+        else:
+            run = 1
+        best = max(best, run)
+        previous = current
+    # The current streak ends today if today is done, otherwise yesterday (today can still be finished).
+    check = date.fromisoformat(today())
+    if not days.get(check.isoformat()):
+        check -= timedelta(days=1)
+    while days.get(check.isoformat()):
+        streak += 1
+        check -= timedelta(days=1)
+    trophies = [f"{n} stars" for n in STAR_MILESTONES if stars >= n] + \
+               [f"{n}-day streak" for n in STREAK_MILESTONES if best >= n]
+    spent = c.execute("select coalesce(sum(cost), 0) from star_goals where status='given'").fetchone()[0]
+    return {"stars": stars, "available": max(0, stars - spent), "spent": spent, "streak": streak,
+            "best_streak": best, "trophies": trophies}
+
+
+# --------------------------------------------------------------------------
+# Star goals: something he saves his stars for ("Pizza night: 200 stars"); a parent gives it when he gets there
+# --------------------------------------------------------------------------
+MAX_GOALS = 12
+
+
+def star_goals(c) -> list:
+    return [dict(r) for r in c.execute(
+        "select id, name, cost, status, again from star_goals where status in ('open', 'asked') order by cost, id")]
+
+
+def goal_state(c, progress: dict = None):
+    """His chosen goal with how far he is, or None."""
+    progress = progress or progress_summary(c)
+    goal_id = get_setting(c, "goal_id")
+    row = c.execute("select id, name, cost, status from star_goals where id=? and status in ('open','asked')",
+                    (goal_id or -1,)).fetchone()
+    if not row:
+        return None
+    have = progress["available"]
+    return {**dict(row), "have": min(have, row["cost"]), "percent": min(100, round(100 * have / row["cost"])),
+            "reached": have >= row["cost"], "asked": row["status"] == "asked"}
+
+
+@app.post("/goal/choose")
+async def goal_choose(request: Request):
+    if not is_local(request):
+        raise HTTPException(403)
+    try:
+        goal_id = (await request.json()).get("id")
+    except (ValueError, AttributeError):
+        goal_id = None
+    if not isinstance(goal_id, int) or isinstance(goal_id, bool):
+        raise HTTPException(400)
+    with database() as c:
+        current = goal_state(c)
+        if current and current["asked"]:
+            raise HTTPException(409, "A parent is still answering about your goal")
+        if not c.execute("select 1 from star_goals where id=? and status='open'", (goal_id,)).fetchone():
+            raise HTTPException(404)
+        set_setting(c, "goal_id", str(goal_id))
+    return {"ok": True}
+
+
+@app.post("/goal/ask")
+def goal_ask(request: Request):
+    if not is_local(request):
+        raise HTTPException(403)
+    with database() as c:
+        goal = goal_state(c)
+        if not goal or not goal["reached"]:
+            raise HTTPException(409, "Keep going! You don't have enough stars yet")
+        if goal["asked"]:
+            return {"message": "A parent knows. Let's wait!"}
+        c.execute("update star_goals set status='asked', asked_at=? where id=?",
+                  (datetime.now().isoformat(timespec="seconds"), goal["id"]))
+        log(c, f"He reached his star goal: {goal['name']} ({goal['cost']} stars)")
+        alert(c, "goal", "Star goal reached", f"He saved {goal['cost']} stars for: {goal['name']}. "
+                                                "Open Lesson Gate to give it.")
+    return {"message": "Yay! A parent will give it to you soon."}
+
+
+@app.post("/parent/goals", dependencies=[Depends(parent_post)])
+def add_goal(name: str = Form(...), cost: int = Form(...), again: str = Form("")):
+    name = clean(name, 60)
+    if not name:
+        raise HTTPException(400, "Write what the goal is")
+    if not 1 <= cost <= 100000:
+        raise HTTPException(400, "Stars must be between 1 and 100000")
+    with database() as c:
+        if len(star_goals(c)) >= MAX_GOALS:
+            raise HTTPException(400, f"Up to {MAX_GOALS} goals at a time")
+        c.execute("insert into star_goals(name, cost, again, created_at) values(?,?,?,?)",
+                  (name, cost, int(bool(again)), datetime.now().isoformat(timespec="seconds")))
+        log(c, f"Star goal added: {name} ({cost} stars)")
+    return back("today")
+
+
+@app.post("/parent/goals/{goal_id}/delete", dependencies=[Depends(parent_post)])
+def delete_goal(goal_id: int):
+    with database() as c:
+        c.execute("update star_goals set status='removed' where id=? and status in ('open','asked')", (goal_id,))
+        if get_setting(c, "goal_id") == str(goal_id):
+            set_setting(c, "goal_id", "")
+    return back("today")
+
+
+@app.post("/parent/goals/{goal_id}/answer", dependencies=[Depends(parent_post)])
+def answer_goal(goal_id: int, answer: str = Form(...)):
+    if answer not in ("give", "later"):
+        raise HTTPException(400)
+    with database() as c:
+        row = c.execute("select * from star_goals where id=? and status='asked'", (goal_id,)).fetchone()
+        if not row:
+            raise HTTPException(409, "That goal isn't waiting")
+        if answer == "later":
+            c.execute("update star_goals set status='open', asked_at=null where id=?", (goal_id,))
+            log(c, f"Star goal not given yet: {row['name']}")
+            return back("today")
+        if progress_summary(c)["available"] < row["cost"]:
+            raise HTTPException(409, "He doesn't have enough stars for it any more")
+        c.execute("update star_goals set status='given', given_at=? where id=?",
+                  (datetime.now().isoformat(timespec="seconds"), goal_id))
+        set_setting(c, "goal_id", "")
+        if row["again"]:  # one he can save up for again
+            c.execute("insert into star_goals(name, cost, again, created_at) values(?,?,1,?)",
+                      (row["name"], row["cost"], datetime.now().isoformat(timespec="seconds")))
+        log(c, f"Star goal given: {row['name']} ({row['cost']} stars spent)")
+    return back("today")
 
 
 def used_seconds(c) -> float:
+    """Reward time used today (time moved to his Nintendo Switch is a closed 'switch' row, so it counts too)."""
     return c.execute("select coalesce(sum(seconds), 0) from reward_sessions where day=?", (today(),)).fetchone()[0]
+
+
+# --------------------------------------------------------------------------
+# Nintendo Switch: he can move some of his reward time to his Switch, where it becomes extra play time for
+# today on top of the Switch's own daily allotment (which Lesson Gate never changes). switch_control.py does
+# the talking to Nintendo.
+# --------------------------------------------------------------------------
+SWITCH_CHOICES = (15, 30, 60)
+SWITCH_MAX_GRANT = 180  # one move at most 3 hours, when there is no daily budget to limit it
+_switch_lock = threading.Lock()
+
+
+def switch_settings(c) -> dict:
+    token = get_setting(c, "switch_token")
+    try:
+        status = json.loads(get_setting(c, "switch_status") or "{}")
+        consoles = json.loads(get_setting(c, "switch_devices") or "[]")
+    except ValueError:
+        status, consoles = {}, []
+    if isinstance(status, dict) and status.get("at"):
+        status["when"] = datetime.fromtimestamp(float(status["at"])).strftime("%H:%M")
+    return {"enabled": get_setting(c, "switch_enabled") == "1", "connected": bool(token), "token": token,
+            "device": get_setting(c, "switch_device"), "devices": consoles if isinstance(consoles, list) else [],
+            "timezone": get_setting(c, "switch_timezone") or local_timezone(),
+            "status": status if isinstance(status, dict) else {},
+            "login_started": now_ts() - float(get_setting(c, "switch_login_at", "0") or 0) < 15 * 60,
+            "login_url": get_setting(c, "switch_login_url")}
+
+
+def switch_ready(c) -> bool:
+    s = switch_settings(c)
+    return s["enabled"] and s["connected"] and bool(s["device"])
+
+
+def switch_given_today(c) -> int:
+    return int(c.execute("select coalesce(sum(seconds), 0) from reward_sessions where day=? and service='switch'",
+                         (today(),)).fetchone()[0] // 60)
+
+
+def switch_choices(c) -> list:
+    """The minute amounts he may move right now: 15/30/60 that fit his time left, plus all he has left."""
+    remaining = remaining_seconds(c)
+    if remaining is None:
+        return list(SWITCH_CHOICES)
+    left = int(remaining // 60)
+    return [m for m in SWITCH_CHOICES if m < left] + ([left] if left > 0 else [])
+
+
+def local_timezone() -> str:
+    """The Pi's time zone name (like America/Chicago), which Nintendo needs to know which day it is."""
+    try:
+        name = Path("/etc/timezone").read_text().strip()
+        if name:
+            return name
+    except OSError:
+        pass
+    try:
+        return str(Path("/etc/localtime").resolve()).split("zoneinfo/", 1)[1]
+    except (OSError, IndexError):
+        return "America/New_York"
+
+
+def save_switch_status(c, status: dict) -> None:
+    old = switch_settings(c)["status"]
+    set_setting(c, "switch_status", json.dumps({"at": now_ts(), **status}))
+    if status.get("error") and status["error"] != old.get("error"):
+        log(c, f"Nintendo Switch: {status['error']}")
 
 
 def remaining_seconds(c):
@@ -647,6 +1050,76 @@ def parse_clock_time(text: str):
     return (int(m.group(1)), int(m.group(2))) if m else None
 
 
+# --------------------------------------------------------------------------
+# Morning and evening routines: a checklist on his screen at set times, ticked off by him
+# --------------------------------------------------------------------------
+ROUTINE_REWARD = 5  # default bonus minutes for finishing a routine (morning: today; evening: tomorrow)
+ROUTINES = {
+    "morning": {"title": "Morning routine", "start": "06:00", "end": "08:00",
+                "items": ["Get dressed", "Eat breakfast", "Brush your teeth", "Pack your backpack"]},
+    "evening": {"title": "Evening routine", "start": "20:00", "end": "21:00",
+                "items": ["Put on pajamas", "Brush your teeth", "Pack your backpack for tomorrow", "Tidy your room"]},
+}
+
+
+def routine_day() -> str:
+    """Today's date by the same clock as the routine times (ticks reset every day)."""
+    return datetime.fromtimestamp(now_ts()).date().isoformat()
+
+
+def routine_settings(c, name: str) -> dict:
+    default = ROUTINES[name]
+    items = [line.strip() for line in get_setting(c, f"routine_{name}_items", "\n".join(default["items"])).splitlines()
+             if line.strip()]
+    try:
+        reward = max(0, min(60, int(get_setting(c, f"routine_{name}_reward", str(ROUTINE_REWARD)))))
+    except ValueError:
+        reward = ROUTINE_REWARD
+    return {"name": name, "title": default["title"], "enabled": get_setting(c, f"routine_{name}_enabled", "1") == "1",
+            "reward": reward,
+            "start": get_setting(c, f"routine_{name}_start", default["start"]),
+            "end": get_setting(c, f"routine_{name}_end", default["end"]), "items": items}
+
+
+def routine_done(c, name: str) -> list:
+    """The tasks he has ticked today (reset every day)."""
+    try:
+        done = json.loads(get_setting(c, f"routine_{name}_done_{routine_day()}") or "[]")
+    except ValueError:
+        done = []
+    return [item for item in done if isinstance(item, str)]
+
+
+def routine_status(c, name: str) -> dict:
+    r = routine_settings(c, name)
+    done = [item for item in routine_done(c, name) if item in r["items"]]
+    start, end = parse_clock_time(r["start"]), parse_clock_time(r["end"])
+    moment = datetime.fromtimestamp(now_ts())
+    now = (moment.hour, moment.minute)
+    is_open = bool(r["enabled"] and r["items"] and start and end and start <= now < end)
+    return {**r, "done": done, "complete": len(done) == len(r["items"]) and bool(r["items"]), "open": is_open,
+            "finished_at": get_setting(c, f"routine_{name}_finished_{routine_day()}")}
+
+
+def active_routine(c):
+    """The routine whose time it is now and that he hasn't finished: his screen shows it (not in maintenance)."""
+    if in_maintenance(c):
+        return None
+    for name in ROUTINES:
+        status = routine_status(c, name)
+        if status["open"] and not status["complete"]:
+            return status
+    return None
+
+
+def screen_sleep_minutes(c) -> int:
+    """Minutes without keyboard or mouse before the Pi's screen sleeps (0 = never). Default 30."""
+    try:
+        return max(0, min(240, int(get_setting(c, "screen_sleep_minutes", "30"))))
+    except ValueError:
+        return 30
+
+
 def night_settings(c) -> dict:
     return {"enabled": get_setting(c, "night_enabled") == "1", "start": get_setting(c, "night_start", "20:00"),
             "end": get_setting(c, "night_end", "07:00"), "playlist": get_setting(c, "night_playlist")}
@@ -684,6 +1157,44 @@ def in_night(c) -> bool:
     return night_scheduled(night_settings(c), moment)
 
 
+BEDTIME_WARNING = 10  # minutes before night time starts: "Ten minutes until bedtime."
+
+
+def bedtime_warning(c) -> str:
+    """The spoken warning, once per night, in the 10 minutes before night time starts by the schedule
+    (not when a parent has switched tonight off, and not in maintenance mode). "" otherwise."""
+    night = night_settings(c)
+    start = parse_clock_time(night["start"])
+    if not night["enabled"] or not start or in_maintenance(c) or in_night(c):
+        return ""
+    moment = datetime.fromtimestamp(now_ts())
+    begins = moment.replace(hour=start[0], minute=start[1], second=0, microsecond=0)
+    if begins <= moment:
+        begins += timedelta(days=1)
+    if (begins - moment).total_seconds() > BEDTIME_WARNING * 60:
+        return ""
+    try:
+        override = json.loads(get_setting(c, "night_override") or "{}")
+    except ValueError:
+        override = {}
+    if isinstance(override, dict) and override.get("mode") == "off" and float(override.get("until") or 0) > begins.timestamp():
+        return ""
+    key = str(int(begins.timestamp()))
+    if get_setting(c, "bedtime_warned") == key:
+        return ""
+    set_setting(c, "bedtime_warned", key)
+    return "Ten minutes until bedtime."
+
+
+def night_key(c) -> str:
+    """Names tonight (by its morning), so his "video off" choice lasts until the morning and no longer."""
+    return str(int(next_morning_ts(c, datetime.fromtimestamp(now_ts()))))
+
+
+def night_video_on(c) -> bool:
+    return get_setting(c, "night_video_off") != night_key(c)
+
+
 def night_entry(line: str):
     """One line of the night list: ("playlist", id) or ("video", id); None if it isn't a YouTube link."""
     line = (line or "").strip()
@@ -711,12 +1222,12 @@ def night_embed_url(text: str) -> str:
     first = random.choice(entries)
     if first[0] == "playlist":
         return (f"https://www.youtube-nocookie.com/embed/videoseries?list={first[1]}"
-                "&autoplay=1&loop=1&rel=0&playsinline=1")
+                "&autoplay=1&loop=1&rel=0&playsinline=1&controls=0&disablekb=1&fs=0&iv_load_policy=3&modestbranding=1")
     videos = list(dict.fromkeys(vid for kind, vid in entries if kind == "video"))
     random.shuffle(videos)
     order = [first[1]] + [v for v in videos if v != first[1]]
     return (f"https://www.youtube-nocookie.com/embed/{order[0]}?autoplay=1&loop=1&playlist={','.join(order)}"
-            "&rel=0&playsinline=1")
+            "&rel=0&playsinline=1&controls=0&disablekb=1&fs=0&iv_load_policy=3&modestbranding=1")  # no controls, keyboard or full-screen button: he can't change it
 
 
 STOP_WORDS = {"grounded": "Grounded Mode is on, so rewards are off for now. You can still do your missions.",
@@ -751,7 +1262,12 @@ async def kiosk_heartbeat(request: Request):
         set_setting(c, "guard_seen", str(int(now_ts())))
         guard = data.get("guard") if isinstance(data, dict) else None
         set_setting(c, "guard_version", str(guard if isinstance(guard, int) and not isinstance(guard, bool) else 1))
-        reply = {"active": False, "action": "none", "steamlink_process": steamlink_process_name()}
+        reply = {"active": False, "action": "none", "steamlink_process": steamlink_process_name(),
+                 # The screen may sleep only on the Lesson Gate screen: no reward open (a controller or a video
+                 # shows no keyboard or mouse use), not night time (its videos), not maintenance mode.
+                 "screen_sleep_after": screen_sleep_minutes(c) * 60,
+                 "screen_sleep_ok": not (in_maintenance(c) or open_session(c) or active_routine(c)
+                                         or (in_night(c) and night_video_on(c)))}
         maintenance = in_maintenance(c)
         if maintenance:  # the guard closes the kiosk browser; kiosk.sh waits instead of reopening it
             cancel_app = end_session(c, "maintenance")
@@ -761,6 +1277,9 @@ async def kiosk_heartbeat(request: Request):
                 and now_ts() - session["started_ts"] > STEAM_START_GRACE:
             cancel_app = end_session(c, "closed")  # he quit Steam Link (perhaps before the game even started)
             session = None
+        announce = bedtime_warning(c)
+        if announce:
+            reply["announce"] = announce
         if steam_running and not maintenance and not (session and session["service"] == "games"):
             # No game is open (it ended, or a close was missed): Steam Link must not keep streaming behind the
             # kiosk. Outside maintenance mode only, so a parent can still use it on the desktop.
@@ -776,6 +1295,8 @@ async def kiosk_heartbeat(request: Request):
                 cancel_app = end_session(c, "parent_paused" if paused else "time_up")
                 log(c, f"Reward closed: {paused} ({session['label']})" if paused
                     else f"Reward time used up ({session['label']})")
+                if not paused and once_today(c, "time_up"):
+                    alert(c, "time_up", "Time is up", "Today's reward time is used up.")
                 pause_key = session["pause_key"] if session["service"] == "games" else ""
                 reply.update(action="stop", delay=2 if pause_key else 0,
                              say=STOP_WORDS.get(paused, "Rewards are paused by a parent.") if paused
@@ -871,6 +1392,108 @@ def sync_url_policy(c) -> None:
     set_setting(c, "policy_hash", digest)
 
 
+# --------------------------------------------------------------------------
+# Word of the day, and a word quiz from Friday to Sunday on that week's Monday-Thursday words
+# --------------------------------------------------------------------------
+QUIZ_DAYS = (4, 5, 6)  # Friday, Saturday, Sunday
+
+
+def words_on(c) -> bool:
+    return get_setting(c, "word_of_day", "1") == "1"
+
+
+def week_start(day: str) -> str:
+    d = date.fromisoformat(day)
+    return (d - timedelta(days=d.weekday())).isoformat()
+
+
+def quiz_words(c) -> list:
+    """This week's Monday-Thursday words, on Friday to Sunday (empty on other days)."""
+    d = date.fromisoformat(today())
+    if d.weekday() not in QUIZ_DAYS:
+        return []
+    monday = d - timedelta(days=d.weekday())
+    return [words_bank.word_for((monday + timedelta(days=k)).isoformat()) for k in range(4)]
+
+
+def word_quiz_state(c) -> dict:
+    """{'words': this quiz's words, 'answered': {word: right}, 'left': words not answered yet}."""
+    words = quiz_words(c)
+    week = week_start(today())
+    answered = {r["word"]: bool(r["right"]) for r in c.execute(
+        "select word, right from word_answers where week=?", (week,))}
+    return {"words": words, "answered": answered, "week": week,
+            "left": [w for w in words if w["word"] not in answered],
+            "right": sum(answered.get(w["word"], False) for w in words)}
+
+
+def word_card(c):
+    """What his screen shows for words: today's word (never on quiz days' second view: the quiz is its own page)."""
+    if not words_on(c):
+        return None
+    quiz = word_quiz_state(c)
+    return {**words_bank.word_for(today()), "quiz_left": len(quiz["left"]), "quiz_total": len(quiz["words"]),
+            "quiz_right": quiz["right"]}
+
+
+def quiz_choices(word: dict) -> list:
+    """The right meaning and two others, in an order that doesn't give the answer away (fixed for the week, so
+    reloading the page doesn't help)."""
+    others = words_bank.meanings_except(word["word"])
+    rng = random.Random(f"{word['word']}:{len(others)}")
+    choices = [word["meaning"]] + rng.sample(others, 2)
+    rng.shuffle(choices)
+    return choices
+
+
+@app.get("/word/speak")
+def word_speak():
+    """Today's word, read aloud: the word, what it means, and the example sentence."""
+    with database() as c:
+        if not words_on(c):
+            raise HTTPException(404)
+        w = words_bank.word_for(today())
+    if not speech_available():
+        raise HTTPException(404)
+    return speech_response(f"{w['word']}. {w['word']} means {w['meaning']}. {w['sentence']}", slow=False)
+
+
+@app.get("/word/quiz")
+def word_quiz_next():
+    """The next quiz word with three meanings to choose from (which one is right stays on the Pi)."""
+    with database() as c:
+        if not words_on(c) or in_night(c):
+            raise HTTPException(404)
+        quiz = word_quiz_state(c)
+    if not quiz["left"]:
+        return {"done": True, "right": quiz["right"], "total": len(quiz["words"])}
+    word = quiz["left"][0]
+    return {"done": False, "word": word["word"], "choices": quiz_choices(word),
+            "number": len(quiz["words"]) - len(quiz["left"]) + 1, "total": len(quiz["words"])}
+
+
+@app.post("/word/quiz")
+async def word_quiz_answer(request: Request):
+    try:
+        body = await request.json()
+        word, choice = str(body.get("word", "")), str(body.get("choice", ""))
+    except (ValueError, AttributeError):
+        raise HTTPException(400)
+    with database() as c:
+        if not words_on(c) or in_night(c):
+            raise HTTPException(404)
+        quiz = word_quiz_state(c)
+        entry = next((w for w in quiz["left"] if w["word"] == word), None)
+        if entry is None:
+            raise HTTPException(409, "That word is already done")
+        right = choice == entry["meaning"]
+        c.execute("insert or ignore into word_answers(week, word, choice, right, ts) values(?,?,?,?,?)",
+                  (quiz["week"], word, choice[:200], int(right), datetime.now().isoformat(timespec="seconds")))
+        if len(quiz["left"]) == 1:
+            log(c, f"Word quiz done: {quiz['right'] + right} of {len(quiz['words'])} right")
+    return {"right": right, "meaning": entry["meaning"], "sentence": entry["sentence"]}
+
+
 # (passage read-aloud route is defined with the round routes below)
 # --------------------------------------------------------------------------
 # Child routes
@@ -885,13 +1508,21 @@ def child(request: Request, m: str = "", practice: str = ""):
         name = get_setting(c, "child_name", "Buddy")
         remaining = remaining_seconds(c)
         sync_url_policy(c)
+        routine = active_routine(c)
+        if routine or state["night"]:
+            state_key = child_state_key(c)
         if state["night"]:
             night = night_settings(c)
-            state_key = child_state_key(c)
+            video_on = night_video_on(c)
+    if routine:  # his morning or evening checklist comes first (before the night screen)
+        response = templates.TemplateResponse(request, "routine.html", {
+            "child_name": name, "routine": routine, "state_key": state_key})
+        response.headers["Cache-Control"] = "no-store"
+        return response
     if state["night"]:
         response = templates.TemplateResponse(request, "night.html", {
             "child_name": name, "embed": night_embed_url(night["playlist"]), "ends": night["end"],
-            "state_key": state_key})
+            "state_key": state_key, "video_on": video_on})
         response.headers["Cache-Control"] = "no-store"
         return response
     missions = state["missions"]
@@ -899,7 +1530,7 @@ def child(request: Request, m: str = "", practice: str = ""):
     selected = None
     if practice == "1":  # a finished mission, again just for practice (it changes nothing about today)
         selected = next((x for x in missions if x["kind"] == m and x["status"] == "complete"), None)
-    if not selected and not state["unlocked"] and pending:
+    if not selected and not state["unlocked"] and pending and m not in ("words", "goals"):
         selected = next((x for x in pending if x["kind"] == m), pending[0])
     practicing = bool(selected and selected["status"] == "complete")
     games, sites = [], []
@@ -915,11 +1546,26 @@ def child(request: Request, m: str = "", practice: str = ""):
     show_games = state["unlocked"] and games_on and m == "games" and not time_up
     with database() as c:
         state_key = child_state_key(c)
+        progress = progress_summary(c)
+        settings = alert_settings(c)
+        can_ask = settings["enabled"] and bool(settings["topic"]) and "request" in settings["kinds"]
+        request_state = time_request(c).get("status", "")
+        switch_on = state["unlocked"] and not time_up and switch_ready(c)
+        switch_options = switch_choices(c) if switch_on and m == "switch" else []
+        facts = facts_grid(c) if selected and selected["kind"] == "facts" else None
+        word = word_card(c)
+        goal = goal_state(c, progress)
+        bank = time_bank(c)
+        goals = star_goals(c)
     response = templates.TemplateResponse(
         request,
         "child.html",
         {"child_name": name, "missions": missions, "selected": selected, "state": state,
          "show_games": show_games, "games": games, "sites": sites, "practicing": practicing,
+         "progress": progress, "can_ask": can_ask, "time_request": request_state, "switch_on": switch_on,
+         "show_switch": switch_on and m == "switch", "switch_options": switch_options,
+         "facts": facts, "word": word, "show_words": bool(word and m == "words" and word["quiz_total"]),
+         "goal": goal, "goals": goals, "show_goals": m == "goals" and bool(goals), "bank": bank,
          "games_on": games_on, "youtube_on": youtube_on, "time_up": time_up,
          "minutes_left": None if remaining is None else int((remaining + 59) // 60), "state_key": state_key},
     )
@@ -1096,7 +1742,7 @@ def round_current(kind: str, practice: str = ""):
         if rnd["passage_id"]:
             p = c.execute("select * from passages where id=?", (rnd["passage_id"],)).fetchone()
             reply["passage"] = {"title": p["title"] or "", "body": p["body"], "credit": p["source_title"] or "",
-                                "can_speak": speech_available()}
+                                "can_speak": speech_available(), "has_image": bool(p["image"])}
         return reply
 
 
@@ -1181,10 +1827,17 @@ async def round_answer(kind: str, request: Request, practice: str = ""):
                 c.execute("delete from rounds where mission_id=?", (mission["id"],))
                 log(c, f"{kind} completed ({right}/{total})")
                 sync_url_policy(c)  # rewards may now be open
+                if gate(c)["complete"] and once_today(c, "done"):
+                    alert(c, "done", "Missions done", "All of today's missions are done.")
                 reply.update(complete=True, message=f"Mission complete! You got {right} of {total}.")
             else:
                 c.execute("delete from rounds where mission_id=?", (mission["id"],))
                 log(c, f"{kind} round not passed ({right}/{total}); new set offered")
+                fails = int(get_setting(c, f"fails_{kind}_{today()}", "0") or 0) + 1
+                set_setting(c, f"fails_{kind}_{today()}", str(fails))
+                if fails >= 2 and once_today(c, f"stuck_{kind}"):
+                    alert(c, "stuck", "Stuck on a mission", f"He has not passed {kind} after {fails} tries today. "
+                                                            "He might like some help.")
                 reply.update(round_failed=True, message=f"You got {right} of {total}. Let's try a fresh set!")
         reply.update({"position": position, "total": total, "results": results})
         return reply
@@ -1708,6 +2361,15 @@ def parent(request: Request):
                 "rewards": allowed_patterns(c, True),
             },
             "screen": screen_time_summary(c),
+            "screen_sleep": screen_sleep_minutes(c),
+            "nintendo": {**switch_settings(c), "token": ""},  # never into the page
+            "routines": [routine_status(c, name) for name in ROUTINES],
+            "progress": progress_summary(c),
+            "goals": star_goals(c), "goal": goal_state(c),
+            "time_bank": time_bank(c), "word_of_day": words_on(c), "word_today": words_bank.word_for(today()),
+            "skills": skills_map(c),
+            "facts": facts_grid(c),
+            "alerts": alert_settings(c), "alert_kinds": ALERT_KINDS, "time_request": time_request(c),
             "night": {**night_settings(c), "on": in_night(c),
                       "playable": bool(night_embed_url(night_settings(c)["playlist"]))},
             "kinds": KINDS,
@@ -1876,6 +2538,227 @@ def save_night(enabled: str = Form(""), start: str = Form(...), end: str = Form(
                            ("night_end", end.strip()), ("night_playlist", playlist)):
             set_setting(c, key, value)
         log(c, f"Night mode {'on' if enabled else 'off'}: {start.strip()} to {end.strip()}")
+    return back("settings")
+
+
+@app.post("/routine/{name}/check")
+async def routine_check(name: str, request: Request):
+    """He ticks (or unticks) one task of the routine on his screen."""
+    if not is_local(request):
+        raise HTTPException(403)
+    if name not in ROUTINES:
+        raise HTTPException(404)
+    try:
+        data = await request.json()
+        item, done = str(data["item"]), data.get("done") is True
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise HTTPException(400)
+    with database() as c:
+        status = routine_status(c, name)
+        if item not in status["items"]:
+            raise HTTPException(400, "Unknown task")
+        ticked = [i for i in status["done"] if i != item] + ([item] if done else [])
+        set_setting(c, f"routine_{name}_done_{routine_day()}", json.dumps(ticked))
+        complete = len(ticked) == len(status["items"])
+        reward = ""
+        if complete and not status["complete"] and not get_setting(c, f"routine_{name}_finished_{routine_day()}"):
+            set_setting(c, f"routine_{name}_finished_{routine_day()}", datetime.fromtimestamp(now_ts()).strftime("%H:%M"))
+            if status["reward"]:  # bonus reward time: the morning's for today, the evening's for tomorrow
+                day = date.fromisoformat(routine_day())
+                when = day if name == "morning" else day + timedelta(days=1)
+                earn_minutes(c, when.isoformat(), status["reward"])
+                reward = f"+{status['reward']} minutes of reward time {'today' if name == 'morning' else 'tomorrow'}!"
+            log(c, f"{status['title']} done" + (f" ({reward})" if reward else ""))
+            alert(c, "routine", f"{status['title']} done", f"He finished his {status['title'].lower()}.")
+    return {"done": ticked, "complete": complete, "reward": reward}
+
+
+@app.post("/parent/routine/{name}", dependencies=[Depends(parent_post)])
+def save_routine(name: str, enabled: str = Form(""), start: str = Form(...), end: str = Form(...),
+                 items: str = Form(""), reward: int = Form(ROUTINE_REWARD)):
+    if name not in ROUTINES:
+        raise HTTPException(404)
+    begin, finish = parse_clock_time(start), parse_clock_time(end)
+    if not begin or not finish:
+        raise HTTPException(400, "Choose a start and an end time, like 06:00 and 08:00")
+    if begin >= finish:
+        raise HTTPException(400, "The routine must end after it starts, on the same day (like 20:00 to 21:00)")
+    if not 0 <= reward <= 60:
+        raise HTTPException(400, "Bonus minutes must be 0 to 60")
+    tasks = list(dict.fromkeys(clean(line, 60) for line in items.splitlines() if clean(line, 60)))
+    if not 1 <= len(tasks) <= 12:
+        raise HTTPException(400, "Give the routine 1 to 12 tasks, one per line")
+    with database() as c:
+        for key, value in (("enabled", "1" if enabled else "0"), ("start", start.strip()), ("end", end.strip()),
+                           ("items", "\n".join(tasks)), ("reward", str(reward))):
+            set_setting(c, f"routine_{name}_{key}", value)
+        log(c, f"{ROUTINES[name]['title']} saved: {start.strip()} to {end.strip()}, {len(tasks)} tasks")
+    return back("settings")
+
+
+@app.post("/night/video")
+async def night_video(request: Request):
+    """His own button on the night screen: video off (until the morning, or until he turns it back on) or on."""
+    if not is_local(request):
+        raise HTTPException(403)
+    try:
+        on = (await request.json()).get("on") is True
+    except (ValueError, AttributeError):
+        raise HTTPException(400)
+    with database() as c:
+        if not in_night(c):
+            raise HTTPException(409, "It isn't night time")
+        set_setting(c, "night_video_off", "" if on else night_key(c))
+        log(c, "Night video turned " + ("back on" if on else "off") + " by him")
+    return {"on": on}
+
+
+@app.post("/parent/switch/login/start", dependencies=[Depends(parent_post)])
+def switch_login_start(request: Request):
+    """Step 1: a Nintendo sign-in link for the parent to open."""
+    try:
+        url, verifier = switch_control.start_login()
+    except switch_control.SwitchError as error:
+        raise HTTPException(502, str(error))
+    with database() as c:
+        set_setting(c, "switch_login_verifier", verifier)
+        set_setting(c, "switch_login_url", url)
+        set_setting(c, "switch_login_at", str(now_ts()))
+    request.session["flash"] = "Open the Nintendo sign-in link below, then paste back the link it gives you."
+    return back("settings")
+
+
+@app.post("/parent/switch/login/finish", dependencies=[Depends(parent_post)])
+def switch_login_finish(request: Request, link: str = Form(...)):
+    """Step 2: the "Select this person" link the parent copied, traded for a login kept on the Pi."""
+    link = link.strip()
+    if not link.startswith("npf54789befb391a838://auth"):
+        raise HTTPException(400, "Paste the link from the red \"Select this person\" button (it starts with npf54789befb391a838://auth)")
+    with database() as c:
+        s = switch_settings(c)
+        verifier = get_setting(c, "switch_login_verifier")
+    if not (verifier and s["login_started"]):
+        raise HTTPException(400, "Start the Nintendo sign-in again (the link is only good for 15 minutes)")
+    try:
+        token = switch_control.finish_login(verifier, link)
+        consoles = switch_control.devices(token, s["timezone"])
+    except switch_control.SwitchError as error:
+        raise HTTPException(502, str(error))
+    with database() as c:
+        set_setting(c, "switch_token", token)
+        for key in ("switch_login_verifier", "switch_login_url", "switch_login_at"):
+            set_setting(c, key, "")
+        set_setting(c, "switch_devices", json.dumps([{"id": d["id"], "name": d["name"], "model": d["model"]}
+                                                     for d in consoles]))
+        if len(consoles) == 1:
+            set_setting(c, "switch_device", consoles[0]["id"])
+        log(c, f"Nintendo account connected ({len(consoles)} console{'' if len(consoles) == 1 else 's'})")
+    request.session["flash"] = (f"Connected. Found {len(consoles)} console{'' if len(consoles) == 1 else 's'}. "
+                                "Choose his Switch and switch it on below.")
+    return back("settings")
+
+
+@app.post("/parent/switch/settings", dependencies=[Depends(parent_post)])
+def switch_save(enabled: str = Form(""), device: str = Form(""), timezone: str = Form("")):
+    with database() as c:
+        s = switch_settings(c)
+        if device and device not in {d["id"] for d in s["devices"]}:
+            raise HTTPException(400, "Choose one of the consoles on the account")
+        timezone = timezone.strip()
+        if timezone and not re.fullmatch(r"[A-Za-z_]+(/[A-Za-z0-9_+-]+){0,2}", timezone):
+            raise HTTPException(400, "Write the time zone like America/Chicago")
+        set_setting(c, "switch_enabled", "1" if enabled else "0")
+        if device:
+            set_setting(c, "switch_device", device)
+        set_setting(c, "switch_timezone", timezone)
+        log(c, f"Nintendo Switch reward {'on' if enabled else 'off'}")
+    return back("settings")
+
+
+@app.post("/parent/switch/check", dependencies=[Depends(parent_post)])
+def switch_check(request: Request):
+    """Read his Switch's day from Nintendo (played, its own limit, extra time) without changing anything."""
+    with database() as c:
+        s = switch_settings(c)
+    if not (s["connected"] and s["device"]):
+        raise HTTPException(409, "Connect the Nintendo account and choose his Switch first")
+    try:
+        consoles = {d["id"]: d for d in switch_control.devices(s["token"], s["timezone"])}
+        console = consoles.get(s["device"])
+        if console is None:
+            raise switch_control.SwitchError("That Switch is no longer on the Nintendo account. Choose it again.")
+        status = {"played": console["played"], "limit": console["limit"], "extra": console["extra"], "error": ""}
+        message = (f"{console['name']}: played {console['played']} min today, its own limit "
+                   f"{'none' if console['limit'] is None else str(console['limit']) + ' min'}, "
+                   f"extra time {console['extra']} min.")
+    except switch_control.SwitchError as error:
+        status, message = {"error": str(error)}, str(error)
+    with database() as c:
+        save_switch_status(c, status)
+    request.session["flash"] = "Nintendo Switch: " + message
+    return back("settings")
+
+
+@app.post("/switch/grant")
+async def switch_grant(request: Request):
+    """His choice on the Switch tile: move some of his reward time to the Switch as extra play time today."""
+    if not is_local(request):
+        raise HTTPException(403)
+    try:
+        minutes = (await request.json()).get("minutes")
+    except (ValueError, AttributeError):
+        minutes = None
+    if not isinstance(minutes, int) or isinstance(minutes, bool):
+        raise HTTPException(400, "Pick how many minutes")
+    return await run_in_threadpool(grant_switch_time, minutes)
+
+
+def grant_switch_time(minutes: int) -> dict:
+    with _switch_lock:  # one move at a time, so a double tap can't give the time twice
+        with database() as c:
+            require_reward_access(c, "switch")
+            if not switch_ready(c):
+                raise HTTPException(409, "The Switch isn't set up")
+            remaining = remaining_seconds(c)
+            most = SWITCH_MAX_GRANT if remaining is None else int(remaining // 60)
+            if minutes < 1 or minutes > most:
+                raise HTTPException(400, "You don't have that much time left")
+            s = switch_settings(c)
+        try:
+            state = switch_control.grant(s["token"], s["timezone"], s["device"], minutes)
+        except switch_control.SwitchError as error:
+            with database() as c:
+                save_switch_status(c, {"error": str(error)})
+            raise HTTPException(502, "The Switch didn't answer. Ask a parent for help.")
+        with database() as c:
+            c.execute("insert into reward_sessions(day, service, label, started_ts, last_seen, seconds, ended_at, "
+                      "end_reason) values(?,?,?,?,?,?,?,?)",
+                      (today(), "switch", state.get("name") or "Nintendo Switch", now_ts(), now_ts(), minutes * 60,
+                       datetime.now().isoformat(timespec="seconds"), "moved to the Switch"))
+            save_switch_status(c, {"played": state["played"], "limit": state["limit"], "extra": state["extra"],
+                                   "error": ""})
+            log(c, f"He moved {minutes} minutes of reward time to his Nintendo Switch")
+            alert(c, "switch", "Switch time", f"He moved {minutes} minutes of his reward time to his Nintendo Switch.")
+    return {"minutes": minutes,
+            "message": f"Done! Your Switch has {minutes} more minute{'' if minutes == 1 else 's'} to play today."}
+
+
+@app.post("/parent/switch/disconnect", dependencies=[Depends(parent_post)])
+def switch_disconnect():
+    with database() as c:
+        for key in ("switch_token", "switch_device", "switch_devices", "switch_status", "switch_enabled"):
+            set_setting(c, key, "")
+        log(c, "Nintendo account disconnected")
+    return back("settings")
+
+
+@app.post("/parent/screen-sleep", dependencies=[Depends(parent_post)])
+def save_screen_sleep(minutes: int = Form(30)):
+    if not 0 <= minutes <= 240:
+        raise HTTPException(400, "Choose 0 (never) to 240 minutes")
+    with database() as c:
+        set_setting(c, "screen_sleep_minutes", str(minutes))
+        log(c, f"Screen sleep: {'never' if not minutes else f'after {minutes} minutes'}")
     return back("settings")
 
 
@@ -2073,16 +2956,250 @@ def set_pause_key(game_id: int, pause_key: str = Form("")):
     return back("games")
 
 
+def add_bonus_minutes(c, minutes: int) -> None:
+    current = int(get_setting(c, "bonus_minutes", "0") or 0) if get_setting(c, "bonus_day") == today() else 0
+    set_setting(c, "bonus_day", today())
+    set_setting(c, "bonus_minutes", str(min(current + minutes, 600)))
+
+
 @app.post("/parent/time/add", dependencies=[Depends(parent_post)])
 def add_time(minutes: int = Form(15)):
     if not 1 <= minutes <= 120:
         raise HTTPException(400, "Add between 1 and 120 minutes")
     with database() as c:
-        current = int(get_setting(c, "bonus_minutes", "0") or 0) if get_setting(c, "bonus_day") == today() else 0
-        set_setting(c, "bonus_day", today())
-        set_setting(c, "bonus_minutes", str(min(current + minutes, 600)))
+        add_bonus_minutes(c, minutes)
         log(c, f"Parent added {minutes} minutes of reward time")
     return back("today")
+
+
+# --------------------------------------------------------------------------
+# Phone alerts (ntfy) and his "more time?" requests
+# --------------------------------------------------------------------------
+ALERT_KINDS = {"done": "All missions done", "time_up": "Reward time used up", "routine": "Routine finished",
+               "stuck": "He's stuck on a mission", "request": "He asks for more time",
+               "switch": "He moves time to his Switch", "goal": "He reaches a star goal"}
+MORE_TIME = 15            # minutes he can ask for
+REQUEST_GAP = 30 * 60     # seconds between his requests
+
+
+def alert_settings(c) -> dict:
+    kinds = set((get_setting(c, "alert_kinds", ",".join(ALERT_KINDS)) or "").split(","))
+    key = get_setting(c, "bird_key")
+    return {"enabled": get_setting(c, "alerts_enabled") == "1",
+            "method": "bird" if get_setting(c, "alert_method") == "bird" else "ntfy",
+            "server": (get_setting(c, "ntfy_server", "https://ntfy.sh") or "https://ntfy.sh").rstrip("/"),
+            "topic": get_setting(c, "ntfy_topic"), "kinds": kinds & set(ALERT_KINDS),
+            "dashboard": get_setting(c, "dashboard_url"),
+            "bird_from": get_setting(c, "bird_from"),
+            "bird_key": key, "bird_key_hint": ("…" + key[-4:]) if len(key) >= 12 else ("set" if key else ""),
+            "phones": [n for n in (get_setting(c, "alert_phones") or "").split(",") if n]}
+
+
+def phone_number(text: str):
+    """A phone number in the international form Bird needs (+15551234567); US numbers may leave out +1."""
+    digits = re.sub(r"\D", "", text or "")
+    if (text or "").strip().startswith("+") and 8 <= len(digits) <= 15:
+        return "+" + digits
+    if len(digits) == 10:
+        return "+1" + digits
+    if len(digits) == 11 and digits[0] == "1":
+        return "+" + digits
+    return None
+
+
+def alerts_ready(settings: dict) -> bool:
+    if settings["method"] == "bird":
+        return bool(settings["bird_key"].startswith("bk_") and settings["bird_from"] and settings["phones"])
+    return bool(settings["topic"])
+
+
+def bird_base(key: str) -> str:
+    """Bird's SMS API host for this key: keys name their region (bk_us1_..., bk_eu1_...)."""
+    region = re.match(r"bk_([a-z]+[0-9]+)_", key or "")
+    return os.getenv("BIRD_SMS_URL", f"https://{region.group(1) if region else 'us1'}.platform.bird.com").rstrip("/")
+
+
+def bird_problem(status: int, data, raw: str) -> str:
+    """Bird's error in plain words (the same cases as the parent's other app, where Bird texting works)."""
+    error = data.get("error", data) if isinstance(data, dict) else {}
+    code = str(error.get("code") or "") if isinstance(error, dict) else ""
+    why = (str(error.get("message") or code) if isinstance(error, dict) else "") or raw.strip()[:200]
+    if status in (401, 403):
+        return f"the API key wasn't accepted ({why}). Create a new key in Bird and paste it again."
+    if status == 402:
+        return "your Bird wallet has no balance. Add funds in Bird."
+    if code == "SMSDestinationNotEnabled":
+        return "texts to this country are switched off in Bird. Turn it on under SMS > Destinations in Bird."
+    if code == "SMSDestinationDailySpendExceeded":
+        return "today's spending limit for this country in Bird has been reached (SMS > Destinations)."
+    if code.startswith("SMSSender") or code == "SMSAlphaNotSupported":
+        return f"Bird doesn't accept the From number ({why}). Use the number your Bird workspace owns."
+    return why or f"Bird answered {status}"
+
+
+def send_bird_sms(key: str, sender: str, phones: list, text: str) -> tuple:
+    """Text each phone from the parent's Bird number: POST {region}.platform.bird.com/v1/sms/messages with
+    to, from, text and category (Bird answers 202 Accepted). Returns (ok, what went wrong). The key goes only
+    in the Authorization header, only to Bird. Never raises."""
+    if not (key.startswith("bk_") and sender and phones):
+        return False, "Bird is not set up"
+    problems = []
+    for phone in phones:
+        body = {"to": phone, "from": sender, "text": text[:640], "category": "transactional"}
+        request = urllib.request.Request(bird_base(key) + "/v1/sms/messages", data=json.dumps(body).encode(),
+                                         method="POST", headers={
+                                             "Authorization": f"Bearer {key}", "Content-Type": "application/json",
+                                             "Accept": "application/json", "Idempotency-Key": secrets.token_hex(16)})
+        try:
+            with urllib.request.urlopen(request, timeout=15):
+                pass
+        except urllib.error.HTTPError as error:
+            try:
+                raw = error.read(2000).decode(errors="replace")
+                data = json.loads(raw) if raw.strip().startswith("{") else {}
+            except (OSError, ValueError):
+                raw, data = "", {}
+            problems.append(f"{phone}: Bird error: {bird_problem(error.code, data, raw)}")
+        except (OSError, ValueError, http.client.HTTPException) as error:
+            problems.append(f"{phone}: {error}")
+    return not problems, "; ".join(problems)
+
+
+def send_phone_alert(server: str, topic: str, title: str, message: str, click: str = "") -> bool:
+    """POST one notification to ntfy. Never raises."""
+    headers = {"Title": title.encode("ascii", "replace").decode(), "Tags": "school_satchel"}
+    if click:
+        headers["Click"] = click
+    try:
+        request = urllib.request.Request(f"{server}/{topic}", data=message.encode(), method="POST", headers=headers)
+        with urllib.request.urlopen(request, timeout=10):
+            return True
+    except (OSError, ValueError, http.client.HTTPException):
+        return False
+
+
+def alert(c, kind: str, title: str, message: str) -> None:
+    """A phone alert of this kind, if a parent turned it on (sent in the background): a text message through
+    the parent's Bird number, or the ntfy app. Never his name."""
+    settings = alert_settings(c)
+    if not (settings["enabled"] and alerts_ready(settings) and kind in settings["kinds"]):
+        return
+    click = (settings["dashboard"] + "parent#today") if settings["dashboard"] else ""
+    if settings["method"] == "bird":
+        text = f"Lesson Gate: {title}. {message}" + (f" {click}" if click else "")
+        threading.Thread(target=send_bird_sms, daemon=True, args=(
+            settings["bird_key"], settings["bird_from"], settings["phones"], text)).start()
+        return
+    threading.Thread(target=send_phone_alert, args=(settings["server"], settings["topic"], title, message, click),
+                     daemon=True).start()
+
+
+def once_today(c, key: str) -> bool:
+    """True the first time it's asked for this key today."""
+    if get_setting(c, f"alerted_{key}_{today()}"):
+        return False
+    set_setting(c, f"alerted_{key}_{today()}", "1")
+    return True
+
+
+def time_request(c) -> dict:
+    try:
+        data = json.loads(get_setting(c, "time_request") or "{}")
+    except ValueError:
+        data = {}
+    return data if isinstance(data, dict) and data.get("day") == today() else {}
+
+
+@app.post("/request-time")
+def request_time(request: Request):
+    """His "Ask for 15 more minutes" button on the time's-up screen: a phone alert to the parent."""
+    if not is_local(request):
+        raise HTTPException(403)
+    with database() as c:
+        settings = alert_settings(c)
+        if in_night(c) or not settings["enabled"] or not alerts_ready(settings) or "request" not in settings["kinds"]:
+            raise HTTPException(409, "Not now")
+        current = time_request(c)
+        if current.get("status") == "pending" or now_ts() - float(current.get("at") or 0) < REQUEST_GAP:
+            return {"status": current.get("status", "pending"), "message": "You already asked. Let's wait."}
+        set_setting(c, "time_request", json.dumps({"day": today(), "at": now_ts(), "status": "pending"}))
+        log(c, f"He asked for {MORE_TIME} more minutes")
+        alert(c, "request", "More time?", f"He's asking for {MORE_TIME} more minutes of reward time. "
+                                          "Open Lesson Gate to say yes or no.")
+    return {"status": "pending", "message": "Asked! Let's wait for a parent."}
+
+
+@app.post("/parent/time-request", dependencies=[Depends(parent_post)])
+def answer_time_request(answer: str = Form(...)):
+    if answer not in ("yes", "no"):
+        raise HTTPException(400)
+    with database() as c:
+        current = time_request(c)
+        if current.get("status") != "pending":
+            raise HTTPException(409, "There is no request waiting")
+        if answer == "yes":
+            add_bonus_minutes(c, MORE_TIME)
+        set_setting(c, "time_request", json.dumps({**current, "status": "approved" if answer == "yes" else "denied"}))
+        log(c, f"Parent {'approved' if answer == 'yes' else 'said no to'} his request for {MORE_TIME} more minutes")
+    return back("today")
+
+
+@app.post("/parent/alerts", dependencies=[Depends(parent_post)])
+def save_alerts(request: Request, enabled: str = Form(""), server: str = Form("https://ntfy.sh"),
+                kinds: list[str] = Form(default=[]), new_topic: str = Form(""), method: str = Form("ntfy"),
+                bird_from: str = Form(""), bird_key: str = Form(""), phones: str = Form("")):
+    server = server.strip().rstrip("/") or "https://ntfy.sh"
+    if not valid_url(server):
+        raise HTTPException(400, "The ntfy server must be a web address like https://ntfy.sh")
+    if method not in ("ntfy", "bird"):
+        raise HTTPException(400)
+    numbers = []
+    for raw in re.split(r"[,\n]", phones):
+        if not raw.strip():
+            continue
+        number = phone_number(raw)
+        if not number:
+            raise HTTPException(400, f"That phone number doesn't look right: {raw.strip()[:20]} (like +15551234567)")
+        numbers.append(number)
+    sender = phone_number(bird_from) if bird_from.strip() else ""
+    if bird_from.strip() and not sender:
+        raise HTTPException(400, "Write your Bird number like +18885550123")
+    if bird_key.strip() and not bird_key.strip().startswith("bk_"):
+        raise HTTPException(400, "Bird API keys start with bk_ (create one in Bird and paste it here)")
+    with database() as c:
+        set_setting(c, "alert_method", method)
+        set_setting(c, "bird_from", sender)
+        if bird_key.strip():  # an empty box keeps the saved key
+            set_setting(c, "bird_key", bird_key.strip())
+        set_setting(c, "alert_phones", ",".join(dict.fromkeys(numbers[:5])))
+        if new_topic or not get_setting(c, "ntfy_topic"):
+            set_setting(c, "ntfy_topic", "lessongate-" + secrets.token_hex(12))
+        set_setting(c, "alerts_enabled", "1" if enabled else "0")
+        set_setting(c, "ntfy_server", server)
+        set_setting(c, "alert_kinds", ",".join(k for k in kinds if k in ALERT_KINDS))
+        set_setting(c, "dashboard_url", str(request.base_url))  # the address this phone or computer used
+        log(c, f"Phone alerts {'on' if enabled else 'off'}")
+    return back("settings")
+
+
+@app.post("/parent/alerts/test", dependencies=[Depends(parent_post)])
+def test_alert(request: Request):
+    with database() as c:
+        settings = alert_settings(c)
+    if not alerts_ready(settings):
+        raise HTTPException(400, "Fill in and save the phone alert settings first")
+    detail = ""
+    if settings["method"] == "bird":
+        ok, detail = send_bird_sms(settings["bird_key"], settings["bird_from"], settings["phones"],
+                                   "Lesson Gate: text alerts work. You'll get these when something needs you.")
+    else:
+        ok = send_phone_alert(settings["server"], settings["topic"], "Lesson Gate test",
+                              "Phone alerts work. You'll get these when something needs you.",
+                              (settings["dashboard"] + "parent#today") if settings["dashboard"] else "")
+    request.session["flash"] = ("Test alert sent. It should be on your phone now." if ok else
+                                "The test alert could not be sent" + (f": {detail}" if detail else
+                                                                      ". Check the Pi's internet connection."))
+    return back("settings")
 
 
 @app.post("/parent/games/{game_id}/toggle", dependencies=[Depends(parent_post)])
@@ -2426,6 +3543,77 @@ async def ai_homework(
 
 
 # --------------------------------------------------------------------------
+# This week at school: the class newsletter becomes a draft set for each subject it touches
+# --------------------------------------------------------------------------
+def call_claude_week_topics(text: str, subjects: list) -> dict:
+    """{subject: what the class is doing in it this week} from a school newsletter; only subjects it mentions."""
+    schema = {"type": "object", "properties": {"subjects": {"type": "array", "items": {
+        "type": "object", "properties": {"subject": {"type": "string", "enum": list(subjects)},
+                                         "topics": {"type": "string"}},
+        "required": ["subject", "topics"], "additionalProperties": False}}},
+        "required": ["subjects"], "additionalProperties": False}
+    prompt = (f"Here is what a 3rd grade class is doing at school this week (a newsletter or teacher's note):\n"
+              f"<week>\n{text}\n</week>\n\nFor each of these subjects: {', '.join(subjects)}, say briefly (one or "
+              "two sentences) what skills or topics the class is working on this week, using only what the text "
+              "says ('measurement' is time, measuring, volume, mass, graphs, area, perimeter and money; 'typing' "
+              "can practice this week's vocabulary or topics). Leave out a subject the text says nothing about. "
+              "Never include names or personal details. Return only the requested schema.")
+    message = claude_create("school-week", max_tokens=1500,
+                            output_config={"format": {"type": "json_schema", "schema": schema}},
+                            messages=[{"role": "user", "content": prompt}])
+    found = {}
+    for item in response_json(message).get("subjects", []):
+        if isinstance(item, dict) and item.get("subject") in subjects and str(item.get("topics") or "").strip():
+            found[item["subject"]] = clean(str(item["topics"]), 400)
+    return found
+
+
+@app.post("/parent/school-week", dependencies=[Depends(parent_post)])
+def school_week(request: Request, text: str = Form(...), count: int = Form(5)):
+    """Paste the class newsletter: Claude drafts this week's questions for each of his active subjects it
+    mentions. Every set is a draft for review."""
+    text = (text or "").strip()[:4000]
+    if len(text) < 20:
+        raise HTTPException(400, "Paste the newsletter or a few lines about this week at school")
+    if not 3 <= count <= 8:
+        raise HTTPException(400, "Choose 3 to 8 questions per subject")
+    require_claude()
+    with database() as c:
+        subjects = [r["kind"] for r in c.execute(
+            "select kind from mission_config where active=1 order by sort_order") if r["kind"] in KINDS]
+    if not subjects:
+        raise HTTPException(400, "Turn on at least one mission first")
+    try:
+        topics = call_claude_week_topics(text, subjects)
+    except Exception:
+        raise HTTPException(502, "Claude could not read this week's topics. Try again.")
+    if not topics:
+        raise HTTPException(400, "Claude found nothing in the text for his subjects. Add more detail and try again.")
+    made = []
+    for subject, about in topics.items():
+        try:
+            raw_questions = call_claude_batch(subject, f"This week at school the class is working on: {about}", [], count)
+        except Exception:
+            continue
+        with database() as c:
+            batch_id = c.execute("select coalesce(max(batch_id), 0) + 1 from questions").fetchone()[0]
+            saved = 0
+            for raw in raw_questions[:count]:
+                try:
+                    add_question(c, subject, raw, "draft", source="claude", batch_id=batch_id)
+                    saved += 1
+                except (ValueError, AttributeError, TypeError):
+                    continue
+            if saved:
+                log(c, f"Claude drafted {saved} {subject} questions for this week at school ({about[:80]})")
+                made.append(f"{saved} {subject}")
+    if not made:
+        raise HTTPException(502, "Claude's questions did not pass the checks. Try again.")
+    claude_finished(request, "Claude finished this week's questions: " + ", ".join(made) + ". Review them below.")
+    return back("questions")
+
+
+# --------------------------------------------------------------------------
 # Pictures a parent uploads for a question (a science diagram, a map, a photo). Kept on the Pi only.
 # --------------------------------------------------------------------------
 IMAGE_TYPES = ((b"\x89PNG\r\n\x1a\n", "image/png"), (b"\xff\xd8\xff", "image/jpeg"), (b"GIF87a", "image/gif"),
@@ -2459,16 +3647,18 @@ def question_image_path(name: str) -> Path:
     return data_dir() / "question-images" / name
 
 
-def set_question_image(c, question_id: int, data: bytes) -> None:
-    """Store a picture for the question (b"" removes it) and delete the one it replaces."""
-    row = c.execute("select image from questions where id=?", (question_id,)).fetchone()
+def set_question_image(c, question_id: int, data: bytes, table: str = "questions") -> None:
+    """Store a picture for the question (or, with table="passages", the story; b"" removes it) and delete the
+    one it replaces."""
+    assert table in ("questions", "passages")
+    row = c.execute(f"select image from {table} where id=?", (question_id,)).fetchone()
     name = ""
     if data:
         name = secrets.token_hex(12) + ".img"
         path = question_image_path(name)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
-    c.execute("update questions set image=? where id=?", (name, question_id))
+    c.execute(f"update {table} set image=? where id=?", (name, question_id))
     old = row["image"] if row else ""
     if old and re.fullmatch(r"[0-9a-f]{24}\.img", old):
         question_image_path(old).unlink(missing_ok=True)
@@ -2525,6 +3715,56 @@ def round_image(kind: str, practice: str = ""):
     if not q:
         raise HTTPException(404)
     return image_response(q["image"])
+
+
+@app.post("/parent/passages/{passage_id}/image", dependencies=[Depends(parent_post)])
+def upload_passage_image(passage_id: int, image: UploadFile = File(None)):
+    data = read_image_upload(image)
+    if not data:
+        raise HTTPException(400, "Choose a picture first")
+    with database() as c:
+        if not c.execute("select 1 from passages where id=?", (passage_id,)).fetchone():
+            raise HTTPException(404)
+        set_question_image(c, passage_id, data, "passages")
+        log(c, "Picture added to a story")
+    return back("questions")
+
+
+@app.post("/parent/passages/{passage_id}/image/remove", dependencies=[Depends(parent_post)])
+def remove_passage_image(passage_id: int):
+    with database() as c:
+        if not c.execute("select 1 from passages where id=?", (passage_id,)).fetchone():
+            raise HTTPException(404)
+        set_question_image(c, passage_id, b"", "passages")
+        log(c, "Picture removed from a story")
+    return back("questions")
+
+
+@app.get("/parent/passages/{passage_id}/image")
+def parent_passage_image(request: Request, passage_id: int):
+    if not is_parent(request):
+        raise HTTPException(403)
+    with database() as c:
+        row = c.execute("select image from passages where id=?", (passage_id,)).fetchone()
+    if not row:
+        raise HTTPException(404)
+    return image_response(row["image"])
+
+
+@app.get("/round/{kind}/passage-image")
+def round_passage_image(kind: str, practice: str = ""):
+    """The picture of the story on his screen."""
+    if kind not in PASSAGE_KINDS:
+        raise HTTPException(404)
+    with database() as c:
+        mission = active_mission(c, kind)
+        rnd = get_round(c, mission["id"], kind) if mission and (mission["status"] != "complete" or practice == "1") \
+            else None
+        row = c.execute("select image from passages where id=?", (rnd["passage_id"],)).fetchone() \
+            if rnd and rnd["passage_id"] else None
+    if not row:
+        raise HTTPException(404)
+    return image_response(row["image"])
 
 
 @app.post("/parent/questions", dependencies=[Depends(parent_post)])
@@ -2920,6 +4160,9 @@ def passage_action(passage_id: int, action: str):
         if not row:
             raise HTTPException(404)
         if action == "delete":
+            set_question_image(c, passage_id, b"", "passages")
+            for q in c.execute("select id from questions where passage_id=?", (passage_id,)).fetchall():
+                set_question_image(c, q["id"], b"")
             c.execute("delete from questions where passage_id=?", (passage_id,))
             c.execute("delete from passages where id=?", (passage_id,))
         else:
@@ -3030,6 +4273,37 @@ def check_sourced_passage(mode: str, result: dict, pages: dict, public_domains: 
     return passage, url, str(result.get("source_title") or pages[url]["title"])
 
 
+def fetch_limited(url: str, limit: int, timeout: float = 15) -> tuple:
+    """(bytes, final address) of a page or picture, at most `limit` bytes. Raises OSError/ValueError."""
+    request = urllib.request.Request(url, headers={"User-Agent": "LessonGate/1.0 (home learning kiosk)"})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        data = response.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError("too large")
+        return data, response.geturl()
+
+
+def find_story_picture(page_url: str, passage: str, domains: list) -> bytes:
+    """The illustration printed with a public-domain story on its page, if there is one: fetched by the Pi, only
+    from the approved public-domain sites, only a real picture under 5 MB. b"" otherwise (never an error)."""
+    try:
+        html, final = fetch_limited(page_url, 4_000_000)
+        if not sources.host_allowed(final, domains):
+            return b""
+        for url in sources.story_pictures(html.decode("utf-8", errors="replace"), final, passage)[:3]:
+            if not (url.startswith("https://") or url.startswith("http://")) or not sources.host_allowed(url, domains):
+                continue
+            try:
+                data, where = fetch_limited(url, MAX_IMAGE_BYTES)
+            except (OSError, ValueError, http.client.HTTPException):
+                continue
+            if sources.host_allowed(where, domains) and image_type(data):
+                return data
+    except (OSError, ValueError, http.client.HTTPException):
+        pass
+    return b""
+
+
 def create_sourced_passage(subject: str, mode: str, topic: str, count: int) -> str:
     """Research approved sites, write a passage set, run the source checks and save it as a draft.
     Returns a short summary. Raises ValueError with a parent-readable reason."""
@@ -3068,14 +4342,21 @@ def create_sourced_passage(subject: str, mode: str, topic: str, count: int) -> s
             raise ValueError(f"The draft did not pass the source checks: {error}. Try again.")
     try:
         with database() as c:
-            _, saved, dropped = save_passage_set(
+            batch_id, saved, dropped = save_passage_set(
                 c, subject, mode, str(result.get("title") or topic or "Passage"), passage, title, url,
                 raw_questions, {u: p["text"] for u, p in pages.items()}, count)
             log(c, f"Claude drafted a {subject} passage from {url} with {saved} questions "
                    f"({dropped} dropped by the source checks)")
     except ValueError as error:
         raise ValueError(f"The draft did not pass the source checks: {error}. Try again.")
-    return f"Drafted '{result.get('title') or topic}' from {url}: {saved} questions kept, {dropped} dropped by checks."
+    picture = find_story_picture(url, passage, public_domains) if mode == "public_domain" else b""
+    if picture:  # the story's own illustration from its page
+        with database() as c:
+            row = c.execute("select id from passages where batch_id=? order by id desc limit 1", (batch_id,)).fetchone()
+            if row:
+                set_question_image(c, row["id"], picture, "passages")
+    return (f"Drafted '{result.get('title') or topic}' from {url}: {saved} questions kept, {dropped} dropped by checks"
+            + (", with its picture." if picture else "."))
 
 
 @app.post("/parent/passages/sourced", dependencies=[Depends(parent_post)])
@@ -3144,6 +4425,9 @@ SUBJECT_NOTES = {
                    "minute and elapsed time, liquid volume and mass (liters, grams, kilograms), picture and bar "
                    "graphs, area and perimeter, and money review. Use pictures (clock, bar_graph, area, perimeter, "
                    "money) and set_clock questions often.",
+    "facts": "Times Tables holds one multiplication fact per question, 'entry' type, written exactly like "
+             "'7 × 8 = ?' (1 to 10 times 1 to 10, Common Core 3.OA.C.7); all 100 are already there, so suggest "
+             "retiring or reviewing rather than adding.",
 }
 
 
@@ -3882,7 +5166,10 @@ def voice_summary(c) -> dict:
 def child_state_key(c) -> str:
     state = gate(c)
     remaining = remaining_seconds(c)
-    parts = [state["unlocked"], state["locked"], state["night"], remaining is not None and remaining <= 0,
+    routine = active_routine(c)
+    parts = [state["unlocked"], state["locked"], state["night"], routine and routine["name"],
+             time_request(c).get("status", ""),
+             remaining is not None and remaining <= 0,
              service_on(c, "games"), service_on(c, "youtube"), in_maintenance(c),
              [(m["kind"], m["status"]) for m in state["missions"]],
              [r[0] for r in c.execute("select id from websites where enabled=1 order by id")],
@@ -3894,4 +5181,6 @@ def child_state_key(c) -> str:
 def child_state():
     with database() as c:
         state = gate(c)
-        return {"key": child_state_key(c), "unlocked": state["unlocked"], "night": state["night"]}
+        routine = active_routine(c)
+        return {"key": child_state_key(c), "unlocked": state["unlocked"], "night": state["night"],
+                "routine": routine["name"] if routine else ""}

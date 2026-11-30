@@ -1,0 +1,17 @@
+{# The times-table grid: one square per fact, colored by how well he knows it. Never shows the answers. #}
+<div class="facts-grid-wrap">
+  <table class="facts-grid" aria-label="Times tables he knows">
+    <thead><tr><th>×</th>{% for b in range(1, 11) %}<th>{{ b }}</th>{% endfor %}</tr></thead>
+    <tbody>
+    {% for row in facts.rows %}
+      <tr><th>{{ loop.index }}</th>{% for cell in row %}<td class="fact {{ cell.state }}" title="{{ cell.a }} × {{ cell.b }}: {{ facts.labels[cell.state] }}"></td>{% endfor %}</tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  <p class="facts-key">
+    <span><i class="fact known"></i> Knows it: {{ facts.counts.known }}</span>
+    <span><i class="fact learning"></i> Learning: {{ facts.counts.learning }}</span>
+    <span><i class="fact missed"></i> Needs practice: {{ facts.counts.missed }}</span>
+    <span><i class="fact new"></i> Not yet: {{ facts.counts.new }}</span>
+  </p>
+</div>

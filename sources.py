@@ -1,7 +1,8 @@
 """Checks that keep sourced passages and questions honest. Pure functions, no web or database code."""
 import re
 import unicodedata
-from urllib.parse import urlparse
+from html.parser import HTMLParser
+from urllib.parse import urljoin, urlparse
 
 MIN_QUOTE_WORDS = 3
 MAX_COPIED_WORDS = 20  # a passage "in Claude's words" may not copy this many words in a row
@@ -58,3 +59,50 @@ def copies_too_much(passage: str, source: str, run: int = MAX_COPIED_WORDS) -> b
 def host_allowed(url: str, domains) -> bool:
     host = (urlparse(url or "").hostname or "").lower()
     return bool(host) and any(host == d or host.endswith("." + d) for d in domains)
+
+
+class _PageReader(HTMLParser):
+    """The words of a web page in order, and where its pictures sit among them."""
+
+    def __init__(self, base_url: str):
+        super().__init__(convert_charrefs=True)
+        self.base, self.words, self.pictures, self.skip = base_url, [], [], 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style"):
+            self.skip += 1
+        if tag == "img":
+            a = dict(attrs)
+            sizes = [a.get("width"), a.get("height")]
+            small = any(s and str(s).isdigit() and int(s) < 100 for s in sizes)  # icons, buttons
+            if a.get("src") and not small:
+                self.pictures.append((len(self.words), urljoin(self.base, a["src"])))
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style") and self.skip:
+            self.skip -= 1
+
+    def handle_data(self, data):
+        if not self.skip:
+            self.words.extend(plain_words(data))
+
+
+def story_pictures(html: str, page_url: str, passage: str, before: int = 150) -> list:
+    """Addresses of the pictures printed with this story on its page: the nearest one just before the story's
+    first words first, then those inside the story. [] when the story or a picture can't be found."""
+    reader = _PageReader(page_url)
+    try:
+        reader.feed(html or "")
+    except Exception:  # noqa: BLE001 - a broken page means no picture, nothing worse
+        return []
+    story = plain_words(passage)
+    if len(story) < 8:
+        return []
+    opening, page = story[:8], reader.words
+    start = next((i for i in range(len(page) - 7) if page[i:i + 8] == opening), None)
+    if start is None:
+        return []
+    end = start + len(story)
+    ahead = sorted((p for p in reader.pictures if start - before <= p[0] <= start), key=lambda p: start - p[0])
+    inside = [p for p in reader.pictures if start < p[0] <= end]
+    return list(dict.fromkeys(url for _, url in ahead + inside))

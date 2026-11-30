@@ -7,6 +7,17 @@
   <link rel="stylesheet" href="/static/app.css?v={{ v }}">
 </head>
 <body{% if scroll_review %} data-scroll-review="1"{% endif %}>
+{% macro story_picture_tools(ps, csrf) %}
+  {% if ps.image %}<img class="q-thumb" src="/parent/passages/{{ ps.id }}/image?f={{ ps.image }}" alt="Story picture" loading="lazy">{% endif %}
+  <details class="picture-tools"><summary>{{ 'Change the story picture' if ps.image else 'Add a picture to the story' }}</summary>
+    <form action="/parent/passages/{{ ps.id }}/image" method="post" enctype="multipart/form-data" class="row">
+      <input type="hidden" name="csrf_token" value="{{ csrf }}">
+      <input type="file" name="image" accept="image/png,image/jpeg,image/gif,image/webp" required>
+      <button class="secondary">{{ 'Replace picture' if ps.image else 'Add picture' }}</button>
+    </form>
+    {% if ps.image %}<form action="/parent/passages/{{ ps.id }}/image/remove" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Remove picture</button></form>{% endif %}
+  </details>
+{% endmacro %}
 {% macro picture_tools(d, csrf) %}
   <details class="picture-tools"><summary>{{ 'Change picture' if d.image else 'Add a picture' }}</summary>
     <form action="/parent/questions/{{ d.id }}/image" method="post" enctype="multipart/form-data" class="row">
@@ -38,6 +49,7 @@
   <nav class="tabs">
     <button data-tab="today">Today</button>
     <button data-tab="missions" class="secondary">Missions</button>
+    <button data-tab="skills" class="secondary">Skills</button>
     <button data-tab="services" class="secondary">Services</button>
     <button data-tab="games" class="secondary">Games</button>
     <button data-tab="settings" class="secondary">Settings</button>
@@ -47,6 +59,55 @@
 
   <main class="parent-main">
     <section class="tab stack" id="today">
+      {% for g in goals if g.status == 'asked' %}
+      <article class="card">
+        <p><b>He saved {{ g.cost }} stars for: {{ g.name }}</b></p>
+        <div class="row">
+          <form action="/parent/goals/{{ g.id }}/answer" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="answer" value="give"><button>Give it (spends {{ g.cost }} stars)</button></form>
+          <form action="/parent/goals/{{ g.id }}/answer" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="answer" value="later"><button class="secondary">Not yet</button></form>
+        </div>
+      </article>
+      {% endfor %}
+      {% if time_request.status == 'pending' %}
+      <article class="card">
+        <p><b>He's asking for 15 more minutes</b> of reward time.</p>
+        <div class="row">
+          <form action="/parent/time-request" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="answer" value="yes"><button>Yes, 15 more minutes</button></form>
+          <form action="/parent/time-request" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="answer" value="no"><button class="secondary">Not this time</button></form>
+        </div>
+      </article>
+      {% endif %}
+      <article class="card">
+        <p><b>His progress:</b> &#11088; {{ progress.stars }} stars{% if progress.spent %} ({{ progress.available }} to spend){% endif %} &middot; &#128293; {{ progress.streak }}-day streak (best {{ progress.best_streak }})
+          {% if progress.trophies %}<br><small>Trophies: {{ progress.trophies|join(', ') }}</small>{% endif %}</p>
+      </article>
+      <article class="card" data-anchor="goals" id="star-goals">
+        <h2>Star goals</h2>
+        <p>Things he can save his stars for. He picks one on his screen and watches it fill; when he has enough he tells you here (and by phone alert, if "He reaches a star goal" is on), and <b>Give it</b> spends the stars. Stars: 1 per question right the first time, 5 per finished mission, 3 per finished routine, 1 per word-quiz word.</p>
+        {% if goals %}
+        <ul class="goal-rows">
+          {% for g in goals %}
+          <li><b>{{ g.name }}</b>: {{ g.cost }} stars{% if g.again %} <small>(can be earned again)</small>{% endif %}{% if goal and goal.id == g.id %} <span class="badge">his goal: {{ goal.have }} of {{ g.cost }}</span>{% endif %}{% if g.status == 'asked' %} <span class="badge ok">waiting for you</span>{% endif %}
+            <form action="/parent/goals/{{ g.id }}/delete" method="post" style="display:inline"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger small">Remove</button></form></li>
+          {% endfor %}
+        </ul>
+        {% else %}<p><small>No goals yet. Add one below, like "Pizza night" for 150 stars.</small></p>{% endif %}
+        <form action="/parent/goals" method="post" class="row">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          <input name="name" maxlength="60" required placeholder="Pizza night">
+          <label><input type="number" name="cost" min="1" max="100000" required value="150" style="width:100px"> stars</label>
+          <label><input type="checkbox" name="again" value="1" checked> Can be earned again</label>
+          <button class="secondary">Add goal</button>
+        </form>
+      </article>
+      {% for r in routines if r.enabled %}
+      <article class="card">
+        <p><b>{{ r.title }}</b> ({{ r.start }} to {{ r.end }}):
+          {% if r.complete %}<span class="badge ok">all done{% if r.finished_at %} at {{ r.finished_at }}{% endif %}</span>
+          {% else %}{{ r.done|length }} of {{ r["items"]|length }} done{% if r.open %} <span class="badge">on his screen now</span>{% endif %}{% endif %}
+          {% if r.done and not r.complete %}<br><small>Done: {{ r.done|join(', ') }}</small>{% endif %}</p>
+      </article>
+      {% endfor %}
       {% if night.on or night.enabled %}
       <article class="card">
         <p>{% if night.on %}<span class="badge">Night mode is on</span> until {{ night.end }}{% if not night.playable %} (no playlist set: a calm "Good night" screen){% endif %}.
@@ -192,6 +253,34 @@
           </details>
         </article>
       {% endfor %}
+    </section>
+
+    <section class="tab stack" id="skills" hidden>
+      <article class="card">
+        <h2>Skills</h2>
+        <p>His questions grouped by Common Core standard (or by subject), with how he does on them. "First try" is how often he gets them right the first time; "mastered" means he has got them right the first time on several days in a row.</p>
+        {% if skills %}
+        <div class="table-wrap"><table class="skills">
+          <thead><tr><th>Status</th><th>Skill</th><th>Questions</th><th>First try</th><th>Mastered</th></tr></thead>
+          <tbody>
+          {% for s in skills %}
+            <tr>
+              <td><span class="badge {{ {'Mastered': 'ok', 'Needs practice': 'warn'}.get(s.status, '') }}">{{ s.status }}</span></td>
+              <td><b>{{ s.code }}</b>{% if s.about %}<br><small>{{ s.about }}</small>{% endif %}</td>
+              <td>{{ s.seen }} of {{ s.questions }} seen</td>
+              <td>{{ s.rate ~ '%' if s.rate is not none else '-' }}</td>
+              <td>{{ s.mastered }} of {{ s.questions }}</td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table></div>
+        {% else %}<p>No approved questions yet.</p>{% endif %}
+      </article>
+      <article class="card">
+        <h2>Times tables</h2>
+        <p>All 100 facts from 1 × 1 to 10 × 10 (the Times Tables mission, Common Core 3.OA.C.7). A fact turns green once he has got it right the first time on two different days in a row; a missed one comes back the next day. Hover a square to see which fact it is.</p>
+        {% include "_facts_grid.html" %}
+      </article>
     </section>
 
     <section class="tab stack" id="services" hidden>
@@ -394,6 +483,7 @@
               <summary><b>{{ bp.title }}</b> <span class="badge">{{ bp.kind|replace('_', ' ') }}</span>
                 {% if bp.source_url %}<a href="{{ bp.source_url }}" target="_blank" rel="noopener">{{ bp.source_title or bp.source_url }}</a>{% endif %}</summary>
               <div class="passage-preview">{{ bp.body }}</div>
+              {{ story_picture_tools(bp, csrf) }}
             </details>
           {% endif %}
           {% for d in items %}
@@ -494,6 +584,16 @@
         </form>
         </details>
         <details class="add-method" data-subjects="{{ kinds|join(' ') }}">
+          <summary>This week at school (paste the class newsletter)</summary>
+        <p>Paste the teacher's newsletter or a few lines about what the class is doing this week. Claude picks out each of his subjects' topics and drafts practice questions on exactly those, for you to review. Names and personal details are left out.</p>
+        <form class="claude-form" action="/parent/school-week" method="post">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          <label>This week at school <textarea name="text" rows="6" maxlength="4000" required placeholder="This week in math we are learning to tell time to the minute. Spelling words: ..."></textarea></label>
+          <label>Questions per subject <input type="number" name="count" min="3" max="8" value="5" style="width:90px"></label>
+          <button>Draft this week's questions</button>
+        </form>
+        </details>
+        <details class="add-method" data-subjects="{{ kinds|join(' ') }}">
           <summary>Write one yourself</summary>
         <form action="/parent/questions" method="post" enctype="multipart/form-data">
           <input type="hidden" name="csrf_token" value="{{ csrf }}">
@@ -554,6 +654,7 @@
           <div data-subjects="{{ ps.subject }}">
           <p><span class="badge {{ 'ok' if ps.status == 'approved' }}">{{ ps.status }}</span> <span class="badge">{{ ps.subject }}</span>
             <b>{{ ps.title }}</b> {% if ps.source_url %}<a href="{{ ps.source_url }}" target="_blank" rel="noopener">{{ ps.source_title or 'source' }}</a>{% endif %}</p>
+          {{ story_picture_tools(ps, csrf) }}
           <div class="row">
             {% if ps.status == 'approved' %}
               <form action="/parent/passages/{{ ps.id }}/retire" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Retire</button></form>
@@ -611,6 +712,116 @@
             <textarea name="playlist" rows="5" placeholder="https://www.youtube.com/watch?v=...&#10;https://youtu.be/...&#10;https://www.youtube.com/playlist?list=...">{{ night.playlist }}</textarea></label>
           <p class="hintline">Each night it picks one at random and plays it with sound; when a video ends, another one from your list plays, in a new random order every night, round and round until the morning. If the night picks a playlist line, that playlist plays. Without links, his screen shows a calm "Good night" screen.</p>
           <button>Save night time</button>
+        </form>
+      </article>
+      <article class="card">
+        <h2>Morning and evening routines</h2>
+        <p>During these times his screen shows a checklist, and he taps each task when it's done. When everything is ticked his usual screen comes back (in the evening, the night screen if it's night time). Ticks reset every day.</p>
+        {% for r in routines %}
+          <form action="/parent/routine/{{ r.name }}" method="post" class="routine-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf }}">
+            <h3>{{ r.title }}</h3>
+            <label><input type="checkbox" name="enabled" value="1" {{ 'checked' if r.enabled }}> On</label>
+            <div class="row">
+              <label>From <input type="time" name="start" value="{{ r.start }}" required style="width:auto"></label>
+              <label>To <input type="time" name="end" value="{{ r.end }}" required style="width:auto"></label>
+            </div>
+            <label>Tasks, one per line (up to 12) <textarea name="items" rows="5">{{ r["items"]|join('\n') }}</textarea></label>
+            <label>Bonus reward minutes for finishing it (0 = none; {{ 'today' if r.name == 'morning' else 'added to tomorrow' }})
+              <input type="number" name="reward" min="0" max="60" value="{{ r.reward }}" style="width:90px"></label>
+            <button class="secondary">Save {{ r.title|lower }}</button>
+          </form>
+        {% endfor %}
+      </article>
+      <article class="card">
+        <h2>Phone alerts</h2>
+        <p>Lesson Gate can tell you when something needs you: by <b>text message</b> from your Bird number, or through the free <b>ntfy</b> app. Alerts never include his name.</p>
+        <form action="/parent/alerts" method="post">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          <label><input type="checkbox" name="enabled" value="1" {{ 'checked' if alerts.enabled }}> Send phone alerts</label>
+          {% for k, label in alert_kinds.items() %}
+            <label><input type="checkbox" name="kinds" value="{{ k }}" {{ 'checked' if k in alerts.kinds }}> {{ label }}</label>
+          {% endfor %}
+          <fieldset>
+            <legend>How to send them</legend>
+            <label><input type="radio" name="method" value="bird" {{ 'checked' if alerts.method == 'bird' }}> Text messages through Bird (bird.com)</label>
+            <label><input type="radio" name="method" value="ntfy" {{ 'checked' if alerts.method == 'ntfy' }}> The ntfy app</label>
+          </fieldset>
+          <fieldset>
+            <legend>Text messages (Bird)</legend>
+            <p class="hintline">Your Bird <b>API key</b> (it starts with <code>bk_</code>) and <b>your Bird number</b>, the one texts are sent from (like +18885550123). The key stays on the Pi and is sent only to Bird.</p>
+            <label>Bird API key {% if alerts.bird_key_hint %}<small>(saved: {{ alerts.bird_key_hint }}; leave empty to keep it)</small>{% endif %}
+              <input type="password" name="bird_key" maxlength="300" autocomplete="new-password" placeholder="bk_us1_..."></label>
+            <label>Your Bird number (texts come from it) <input name="bird_from" value="{{ alerts.bird_from }}" maxlength="20" placeholder="+18885550123"></label>
+            <label>Phone numbers to text (up to 5, comma-separated) <input name="phones" value="{{ alerts.phones|join(', ') }}" placeholder="+15551234567"></label>
+          </fieldset>
+          <fieldset>
+            <legend>ntfy app</legend>
+            <p class="hintline">Install ntfy (iPhone or Android), tap <b>Subscribe to topic</b> and enter the topic below. Alerts pass through ntfy's servers, and anyone who knows the topic could read them, so keep it private.</p>
+            {% if alerts.topic %}<p>Your topic: <code>{{ alerts.topic }}</code></p>{% endif %}
+            <label>ntfy server <input name="server" value="{{ alerts.server }}" maxlength="200"></label>
+            {% if alerts.topic %}<label><input type="checkbox" name="new_topic" value="1"> Make a new topic (the old one stops working)</label>{% endif %}
+          </fieldset>
+          <p class="hintline">Save this from the phone or computer you'll open the alerts on, so their links open this dashboard at the right address.</p>
+          <button>Save phone alerts</button>
+        </form>
+        <form action="/parent/alerts/test" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Send a test alert</button></form>
+      </article>
+      <article class="card">
+        <h2>Nintendo Switch</h2>
+        <p>His Switch keeps its own daily allotment from Nintendo's app; Lesson Gate never changes it. When his rewards are open, his reward screen gets a <b>Nintendo Switch</b> tile: he picks how much of his reward time to move there (15, 30 or 60 minutes, or all he has left) and Lesson Gate adds it as extra play time on the Switch for today, the same as "extend play time" in Nintendo's app, and takes it out of his reward time. Grounded Mode, night time and time's up just hide the tile. It uses Nintendo Switch Parental Controls (set up in Nintendo's phone app first) through an <b>unofficial</b> connection, the one Home Assistant uses: Nintendo doesn't support it and it can stop working until it's updated. The extra time reaches the Switch when it's online.</p>
+        {% if not nintendo.connected %}
+          <ol>
+            <li><form action="/parent/switch/login/start" method="post" style="display:inline"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Start Nintendo sign-in</button></form></li>
+            {% if nintendo.login_started and nintendo.login_url %}
+            <li>Open <a href="{{ nintendo.login_url }}" target="_blank" rel="noopener noreferrer">this Nintendo sign-in link</a> on a computer, sign in with the account that manages his Switch, then right-click the red <b>Select this person</b> button and copy its link (it starts with <code>npf54789befb391a838://auth</code>).</li>
+            <li><form action="/parent/switch/login/finish" method="post" class="row"><input type="hidden" name="csrf_token" value="{{ csrf }}">
+              <input name="link" required placeholder="npf54789befb391a838://auth#session_state=..." autocomplete="off">
+              <button>Connect</button></form></li>
+            {% endif %}
+          </ol>
+        {% else %}
+          <form action="/parent/switch/settings" method="post">
+            <input type="hidden" name="csrf_token" value="{{ csrf }}">
+            <label><input type="checkbox" name="enabled" value="1" {{ 'checked' if nintendo.enabled }}> Show the Nintendo Switch tile on his reward screen</label>
+            <label>His Switch <select name="device">{% for d in nintendo.devices %}<option value="{{ d.id }}" {{ 'selected' if d.id == nintendo.device }}>{{ d.name }} ({{ d.model }})</option>{% endfor %}</select></label>
+            <label>Time zone <input name="timezone" value="{{ nintendo.timezone }}" maxlength="60" style="width:220px"></label>
+            <button>Save</button>
+          </form>
+          {% if nintendo.status %}<p><small>Last check {{ nintendo.status.when }}: {% if nintendo.status.error %}<span class="error">{{ nintendo.status.error }}</span>{% else %}played today: {{ nintendo.status.played }} min; its own limit: {{ 'none' if nintendo.status.limit is none else nintendo.status.limit ~ ' min' }}; extra time today: {{ nintendo.status.extra or 0 }} min{% endif %}</small></p>{% endif %}
+          <div class="row">
+            <form action="/parent/switch/check" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Check the Switch now</button></form>
+            <form action="/parent/switch/disconnect" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger">Disconnect</button></form>
+          </div>
+        {% endif %}
+      </article>
+      <article class="card">
+        <h2>Weekend time bank</h2>
+        <p>Reward minutes he doesn't use on a school day (Monday to Friday) are saved for the weekend: Saturday gets everything saved that week, and Sunday gets whatever Saturday didn't use. Only days his rewards were open count (not grounded days, or days his missions weren't finished). The bank starts again every Monday. Needs a daily reward limit.</p>
+        <form action="/parent/time-bank" method="post" class="row">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          <label><input type="checkbox" name="enabled" value="1" {{ 'checked' if time_bank.enabled }}> Save unused school-day minutes for the weekend</label>
+          <label>Save at most <input type="number" name="cap" min="0" max="600" value="{{ time_bank.cap }}" style="width:90px"> minutes</label>
+          <button class="secondary">Save</button>
+        </form>
+        {% if time_bank.enabled %}<p><small>Saved this week so far: {{ time_bank.saved }} minutes{% if time_bank.weekend %}; left to use today: {{ time_bank.left }}{% endif %}.</small></p>{% endif %}
+      </article>
+      <article class="card">
+        <h2>Word of the day</h2>
+        <p>A new vocabulary word on his screen every day (from a built-in list of 50 useful 3rd-grade words), with what it means, an example sentence and a <b>Hear it</b> button. From Friday to Sunday a word quiz asks what that week's Monday-to-Thursday words mean: one star for each right answer. Today's word: <b>{{ word_today.word }}</b> ({{ word_today.meaning }}).</p>
+        <form action="/parent/word-of-day" method="post" class="row">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          <label><input type="checkbox" name="enabled" value="1" {{ 'checked' if word_of_day }}> Show the word of the day</label>
+          <button class="secondary">Save</button>
+        </form>
+      </article>
+      <article class="card">
+        <h2>Screen sleep</h2>
+        <p>The Pi's screen turns off after this long without the keyboard or mouse, and comes back on with any key or mouse move. Never while a game, YouTube or a website is open, during night time, or in maintenance mode. Needs <code>swayidle</code> and <code>wlopm</code> on the Pi (<code>sudo apt install -y swayidle wlopm</code>).</p>
+        <form action="/parent/screen-sleep" method="post" class="row">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          <label>Sleep after <input type="number" name="minutes" min="0" max="240" value="{{ screen_sleep }}" style="width:90px"> minutes (0 = never)</label>
+          <button class="secondary">Save</button>
         </form>
       </article>
       <article class="card">

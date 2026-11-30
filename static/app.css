@@ -92,3 +92,15 @@ code.token{font-size:16px;word-break:break-all;background:#fff;padding:4px 8px;b
 .q-thumb{display:block;max-width:260px;max-height:200px;border:1px solid #e2e8f0;border-radius:10px;margin:8px 0;background:#fff}
 .badge.std{background:#ede9fe;color:#5b21b6}
 .picture-fields{border:1px solid #e2e8f0;border-radius:12px;padding:10px 14px;margin:6px 0 14px}
+.table-wrap{overflow-x:auto}.skills{width:100%;border-collapse:collapse}.skills th,.skills td{text-align:left;padding:8px;border-bottom:1px solid #e2e8f0;vertical-align:top}
+
+.facts-grid-wrap{margin:8px 0 14px}
+.facts-grid{border-collapse:separate;border-spacing:3px;margin:0 auto;width:auto}
+.facts-grid th{font-size:12px;font-weight:700;color:#475569;width:22px;height:18px;padding:0;text-align:center}
+.facts-grid td.fact{width:22px;min-width:22px;height:18px;padding:0;border-radius:4px}
+.fact.known{background:#16a34a}.fact.learning{background:#facc15}.fact.missed{background:#f97316}.fact.new{background:#e2e8f0}
+.facts-key{display:flex;flex-wrap:wrap;justify-content:center;gap:14px;font-size:14px;margin:6px 0 0}
+.facts-key i.fact{display:inline-block;width:14px;height:14px;border-radius:3px;vertical-align:-2px;margin-right:4px}
+.goal-rows{list-style:none;padding:0;display:grid;gap:8px}
+.goal-rows li{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+button.small{padding:4px 10px;font-size:13px}

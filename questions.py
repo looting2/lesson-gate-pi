@@ -23,6 +23,7 @@ SUBJECT_TYPES = {
     "reading": ("choice", "entry", "order"),
     "science": ("choice", "entry", "order", "sort"),
     "measurement": ("entry", "choice", "set_clock", "order", "sort"),  # Time & Measurement (Common Core 3.MD)
+    "facts": ("entry",),  # Times Tables: one multiplication fact each (Common Core 3.OA.C.7)
 }
 PICTURE_SUBJECTS = ("math", "science", "measurement")
 TYPE_LABELS = {

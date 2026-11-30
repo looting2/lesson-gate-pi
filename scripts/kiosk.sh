@@ -22,6 +22,13 @@ until curl -fsS -o /dev/null "$URL"; do sleep 2; done
 GUARD="$(cd "$(dirname "$0")" && pwd)/reward_guard.py"
 ( while true; do python3 "$GUARD"; sleep 5; done ) &
 
+# Screen sleep: swayidle tells scripts/screen_idle.sh when the keyboard and mouse have been quiet for a minute
+# (and wakes the screen on input); the guard turns the screen off when Lesson Gate says it may.
+IDLE="$(cd "$(dirname "$0")" && pwd)/screen_idle.sh"
+if command -v swayidle >/dev/null; then
+  ( while true; do swayidle -w timeout 60 "$IDLE idle" resume "$IDLE active"; sleep 5; done ) &
+fi
+
 mkdir -p "$PROFILE_DIR/Default"
 
 while true; do

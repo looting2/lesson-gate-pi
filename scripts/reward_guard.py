@@ -70,7 +70,9 @@ _launcher = None  # the Steam Link we started (kept so it is reaped when it exit
 _launches = 0     # how many times it was started (a Start Playing press belongs to one of them)
 _group = None     # its process group: everything Steam Link starts stays in it
 _last_check = {"at": 0.0, "reply": {}}
-_last_beat = {"steam": None}  # what the last check-in reported  # Lesson Gate's latest answer about the game on the PC
+_last_beat = {"steam": None}  # what the last check-in reported
+IDLE_FLAG = Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()) / "lesson-gate-idle"
+_screen = {"off": False, "warned": False}  # Lesson Gate's latest answer about the game on the PC
 
 
 def note(text: str) -> None:
@@ -478,6 +480,44 @@ def main() -> None:
         time.sleep(1)
 
 
+def input_idle_seconds() -> float:
+    """How long the keyboard and mouse have been quiet (scripts/screen_idle.sh, run by swayidle); 0 when in use."""
+    try:
+        return max(0.0, time.time() - float(IDLE_FLAG.read_text().strip()))
+    except (OSError, ValueError):
+        return 0.0
+
+
+def set_screen(on: bool) -> None:
+    if not shutil.which("wlopm"):
+        if not _screen["warned"]:
+            note("the screen can't sleep: wlopm is not installed (sudo apt install -y swayidle wlopm)")
+            _screen["warned"] = True
+        return
+    subprocess.run(["wlopm", "--on" if on else "--off", "*"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                   timeout=10, check=False)
+    _screen["off"] = not on
+    note("screen on" if on else "screen off: no keyboard or mouse for a while")
+
+
+def manage_screen(reply: dict) -> None:
+    """Turn the screen off after the chosen quiet time when Lesson Gate allows it (only on its own screen: no
+    reward open, not night time, not maintenance); back on when that changes, e.g. night time starts.
+    Any key or mouse move turns it on through swayidle."""
+    idle = input_idle_seconds()
+    if _screen["off"] and idle == 0:
+        _screen["off"] = False  # woken by the keyboard or mouse
+    try:
+        after = float(reply.get("screen_sleep_after") or 0)
+    except (TypeError, ValueError):
+        after = 0
+    allowed = reply.get("screen_sleep_ok") is True
+    if allowed and after and idle >= after and not _screen["off"]:
+        set_screen(False)
+    elif _screen["off"] and not (allowed and after):
+        set_screen(True)
+
+
 def heartbeat(steam: bool) -> dict:
     request = urllib.request.Request(
         URL + "/kiosk/heartbeat", data=json.dumps({"steamlink_running": steam, "guard": VERSION}).encode(),
@@ -513,6 +553,8 @@ def beat_once() -> None:
     name = reply.get("steamlink_process")  # Lesson Gate knows the configured command
     if isinstance(name, str) and name and not STEAMLINK.startswith(name):  # (an older one sent 15 letters)
         STEAMLINK = name
+    if isinstance(reply.get("announce"), str) and reply["announce"]:  # e.g. "Ten minutes until bedtime."
+        say(reply["announce"][:200])
     if reply.get("action") == "warn":
         say("Five minutes left.")
     elif reply.get("action") == "stop":
@@ -521,6 +563,10 @@ def beat_once() -> None:
         subprocess.run(["pkill", "-f", "--", f"--user-data-dir={PROFILE_DIR}"])
     if reply.get("close_steamlink"):  # no game session is open, but Steam Link is
         close_steamlink("no game is open")
+    try:
+        manage_screen(reply)
+    except (OSError, subprocess.SubprocessError) as error:
+        note(f"screen sleep failed: {error!r}")
     if reply.get("hide_kiosk"):  # a game is streaming: keep the kiosk browser out of its way
         subprocess.run(["pkill", "-f", "--", f"--user-data-dir={PROFILE_DIR}"],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

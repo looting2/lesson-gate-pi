@@ -40,17 +40,105 @@
     });
   });
 
+  // ---- Star goals --------------------------------------------------------------
+  document.querySelectorAll('[data-goal-id]').forEach((button) => {
+    button.addEventListener('click', async () => {
+      const {ok, data} = await api('/goal/choose', {id: Number(button.dataset.goalId)});
+      if (ok) { window.location.href = '/'; } else { show(data.detail || 'Could not pick that goal.', 'try'); }
+    });
+  });
+  document.querySelectorAll('[data-goal-ask]').forEach((button) => {
+    button.addEventListener('click', async () => {
+      button.disabled = true;
+      const {ok, data} = await api('/goal/ask', null);
+      show(data.message || data.detail || 'Asked!', ok ? 'good' : 'try');
+      if (ok) setTimeout(() => window.location.reload(), 2500);
+    });
+  });
+
+  // ---- Word of the day and the word quiz -----------------------------------------
+  document.querySelectorAll('[data-hear-word]').forEach((button) => {
+    button.addEventListener('click', () => {
+      new Audio('/word/speak?t=' + Date.now()).play().catch(() => show('Sound is not available.', 'try'));
+    });
+  });
+  const wordQuiz = document.getElementById('word-quiz');
+  async function nextWord() {
+    const {ok, data} = await api('/word/quiz');
+    wordQuiz.textContent = '';
+    if (!ok) { wordQuiz.appendChild(el('p', 'lead', 'The word quiz is not open right now.')); return; }
+    if (data.done) {
+      wordQuiz.appendChild(el('p', 'lead', `All done! You got ${data.right} of ${data.total} right.`));
+      return;
+    }
+    wordQuiz.appendChild(el('p', 'word-quiz-count', `Word ${data.number} of ${data.total}`));
+    wordQuiz.appendChild(el('p', 'word', data.word));
+    wordQuiz.appendChild(el('p', 'lead', `What does "${data.word}" mean?`));
+    const list = el('div', 'word-choices');
+    data.choices.forEach((choice) => {
+      const b = el('button', 'choice word-choice', choice);
+      b.type = 'button';
+      b.addEventListener('click', async () => {
+        list.querySelectorAll('button').forEach((x) => { x.disabled = true; });
+        const answer = await api('/word/quiz', {word: data.word, choice});
+        if (!answer.ok) { show('Something went wrong. Try again.', 'try'); nextWord(); return; }
+        b.classList.add(answer.data.right ? 'right' : 'wrong');
+        show(answer.data.right ? 'Yes! That\'s right. ⭐' :
+          `Good try! "${data.word}" means ${answer.data.meaning}.`, answer.data.right ? 'good' : 'try');
+        const next = el('button', 'word-next', 'Next');
+        next.type = 'button';
+        next.addEventListener('click', () => { show(''); nextWord(); });
+        wordQuiz.appendChild(next);
+      });
+      list.appendChild(b);
+    });
+    wordQuiz.appendChild(list);
+  }
+  if (wordQuiz) nextWord().catch(() => show('Could not load the quiz.', 'try'));
+
+  // ---- Nintendo Switch: move some reward time to the Switch -------------------
+  document.querySelectorAll('[data-switch-minutes]').forEach((button) => {
+    button.addEventListener('click', async () => {
+      const buttons = document.querySelectorAll('[data-switch-minutes]');
+      buttons.forEach((b) => { b.disabled = true; });
+      show('Sending time to your Switch...', 'good');
+      try {
+        const {ok, data} = await api('/switch/grant', {minutes: Number(button.dataset.switchMinutes)});
+        show(data.message || data.detail || (ok ? 'Done!' : 'That did not work.'), ok ? 'good' : 'try');
+        if (ok) { setTimeout(() => { window.location.href = '/'; }, 4000); return; }
+      } catch (e) {
+        show('Could not reach the Switch. Ask a parent for help.', 'try');
+      }
+      setTimeout(() => buttons.forEach((b) => { b.disabled = false; }), 3000);
+    });
+  });
+
+  // ---- "Ask a parent for 15 more minutes" (time's up screen) ----------------
+  document.querySelectorAll('[data-ask-time]').forEach((button) => {
+    button.addEventListener('click', async () => {
+      button.disabled = true;
+      try {
+        const {data} = await api('/request-time', null);
+        show(data.message || data.detail || 'Asked!', 'good');
+      } catch (e) {
+        show('Could not ask right now.', 'try');
+      }
+    });
+  });
+
   // ---- refresh when a parent changes something (unlock, lock, time, services) ----
   // During a question only an unlock/lock change reloads, so small changes never cost a half-typed answer.
   const initialState = document.body.dataset.state;
   const initiallyUnlocked = document.body.dataset.unlocked === '1';
   const initiallyNight = document.body.dataset.night === '1';
+  const initialRoutine = document.body.dataset.routine || '';
   if (initialState) {
     setInterval(async () => {
       try {
         const {data} = await api('/child/state');
         const onQuestion = !!document.getElementById('round');
         if (data.unlocked !== initiallyUnlocked || (data.night === true) !== initiallyNight ||
+            (data.routine || '') !== initialRoutine ||
             (!onQuestion && data.key && data.key !== initialState)) {
           window.location.reload();
         }
@@ -111,13 +199,61 @@
     box.hidden = !passage;
     if (!passage) return;
     document.getElementById('passage-title').textContent = passage.title;
+    let picture = document.getElementById('passage-picture');
+    if (passage.has_image) {  // the story's own illustration (from its page, or added by a parent)
+      if (!picture) {
+        picture = el('img', 'q-visual q-photo');
+        picture.id = 'passage-picture';
+        picture.alt = 'Picture for the story';
+        picture.title = 'Tap to make it bigger';
+        picture.addEventListener('click', () => picture.classList.toggle('zoomed'));
+        document.getElementById('passage-title').after(picture);
+      }
+      picture.src = roundUrl('/passage-image', 't=' + encodeURIComponent(passage.title));
+    } else if (picture) {
+      picture.remove();
+    }
     const bodyBox = document.getElementById('passage-body');
-    bodyBox.replaceChildren(...passage.body.split(/\n\s*\n/).map((para) => el('p', '', para.trim())));
+    // Each word in its own span, so "Read to me" can light up the word being read.
+    const words = [];
+    bodyBox.replaceChildren(...passage.body.split(/\n\s*\n/).map((para) => {
+      const p = el('p');
+      para.trim().split(/(\s+)/).forEach((part) => {
+        if (!part) return;
+        if (/^\s+$/.test(part)) { p.appendChild(document.createTextNode(' ')); return; }
+        const span = el('span', 'w', part);
+        words.push(span);
+        p.appendChild(span);
+      });
+      return p;
+    }));
     document.getElementById('passage-credit').textContent = passage.credit ? 'From: ' + passage.credit : '';
     const read = document.getElementById('read-to-me');
     read.hidden = !passage.can_speak;
+    // The voice doesn't say when each word is spoken, so the time is shared out by word length, with a little
+    // extra after commas and full stops: close enough to follow along.
+    const weight = (w) => w.textContent.length + 2 + (/[.!?]["')\u201d]*$/.test(w.textContent) ? 6 : /[,;:]$/.test(w.textContent) ? 3 : 0);
+    const ends = [];
+    words.reduce((sum, w) => { ends.push(sum + weight(w)); return sum + weight(w); }, 0);
+    const total = ends.length ? ends[ends.length - 1] : 1;
+    let audio = null;
+    const clear = () => words.forEach((w) => w.classList.remove('reading'));
     read.onclick = () => {
-      new Audio(roundUrl('/speak-passage', 't=' + Date.now())).play().catch(() => show('Sound is not available.', 'try'));
+      if (audio) { audio.pause(); audio = null; clear(); return; }  // a second tap stops it
+      audio = new Audio(roundUrl('/speak-passage', 't=' + Date.now()));
+      let current = -1;
+      audio.addEventListener('timeupdate', () => {
+        if (!audio || !audio.duration || !isFinite(audio.duration)) return;
+        const point = (audio.currentTime / audio.duration) * total;
+        const index = Math.min(words.length - 1, ends.findIndex((end) => end > point));
+        if (index !== current && index >= 0) {
+          if (current >= 0) words[current].classList.remove('reading');
+          words[index].classList.add('reading');
+          current = index;
+        }
+      });
+      audio.addEventListener('ended', () => { clear(); audio = null; });
+      audio.play().catch(() => { show('Sound is not available.', 'try'); audio = null; });
     };
   }
 

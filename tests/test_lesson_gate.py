@@ -745,7 +745,7 @@ def test_missed_question_comes_back_tomorrow(parent, monkeypatch):
     with lesson_app.database() as c:
         ids = json.loads(lesson_app.get_round(c, lesson_app.active_mission(c, "math")["id"], "math")["question_ids"])
     assert missed_id in ids
-    assert parent.get("/parent").text.count("Needs practice") == 1
+    assert parent.get("/parent").text.count("<h2>Needs practice</h2>") == 1
 
 
 def test_first_try_success_spreads_reviews_and_mastery():
@@ -3924,6 +3924,8 @@ def test_night_mode_follows_the_schedule(parent, clock):
     page = parent.get("/").text
     assert "Good night, Sam" in page or "Good night," in page
     assert "youtube-nocookie.com/embed/" in page and 'data-night="1"' in page
+    assert "'shield'" in page and "tabIndex = -1" in page  # he can't pause, skip or pick another video
+    assert "controls=0" in page and "disablekb=1" in page and "fs=0" in page
     assert parent.get("/child/state").json()["night"] is True
     with lesson_app.database() as c:
         allowed = lesson_app.policy_document(c)["URLAllowlist"]
@@ -3981,3 +3983,724 @@ def test_night_videos_are_shuffled_and_checked(parent, monkeypatch):
     assert r.status_code == 400 and "Line 2" in r.text
     assert night_form(parent, start="25:00").status_code == 400
     assert night_form(parent, end="20:00").status_code == 400
+
+
+# ---- screen sleep -------------------------------------------------------------------
+def test_screen_may_sleep_only_on_the_lesson_gate_screen(parent, clock, steam):
+    reply = beat(parent, clock)
+    assert reply["screen_sleep_after"] == 1800 and reply["screen_sleep_ok"] is True
+    parent.post("/parent/screen-sleep", data={"csrf_token": csrf(parent), "minutes": "45"})
+    assert beat(parent, clock)["screen_sleep_after"] == 2700
+    assert parent.post("/parent/screen-sleep", data={"csrf_token": csrf(parent), "minutes": "999"}).status_code == 400
+    add_game(parent)
+    complete_all(parent)
+    parent.post("/play/1")
+    assert beat(parent, clock, steam=True)["screen_sleep_ok"] is False  # a controller doesn't count as input
+    with lesson_app.database() as c:
+        lesson_app.end_session(c, "test")
+        lesson_app.set_setting(c, "maintenance_until", str(clock.t + 600))
+    assert beat(parent, clock)["screen_sleep_ok"] is False
+
+
+def test_guard_puts_the_screen_to_sleep_and_wakes_it(tmp_path, monkeypatch):
+    guard = load_guard("guard_sleep", tmp_path)
+    flag = tmp_path / "idle"
+    monkeypatch.setattr(guard, "IDLE_FLAG", flag)
+    monkeypatch.setattr(guard.shutil, "which", lambda name: "/usr/bin/" + name)
+    calls = []
+    monkeypatch.setattr(guard.subprocess, "run", lambda cmd, **k: calls.append(cmd))
+    ok = {"screen_sleep_after": 1800, "screen_sleep_ok": True}
+    guard.manage_screen(ok)  # in use: nothing
+    flag.write_text(str(time.time() - 1000))
+    guard.manage_screen(ok)  # quiet, but not long enough
+    assert calls == []
+    flag.write_text(str(time.time() - 1900))
+    guard.manage_screen(ok)
+    guard.manage_screen(ok)  # once
+    assert calls == [["wlopm", "--off", "*"]]
+    guard.manage_screen({"screen_sleep_after": 1800, "screen_sleep_ok": False})  # e.g. night time started
+    assert calls[-1] == ["wlopm", "--on", "*"]
+    flag.write_text(str(time.time() - 1900))
+    guard.manage_screen({"screen_sleep_after": 0, "screen_sleep_ok": True})  # 0 = never
+    assert len(calls) == 2
+    guard.manage_screen(ok)
+    flag.unlink()  # a key press: swayidle wakes the screen and clears the mark
+    guard.manage_screen(ok)
+    assert guard._screen["off"] is False
+
+
+def test_he_can_turn_the_night_video_off_until_the_morning(parent, clock):
+    night_form(parent)
+    at(clock, 21)
+    assert 'data-on="1"' in parent.get("/").text
+    assert beat(parent, clock)["screen_sleep_ok"] is False  # the video is playing
+    assert parent.post("/night/video", json={"on": False}).json() == {"on": False}
+    assert 'data-on="0"' in parent.get("/").text  # stays off after a reload
+    assert beat(parent, clock)["screen_sleep_ok"] is True  # dark and silent: the screen may sleep too
+    parent.post("/night/video", json={"on": True})
+    assert 'data-on="1"' in parent.get("/").text
+    parent.post("/night/video", json={"on": False})
+    at(clock, 21, day=2)  # the next night starts with the video on again
+    assert 'data-on="1"' in parent.get("/").text
+    at(clock, 12, day=3)
+    assert parent.post("/night/video", json={"on": False}).status_code == 409  # only at night
+
+
+# ---- morning and evening routines ------------------------------------------------
+def test_the_morning_routine_shows_until_he_has_ticked_everything(parent, clock):
+    at(clock, 6, 30)
+    page = parent.get("/").text
+    assert "Good morning" in page and 'data-routine="morning"' in page and "Brush your teeth" in page
+    assert parent.get("/child/state").json()["routine"] == "morning"
+    assert beat(parent, clock)["screen_sleep_ok"] is False  # it stays on screen as a reminder
+    items = lesson_app.ROUTINES["morning"]["items"]
+    for item in items[:-1]:
+        assert parent.post("/routine/morning/check", json={"item": item, "done": True}).json()["complete"] is False
+    assert parent.post("/routine/morning/check", json={"item": "Fly a kite", "done": True}).status_code == 400
+    reply = parent.post("/routine/morning/check", json={"item": items[-1], "done": True}).json()
+    assert reply["complete"] is True
+    assert "data-routine" not in parent.get("/").text  # his usual screen is back
+    today_tab = parent.get("/parent").text
+    assert "Morning routine" in today_tab and "all done at 06:30" in today_tab
+    at(clock, 6, 30, day=2)  # a new day: the ticks are gone
+    assert 'data-routine="morning"' in parent.get("/").text
+
+
+def test_routines_only_show_in_their_time_and_come_before_night(parent, clock):
+    at(clock, 12)
+    assert "data-routine" not in parent.get("/").text
+    night_form(parent)  # night from 20:00; the evening routine is 20:00 to 21:00
+    at(clock, 20, 15)
+    page = parent.get("/").text
+    assert 'data-routine="evening"' in page and "Good evening" in page
+    for item in lesson_app.ROUTINES["evening"]["items"]:
+        parent.post("/routine/evening/check", json={"item": item, "done": True})
+    assert 'data-night="1"' in parent.get("/").text  # then the night screen
+    at(clock, 8, 0, day=2)  # the morning routine has ended
+    assert "data-routine" not in parent.get("/").text
+
+
+def test_a_parent_sets_the_routines(parent, clock):
+    data = {"csrf_token": csrf(parent), "enabled": "1", "start": "06:30", "end": "07:45",
+            "items": "Make the bed\nFeed the cat\n\nMake the bed"}
+    assert parent.post("/parent/routine/morning", data=data).status_code == 303
+    at(clock, 7)
+    page = parent.get("/").text
+    assert "Feed the cat" in page and "Get dressed" not in page and page.count('data-item=') == 2
+    assert parent.post("/parent/routine/morning", data={**data, "end": "06:00"}).status_code == 400
+    assert parent.post("/parent/routine/morning", data={**data, "items": ""}).status_code == 400
+    assert parent.post("/parent/routine/morning", data={**data, "enabled": ""}).status_code == 303
+    assert "data-routine" not in parent.get("/").text  # switched off
+    assert parent.post("/parent/routine/lunch", data=data).status_code == 404
+
+
+# ---- bedtime warning -------------------------------------------------------------
+def test_ten_minutes_before_bedtime_he_hears_a_warning_once(parent, clock):
+    night_form(parent)
+    at(clock, 19, 45)
+    assert "announce" not in beat(parent, clock, seconds=0)
+    at(clock, 19, 51)
+    assert beat(parent, clock, seconds=0)["announce"] == "Ten minutes until bedtime."
+    assert "announce" not in beat(parent, clock, seconds=30)  # once a night
+    at(clock, 19, 52, day=2)
+    parent.post("/parent/night/now", data={"csrf_token": csrf(parent), "action": "skip"})  # no night tonight
+    assert "announce" not in beat(parent, clock, seconds=0)
+
+
+def test_guard_says_what_lesson_gate_announces(tmp_path, monkeypatch):
+    guard = load_guard("guard_announce", tmp_path)
+    said = []
+    monkeypatch.setattr(guard, "say", said.append)
+    monkeypatch.setattr(guard, "processes", lambda: [])
+    monkeypatch.setattr(guard, "steamlink_running", lambda procs=None: False)
+    monkeypatch.setattr(guard, "manage_screen", lambda reply: None)
+    monkeypatch.setattr(guard, "heartbeat", lambda steam: {"action": "none", "announce": "Ten minutes until bedtime."})
+    guard.beat_once()
+    assert said == ["Ten minutes until bedtime."]
+
+
+# ---- stars, streaks and routine rewards ------------------------------------------
+def test_stars_and_streaks_add_up(parent, clock, monkeypatch):
+    day = {"d": "2026-12-01"}
+    monkeypatch.setattr(lesson_app, "today", lambda: day["d"])
+    with lesson_app.database() as c:
+        for d, status in (("2026-11-27", "complete"), ("2026-11-28", "complete"), ("2026-11-29", "pending"),
+                          ("2026-11-30", "complete")):
+            c.execute("insert into missions(day, kind, title, status) values(?,?,?,?)", (d, "math", "Math", status))
+        c.execute("insert into answer_log(question_id, subject, day, result, ts) values(1,'math','2026-11-30','first','x')")
+    with lesson_app.database() as c:
+        summary = lesson_app.progress_summary(c)
+    assert summary["streak"] == 1 and summary["best_streak"] == 2  # yesterday done; today can still be finished
+    assert summary["stars"] == 1 + 5 * 3
+    complete_all(parent)  # today: every mission done
+    with lesson_app.database() as c:
+        summary = lesson_app.progress_summary(c)
+    assert summary["streak"] == 2
+    page = parent.get("/").text
+    assert "2 days in a row" in page and f"&#11088; {summary['stars']}" in page
+
+
+def test_a_finished_routine_earns_reward_minutes(parent, clock, monkeypatch):
+    monkeypatch.setattr(lesson_app, "today", lambda: _dt.fromtimestamp(clock.t).date().isoformat())
+    at(clock, 6, 30)
+    with lesson_app.database() as c:
+        before = lesson_app.budget_seconds(c)
+    for item in lesson_app.ROUTINES["morning"]["items"]:
+        reply = parent.post("/routine/morning/check", json={"item": item, "done": True}).json()
+    assert reply["reward"] == "+5 minutes of reward time today!"
+    with lesson_app.database() as c:
+        assert lesson_app.budget_seconds(c) == before + 300
+    parent.post("/routine/morning/check", json={"item": lesson_app.ROUTINES["morning"]["items"][0], "done": False})
+    reply = parent.post("/routine/morning/check", json={"item": lesson_app.ROUTINES["morning"]["items"][0], "done": True}).json()
+    assert reply["reward"] == ""  # once a day
+    at(clock, 20, 30)
+    for item in lesson_app.ROUTINES["evening"]["items"]:
+        reply = parent.post("/routine/evening/check", json={"item": item, "done": True}).json()
+    assert reply["reward"] == "+5 minutes of reward time tomorrow!"
+    tomorrow = (_dt(2026, 12, 1) + __import__("datetime").timedelta(days=1)).date().isoformat()
+    with lesson_app.database() as c:
+        assert lesson_app.earned_minutes(c, tomorrow) == 5
+        assert lesson_app.progress_summary(c)["stars"] >= 6  # 3 per routine
+
+
+# ---- skills map ----------------------------------------------------------------------
+def test_skills_map_groups_by_standard_and_rates_him(parent):
+    with lesson_app.database() as c:
+        clock_ids = [r["id"] for r in c.execute(
+            "select id, payload from questions where subject='measurement'").fetchall()
+            if json.loads(r["payload"]).get("standard", "").startswith("3.MD.A.1")]
+        for qid in clock_ids[:3]:
+            lesson_app.record_result(c, qid, "missed")
+        skills = lesson_app.skills_map(c)
+    by_code = {s["code"]: s for s in skills}
+    assert by_code["3.MD.A.1"]["status"] == "Needs practice" and by_code["3.MD.A.1"]["rate"] == 0
+    assert by_code["Spelling"]["status"] == "Not started"
+    assert skills[0]["status"] == "Needs practice"  # the ones to work on come first
+    page = parent.get("/parent").text
+    assert 'id="skills"' in page and "3.MD.A.1" in page and "Needs practice" in page
+
+
+# ---- story pictures -------------------------------------------------------------------
+LION_PAGE = f"""<html><body><img src="/icons/logo.png" width="32" height="32">
+<h2>THE LION AND THE MOUSE</h2><p><img src="images/lion.jpg" alt="The lion"></p>
+<p>{FABLE}</p><h2>THE FOX AND THE GRAPES</h2><img src="images/fox.jpg"><p>A Fox one day spied ...</p></body></html>"""
+
+
+def test_the_picture_printed_with_a_story_is_found():
+    url = "https://www.gutenberg.org/files/1/1-h/1-h.htm"
+    found = sources.story_pictures(LION_PAGE, url, FABLE)
+    assert found[0] == "https://www.gutenberg.org/files/1/1-h/images/lion.jpg"  # just before the story
+    assert all("logo" not in u and "fox" not in u for u in found)  # not an icon, not the next story's picture
+    assert sources.story_pictures(LION_PAGE, url, "Words that are not on this page at all, not one bit of them.") == []
+
+
+def test_a_public_domain_story_gets_its_picture(parent, sourcing, monkeypatch):
+    sourcing["pages"] = {GUTENBERG_URL: {"title": "Aesop", "text": "THE LION AND THE MOUSE\n\n" + FABLE}}
+    question = {"qtype": "choice", "prompt": "Who was asleep?", "answer": "A Lion", "wrong_choices": ["A Mouse", "A Fox"],
+                "items": [], "groups": [], "sort_items": [], "hint": "", "explanation": "",
+                "evidence": "A Lion lay asleep in the forest", "source_quote": "", "source_url": GUTENBERG_URL}
+    sourcing["result"] = {"title": "The Lion and the Mouse", "source_title": "Aesop", "source_url": GUTENBERG_URL,
+                          "passage": FABLE, "questions": [question]}
+    fetched = []
+
+    def fetch(url, limit, timeout=15):
+        fetched.append(url)
+        if url == GUTENBERG_URL:
+            return LION_PAGE.encode(), url
+        return b"\xff\xd8\xff\xe0" + b"\0" * 50, url
+
+    monkeypatch.setattr(lesson_app, "fetch_limited", fetch)
+    assert sourced(parent, subject="reading", mode="public_domain", topic="").status_code == 303
+    with lesson_app.database() as c:
+        image = c.execute("select image from passages order by id desc limit 1").fetchone()["image"]
+    assert image and fetched[0] == GUTENBERG_URL and fetched[1].endswith("images/lion.jpg")
+    assert "Change the story picture" in parent.get("/parent").text
+
+
+def test_a_parent_adds_a_picture_to_a_story_and_he_sees_it(parent, own_text_claude):
+    enable(parent, "science")
+    own_text(parent)
+    parent.post("/parent/batches/1/approve", data={"csrf_token": csrf(parent)})
+    with lesson_app.database() as c:
+        pid = c.execute("select id from passages").fetchone()["id"]
+    r = parent.post(f"/parent/passages/{pid}/image", data={"csrf_token": csrf(parent)},
+                    files={"image": ("frog.png", PNG, "image/png")})
+    assert r.status_code == 303
+    assert current(parent, "science")["passage"]["has_image"] is True
+    assert parent.get("/round/science/passage-image").content == PNG
+    parent.post(f"/parent/passages/{pid}/image/remove", data={"csrf_token": csrf(parent)})
+    assert current(parent, "science")["passage"]["has_image"] is False
+
+
+# ---- this week at school ---------------------------------------------------------------
+def test_the_class_newsletter_becomes_draft_sets(parent, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    asked = []
+    monkeypatch.setattr(lesson_app, "call_claude_week_topics",
+                        lambda text, subjects: asked.append(subjects) or {"math": "telling time to the minute",
+                                                                          "spelling": "words with -ight"})
+
+    def batch(subject, notes, images, count):
+        assert "this week at school" in notes.lower()
+        return [{"qtype": "entry", "prompt": f"{subject} question {i}", "answer": str(i), "wrong_choices": [],
+                 "items": [], "groups": [], "sort_items": [], "hint": "", "explanation": ""} for i in range(count)]
+
+    monkeypatch.setattr(lesson_app, "call_claude_batch", batch)
+    r = parent.post("/parent/school-week", data={"csrf_token": csrf(parent), "count": "4",
+                                                 "text": "This week in math we tell time. Spelling: light, night."})
+    assert r.status_code == 303 and asked[0][:3] == ["math", "typing", "spelling"]
+    with lesson_app.database() as c:
+        drafts = {r["subject"]: r["n"] for r in c.execute(
+            "select subject, count(*) n from questions where status='draft' group by subject")}
+    assert drafts == {"math": 4, "spelling": 4}
+    assert parent.post("/parent/school-week", data={"csrf_token": csrf(parent), "text": "hi"}).status_code == 400
+    page = parent.get("/parent").text
+    assert 'class="claude-form"' in page.split('action="/parent/school-week"')[0][-120:]
+
+
+# ---- phone alerts and "more time?" requests -------------------------------------------
+@pytest.fixture
+def phone(monkeypatch):
+    sent = []
+    monkeypatch.setattr(lesson_app, "send_phone_alert",
+                        lambda server, topic, title, message, click="": sent.append((topic, title, message, click)) or True)
+    # alerts go out in a thread: run it at once
+    monkeypatch.setattr(lesson_app.threading, "Thread",
+                        lambda target, args, daemon: NS(start=lambda: target(*args)))
+    return sent
+
+
+def alerts_on(client, kinds=tuple(lesson_app.ALERT_KINDS)):
+    return client.post("/parent/alerts", data={"csrf_token": csrf(client), "enabled": "1",
+                                               "server": "https://ntfy.sh", "kinds": list(kinds)})
+
+
+def test_phone_alerts_for_missions_and_time(parent, clock, phone):
+    assert alerts_on(parent).status_code == 303
+    with lesson_app.database() as c:
+        topic = lesson_app.alert_settings(c)["topic"]
+    assert topic.startswith("lessongate-") and len(topic) > 30 and topic in parent.get("/parent").text
+    complete_all(parent)
+    assert [s[1] for s in phone] == ["Missions done"]
+    assert phone[0][0] == topic and phone[0][3].endswith("/parent#today")
+    assert "Sam" not in phone[0][2] and "Buddy" not in phone[0][2]  # never his name
+    set_minutes(parent, 1)
+    with lesson_app.database() as c:
+        lesson_app.start_session(c, "youtube", "YouTube")
+    for _ in range(6):
+        if beat(parent, clock)["action"] == "stop":
+            break
+    assert phone[-1][1] == "Time is up"
+    parent.post("/parent/alerts/test", data={"csrf_token": csrf(parent)})
+    assert phone[-1][1] == "Lesson Gate test"
+
+
+def test_he_can_ask_for_more_time_and_a_parent_answers(parent, clock, phone):
+    alerts_on(parent)
+    complete_all(parent)
+    set_minutes(parent, 1)
+    with lesson_app.database() as c:
+        lesson_app.start_session(c, "youtube", "YouTube")
+    for _ in range(6):
+        if beat(parent, clock)["action"] == "stop":
+            break
+    assert "Ask a parent for 15 more minutes" in parent.get("/").text
+    r = parent.post("/request-time").json()
+    assert r["status"] == "pending" and phone[-1][1] == "More time?"
+    assert parent.post("/request-time").json()["message"].startswith("You already asked")
+    assert "He's asking for 15 more minutes" in parent.get("/parent").text
+    with lesson_app.database() as c:
+        before = lesson_app.remaining_seconds(c)
+    parent.post("/parent/time-request", data={"csrf_token": csrf(parent), "answer": "yes"})
+    with lesson_app.database() as c:
+        assert lesson_app.remaining_seconds(c) == before + 15 * 60
+    assert "He's asking" not in parent.get("/parent").text
+    assert parent.post("/parent/time-request", data={"csrf_token": csrf(parent), "answer": "no"}).status_code == 409
+
+
+def test_alerts_stay_quiet_when_off_and_say_when_he_is_stuck(parent, clock, phone):
+    complete_all(parent)
+    assert phone == []  # not switched on
+    assert parent.post("/request-time").status_code == 409
+    with lesson_app.database() as c:
+        lesson_app.alert(c, "stuck", "x", "y")
+    assert phone == []
+    alerts_on(parent, kinds=["stuck"])
+    with lesson_app.database() as c:
+        lesson_app.alert(c, "done", "x", "y")
+        lesson_app.alert(c, "stuck", "Stuck", "z")
+    assert [s[1] for s in phone] == ["Stuck"]
+
+
+# ---- text-message alerts through Bird ----------------------------------------------
+def bird_on(client, **extra):
+    data = {"csrf_token": csrf(client), "enabled": "1", "method": "bird", "kinds": list(lesson_app.ALERT_KINDS),
+            "bird_key": "bk_us1_secretkey1234", "bird_from": "+1 (888) 555-0123",
+            "phones": "(555) 123-4567, +15559876543", "server": "https://ntfy.sh"}
+    data.update(extra)
+    return client.post("/parent/alerts", data=data)
+
+
+def test_alerts_go_out_as_text_messages_through_bird(parent, monkeypatch):
+    import io
+    sent = []
+
+    def urlopen(request, timeout):
+        sent.append((request.full_url, dict(request.header_items()), json.loads(request.data)))
+        return io.BytesIO(b'{"id": "m1"}')
+
+    monkeypatch.setattr(lesson_app.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(lesson_app.threading, "Thread", lambda target, args, daemon: NS(start=lambda: target(*args)))
+    assert bird_on(parent).status_code == 303
+    page = parent.get("/parent").text
+    assert "bk_us1_secretkey1234" not in page and "…1234" in page  # never shown again in full
+    complete_all(parent)
+    assert len(sent) == 2  # one per phone number
+    url, headers, body = sent[0]
+    assert url == "https://us1.platform.bird.com/v1/sms/messages"  # the region comes from the key
+    assert headers["Authorization"] == "Bearer bk_us1_secretkey1234" and headers["Idempotency-key"]
+    assert body["to"] == "+15551234567" and body["from"] == "+18885550123" and body["category"] == "transactional"
+    assert body["text"].startswith("Lesson Gate: Missions done.")
+    assert bird_on(parent, bird_key="").status_code == 303  # an empty box keeps the saved key
+    with lesson_app.database() as c:
+        assert lesson_app.alert_settings(c)["bird_key"] == "bk_us1_secretkey1234"
+    assert lesson_app.bird_base("bk_eu1_x") == "https://eu1.platform.bird.com"
+
+
+def test_bird_settings_are_checked_and_errors_are_explained(parent, monkeypatch):
+    assert bird_on(parent, phones="555-1234").status_code == 400
+    assert bird_on(parent, bird_key="sk_wrong").status_code == 400
+    bird_on(parent)
+    import io
+    for status, body, says in ((401, b'{"error": {"code": "Unauthorized", "message": "bad key"}}', "Create a new key in Bird"),
+                               (402, b"{}", "no balance"),
+                               (422, b'{"error": {"code": "SMSDestinationNotEnabled"}}', "switched off in Bird")):
+        def refuse(request, timeout, status=status, body=body):
+            raise lesson_app.urllib.error.HTTPError(request.full_url, status, "x", {}, io.BytesIO(body))
+
+        monkeypatch.setattr(lesson_app.urllib.request, "urlopen", refuse)
+        parent.post("/parent/alerts/test", data={"csrf_token": csrf(parent)})
+        assert says in parent.get("/parent").text, says
+
+
+# ---- Nintendo Switch ------------------------------------------------------------------------
+@pytest.fixture
+def nintendo(monkeypatch):
+    """A stand-in for Nintendo's servers: one console with its own daily limit, which Lesson Gate never changes."""
+    state = {"played": 0, "limit": 120, "extra": 0, "calls": []}
+
+    def console():
+        return {"id": "DEV1", "name": "Switch", "model": "Switch", "played": state["played"],
+                "limit": state["limit"], "extra": state["extra"], "suspends": False}
+
+    def grant(token, timezone, device_id, minutes):
+        state["calls"].append(("grant", token, device_id, minutes))
+        state["extra"] += minutes
+        return console()
+
+    monkeypatch.setattr(lesson_app.switch_control, "start_login", lambda: ("https://accounts.nintendo.com/x", "verif"))
+    monkeypatch.setattr(lesson_app.switch_control, "finish_login",
+                        lambda verifier, link: state["calls"].append(("login", verifier)) or "session-token-xyz")
+    monkeypatch.setattr(lesson_app.switch_control, "devices", lambda token, tz: [console()])
+    monkeypatch.setattr(lesson_app.switch_control, "grant", grant)
+    monkeypatch.setattr(lesson_app, "is_local", lambda request: True)  # his taps come from the kiosk on the Pi
+    return state
+
+
+def connect_switch(client):
+    client.post("/parent/switch/login/start", data={"csrf_token": csrf(client)})
+    r = client.post("/parent/switch/login/finish", data={"csrf_token": csrf(client),
+                                                        "link": "npf54789befb391a838://auth#session_token_code=abc"})
+    assert r.status_code == 303
+    return client.post("/parent/switch/settings", data={"csrf_token": csrf(client), "enabled": "1",
+                                                         "device": "DEV1", "timezone": "America/Chicago"})
+
+
+def test_connecting_the_switch_keeps_the_login_on_the_pi(parent, nintendo):
+    assert "Start Nintendo sign-in" in parent.get("/parent").text
+    assert connect_switch(parent).status_code == 303
+    assert ("login", "verif") in nintendo["calls"]
+    page = parent.get("/parent").text
+    assert "session-token-xyz" not in page and "Check the Switch now" in page
+    r = parent.post("/parent/switch/login/finish", data={"csrf_token": csrf(parent), "link": "https://evil.example"})
+    assert r.status_code == 400
+    nintendo["played"] = 35
+    parent.post("/parent/switch/check", data={"csrf_token": csrf(parent)})
+    page = parent.get("/parent").text
+    assert "played today: 35 min" in page and "its own limit: 120 min" in page
+    assert not [x for x in nintendo["calls"] if x[0] == "grant"]  # checking never changes the Switch
+
+
+def test_he_moves_reward_time_to_his_switch_as_extra_time(parent, nintendo):
+    connect_switch(parent)
+    assert 'id="tile-switch"' not in parent.get("/").text  # missions not done: no tile
+    assert parent.post("/switch/grant", json={"minutes": 15}).status_code == 403
+    complete_all(parent)
+    assert 'id="tile-switch"' in parent.get("/").text
+    page = parent.get("/?m=switch").text
+    assert 'data-switch-minutes="15"' in page and 'data-switch-minutes="30"' in page
+    assert 'data-switch-minutes="45"' in page and "All 45 min" in page  # all he has left
+    assert 'data-switch-minutes="60"' not in page  # more than he has
+    r = parent.post("/switch/grant", json={"minutes": 30})
+    assert r.status_code == 200 and "30 more minutes" in r.json()["message"]
+    assert nintendo["calls"][-1] == ("grant", "session-token-xyz", "DEV1", 30)
+    with lesson_app.database() as c:
+        assert lesson_app.remaining_seconds(c) == 15 * 60  # taken out of his reward time
+        assert lesson_app.switch_given_today(c) == 30
+    assert nintendo["limit"] == 120  # the Switch's own allotment is untouched
+    assert parent.post("/switch/grant", json={"minutes": 30}).status_code == 400  # only 15 left
+    for bad in ({"minutes": "15"}, {"minutes": 0}, {"minutes": True}, {}):
+        assert parent.post("/switch/grant", json=bad).status_code == 400
+    assert parent.post("/switch/grant", json={"minutes": 15}).status_code == 200
+    page = parent.get("/").text
+    assert "Time's up for today" in page and 'id="tile-switch"' not in page
+    assert parent.post("/switch/grant", json={"minutes": 1}).status_code == 403
+    assert "moved 30 minutes of reward time to his Nintendo Switch" in parent.get("/parent").text
+
+
+def test_grounded_night_or_switch_off_hide_the_tile(parent, nintendo):
+    connect_switch(parent)
+    complete_all(parent)
+    parent.post("/parent/rewards", data={"action": "ground", "days": "", "csrf_token": csrf(parent)})
+    assert 'id="tile-switch"' not in parent.get("/").text
+    assert parent.post("/switch/grant", json={"minutes": 15}).status_code == 403
+    parent.post("/parent/rewards", data={"action": "unground", "csrf_token": csrf(parent)})
+    assert 'id="tile-switch"' in parent.get("/").text
+    night_form(parent, start="00:00", end="23:59")
+    assert parent.post("/switch/grant", json={"minutes": 15}).status_code == 403
+    night_form(parent, enabled="")
+    parent.post("/parent/switch/settings", data={"csrf_token": csrf(parent), "device": "DEV1", "timezone": ""})
+    assert 'id="tile-switch"' not in parent.get("/").text
+    assert parent.post("/switch/grant", json={"minutes": 15}).status_code == 409
+    assert not [x for x in nintendo["calls"] if x[0] == "grant"]
+
+
+def test_the_switch_grant_is_local_only(parent, nintendo, monkeypatch):
+    connect_switch(parent)
+    complete_all(parent)
+    monkeypatch.setattr(lesson_app, "is_local", lambda request: False)
+    assert parent.post("/switch/grant", json={"minutes": 15}).status_code == 403
+
+
+def test_nintendo_trouble_takes_no_reward_time(parent, nintendo, monkeypatch):
+    connect_switch(parent)
+    complete_all(parent)
+
+    def fail(*args):
+        raise lesson_app.switch_control.SwitchError("Couldn't add time to the Switch (timeout).")
+
+    monkeypatch.setattr(lesson_app.switch_control, "grant", fail)
+    r = parent.post("/switch/grant", json={"minutes": 15})
+    assert r.status_code == 502 and "Ask a parent" in r.json()["detail"]
+    with lesson_app.database() as c:
+        assert lesson_app.remaining_seconds(c) == 45 * 60
+    assert "add time to the Switch" in parent.get("/parent").text
+    parent.post("/parent/switch/disconnect", data={"csrf_token": csrf(parent)})
+    assert "Start Nintendo sign-in" in parent.get("/parent").text
+    assert 'id="tile-switch"' not in parent.get("/").text
+
+
+def test_switch_module_explains_a_missing_library(monkeypatch):
+    import builtins
+    real = builtins.__import__
+
+    def no_nintendo(name, *args, **kwargs):
+        if name.startswith("pynintendoparental"):
+            raise ImportError(name)
+        return real(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", no_nintendo)
+    with pytest.raises(lesson_app.switch_control.SwitchError, match="update.sh"):
+        lesson_app.switch_control.devices("t", "America/Chicago")
+
+
+# ---- Times Tables -------------------------------------------------------------------------------
+import facts_bank  # noqa: E402
+import words_bank  # noqa: E402
+
+
+def test_times_tables_come_with_all_100_facts_and_start_off(client):
+    with lesson_app.database() as c:
+        rows = c.execute("select prompt, payload, status from questions where subject='facts'").fetchall()
+        cfg = c.execute("select title, active, round_size, round_pass from mission_config where kind='facts'").fetchone()
+    assert len(rows) == 100 and {r["status"] for r in rows} == {"approved"}
+    for r in rows:
+        a, b = facts_bank.fact_of(r["prompt"])
+        assert json.loads(r["payload"])["answer"] == str(a * b)
+    assert tuple(cfg) == ("Times Tables", 0, 10, 9)
+    assert "Times Tables" not in client.get("/").text
+    assert facts_bank.fact_of("7 x 8 = ?") == (7, 8) and facts_bank.fact_of("11 × 2 = ?") is None
+
+
+def test_times_tables_round_and_grid(parent):
+    mission_form(parent, "facts", title="Times Tables", days_present="1", days=list("0123456"))
+    page = parent.get("/?m=facts").text
+    assert "Times Tables" in page and 'class="facts-grid"' in page and "Not yet: 100" in page
+    data = current(parent, "facts")
+    assert data["total"] == 10 and "answer" not in json.dumps(data["question"])
+    first = data["question"]["id"]
+    assert post_answer(parent, "facts", first, right_answer("facts", first)).json()["correct"]
+    second = current(parent, "facts")["question"]["id"]
+    post_answer(parent, "facts", second, "1000")  # wrong, then right: not right the first time
+    post_answer(parent, "facts", second, right_answer("facts", second))
+    with lesson_app.database() as c:
+        grid = lesson_app.facts_grid(c)
+    assert grid["counts"]["learning"] == 1 and grid["counts"]["missed"] == 1 and grid["counts"]["new"] == 98
+    page = parent.get("/?m=facts").text
+    assert "Learning: 1" in page and "Needs practice: 1" in page
+    # the grid never shows the products
+    with lesson_app.database() as c:
+        prompt = c.execute("select prompt from questions where id=?", (first,)).fetchone()[0]
+    assert f'title="{prompt.split(" =")[0]}: Learning"' in page
+    assert "Times tables" in parent.get("/parent").text
+
+
+def test_a_fact_turns_green_after_two_first_try_days(client):
+    with lesson_app.database() as c:
+        qid = c.execute("select id from questions where subject='facts' and prompt='6 × 7 = ?'").fetchone()[0]
+        lesson_app.record_result(c, qid, "first")
+        lesson_app.record_result(c, qid, "first")
+        grid = lesson_app.facts_grid(c)
+    assert grid["rows"][5][6]["state"] == "known" and grid["counts"]["known"] == 1
+
+
+# ---- Word of the day ----------------------------------------------------------------------------
+def test_word_of_the_day_card_and_its_voice(parent, monkeypatch):
+    monkeypatch.setattr(lesson_app, "today", lambda: "2030-01-07")  # a Monday
+    word = words_bank.word_for("2030-01-07")
+    page = parent.get("/").text
+    assert "Word of the day" in page and word["word"] in page and word["meaning"] in page
+    assert "Word quiz" not in page  # only Friday to Sunday
+    said = []
+    monkeypatch.setattr(lesson_app, "speech_available", lambda: True)
+    monkeypatch.setattr(lesson_app, "synthesize", lambda text, slow=False: said.append(text) or b"RIFF")
+    assert parent.get("/word/speak").status_code == 200 and said[0].startswith(word["word"] + ".")
+    assert parent.get("/word/quiz").json()["done"] is True  # nothing to quiz on Monday
+    parent.post("/parent/word-of-day", data={"csrf_token": csrf(parent)})
+    assert "Word of the day" not in parent.get("/").text
+    assert parent.get("/word/speak").status_code == 404
+
+
+def test_friday_word_quiz_gives_stars_once(parent, monkeypatch):
+    monkeypatch.setattr(lesson_app, "today", lambda: "2030-01-11")  # Friday
+    week = [words_bank.word_for(f"2030-01-{d:02d}") for d in (7, 8, 9, 10)]
+    page = parent.get("/").text
+    assert "Word quiz: 4 to go" in page
+    quiz_page = parent.get("/?m=words").text
+    assert 'id="word-quiz"' in quiz_page and week[0]["meaning"] not in quiz_page.split('id="word-quiz"')[1]
+    stars = parent.get("/parent").text
+    for n, word in enumerate(week):
+        q = parent.get("/word/quiz").json()
+        assert q["word"] == word["word"] and q["number"] == n + 1 and word["meaning"] in q["choices"]
+        assert len(q["choices"]) == 3 and "answer" not in q
+        assert q == parent.get("/word/quiz").json()  # reloading shows the same choices in the same order
+        pick = word["meaning"] if n < 3 else next(x for x in q["choices"] if x != word["meaning"])
+        reply = parent.post("/word/quiz", json={"word": q["word"], "choice": pick}).json()
+        assert reply["right"] is (n < 3) and reply["meaning"] == word["meaning"]
+    assert parent.post("/word/quiz", json={"word": week[0]["word"], "choice": week[0]["meaning"]}).status_code == 409
+    assert parent.get("/word/quiz").json() == {"done": True, "right": 3, "total": 4}
+    assert "Word quiz done: 3 of 4" in parent.get("/").text
+    with lesson_app.database() as c:
+        assert lesson_app.progress_summary(c)["stars"] == 3
+    assert stars  # (the dashboard rendered before the quiz)
+
+
+# ---- Star goals ---------------------------------------------------------------------------------
+def give_stars(n):
+    with lesson_app.database() as c:
+        for _ in range(n):
+            c.execute("insert into answer_log(question_id, subject, day, result, ts) values(0,'math',?, 'first', '')",
+                      (lesson_app.today(),))
+
+
+def test_star_goal_flow(parent, phone, monkeypatch):
+    monkeypatch.setattr(lesson_app, "is_local", lambda request: True)  # his taps come from the kiosk
+    alerts_on(parent, kinds=("goal",))
+    assert "Pick a star goal" not in parent.get("/").text  # no goals yet
+    parent.post("/parent/goals", data={"csrf_token": csrf(parent), "name": "Pizza night", "cost": "20", "again": "1"})
+    parent.post("/parent/goals", data={"csrf_token": csrf(parent), "name": "New book", "cost": "50"})
+    assert parent.post("/parent/goals", data={"csrf_token": csrf(parent), "name": "", "cost": "5"}).status_code == 400
+    page = parent.get("/?m=goals").text
+    assert "Pick a Star Goal" in page and "Pizza night" in page and "New book" in page
+    with lesson_app.database() as c:
+        pizza, book = [g["id"] for g in lesson_app.star_goals(c)]
+    assert parent.post("/goal/choose", json={"id": pizza}).status_code == 200
+    give_stars(12)
+    page = parent.get("/").text
+    assert "My goal" in page and "12 of 20" in page and "data-goal-ask" not in page
+    assert parent.post("/goal/ask").status_code == 409
+    give_stars(10)
+    assert "data-goal-ask" in parent.get("/").text
+    assert "A parent will give it" in parent.post("/goal/ask").json()["message"]
+    assert "A parent knows" in parent.get("/").text
+    assert parent.post("/goal/choose", json={"id": book}).status_code == 409  # waiting on a parent
+    dash = parent.get("/parent").text
+    assert "He saved 20 stars for: Pizza night" in dash
+    parent.post(f"/parent/goals/{pizza}/answer", data={"csrf_token": csrf(parent), "answer": "give"})
+    with lesson_app.database() as c:
+        progress = lesson_app.progress_summary(c)
+        goals = lesson_app.star_goals(c)
+    assert progress["stars"] == 22 and progress["available"] == 2 and progress["spent"] == 20
+    assert [g["name"] for g in goals] == ["Pizza night", "New book"]  # pizza can be earned again
+    assert [s[1] for s in phone] == ["Star goal reached"]
+    page = parent.get("/").text
+    assert "My goal" not in page and 'title="Stars">&#11088; 2</span>' in page
+
+
+def test_star_goal_routes_are_local_and_not_yet_reopens(parent, monkeypatch):
+    monkeypatch.setattr(lesson_app, "is_local", lambda request: True)
+    parent.post("/parent/goals", data={"csrf_token": csrf(parent), "name": "Movie", "cost": "3"})
+    with lesson_app.database() as c:
+        goal_id = lesson_app.star_goals(c)[0]["id"]
+    parent.post("/goal/choose", json={"id": goal_id})
+    give_stars(3)
+    parent.post("/goal/ask")
+    parent.post(f"/parent/goals/{goal_id}/answer", data={"csrf_token": csrf(parent), "answer": "later"})
+    with lesson_app.database() as c:
+        assert lesson_app.goal_state(c)["asked"] is False
+    monkeypatch.setattr(lesson_app, "is_local", lambda request: False)
+    assert parent.post("/goal/ask").status_code == 403
+    assert parent.post("/goal/choose", json={"id": goal_id}).status_code == 403
+
+
+# ---- Weekend time bank --------------------------------------------------------------------------
+def used(day, minutes):
+    with lesson_app.database() as c:
+        c.execute("insert into reward_sessions(day, service, label, seconds, ended_at) values(?,?,?,?,?)",
+                  (day, "youtube", "YouTube", minutes * 60, "x"))
+
+
+def test_weekend_time_bank(parent, monkeypatch):
+    day = {"d": "2030-01-09"}  # Wednesday
+    monkeypatch.setattr(lesson_app, "today", lambda: day["d"])
+    parent.post("/parent/time-bank", data={"csrf_token": csrf(parent), "enabled": "1", "cap": "60"})
+    with lesson_app.database() as c:
+        for d in ("2030-01-07", "2030-01-08", "2030-01-10", "2030-01-11"):
+            lesson_app.set_setting(c, f"rewards_open_{d}", "1")  # Wednesday: grounded, rewards never opened
+    used("2030-01-07", 30)  # Monday: 15 left
+    used("2030-01-08", 45)  # Tuesday: none left
+    used("2030-01-09", 5)   # Wednesday doesn't count
+    with lesson_app.database() as c:
+        bank = lesson_app.time_bank(c)
+        assert bank["saved"] == 15 and bank["left"] == 0
+        assert lesson_app.budget_seconds(c) == 45 * 60  # weekdays get no bank
+    complete_all(parent)
+    assert "Saved for the weekend so far: 15 minutes" in parent.get("/").text
+    used("2030-01-10", 10)  # Thursday: 35 left
+    used("2030-01-11", 20)  # Friday: 25 left -> 75, capped at 60
+    day["d"] = "2030-01-12"  # Saturday
+    with lesson_app.database() as c:
+        assert lesson_app.time_bank(c)["saved"] == 60
+        assert lesson_app.budget_seconds(c) == (45 + 60) * 60
+    used("2030-01-12", 80)  # Saturday used its 45 and 35 of the bank
+    day["d"] = "2030-01-13"  # Sunday
+    with lesson_app.database() as c:
+        assert lesson_app.time_bank(c)["left"] == 25
+        assert lesson_app.budget_seconds(c) == (45 + 25) * 60
+    day["d"] = "2030-01-14"  # Monday: a new week
+    with lesson_app.database() as c:
+        assert lesson_app.time_bank(c)["saved"] == 0
+    parent.post("/parent/time-bank", data={"csrf_token": csrf(parent), "cap": "60"})
+    day["d"] = "2030-01-12"
+    with lesson_app.database() as c:
+        assert lesson_app.budget_seconds(c) == 45 * 60  # off: no bank

@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>{{ routine.title }}</title>
+  <link rel="stylesheet" href="/static/app.css?v={{ v }}">
+  <style>
+    body.routine { min-height: 100vh; margin: 0; display: flex; flex-direction: column; align-items: center;
+                   padding: 4vh 16px; box-sizing: border-box; }
+    body.morning { background: linear-gradient(180deg, #fef3c7, #e0f2fe); color: #172554; }
+    body.evening { background: linear-gradient(180deg, #312e81, #0f172a); color: #e0e7ff; }
+    .sky { font-size: 64px; line-height: 1; }
+    h1 { margin: 10px 0 4px; font-size: 38px; }
+    .lead { margin: 0 0 3vh; font-size: 20px; opacity: .85; }
+    .tasks { list-style: none; margin: 0; padding: 0; width: min(640px, 100%); display: grid; gap: 14px; }
+    .task { display: flex; align-items: center; gap: 18px; width: 100%; padding: 20px 24px; font: inherit;
+            font-size: 26px; font-weight: 700; text-align: left; border-radius: 18px; cursor: pointer;
+            border: 3px solid rgba(37, 99, 235, .35); background: rgba(255, 255, 255, .92); color: #172554; }
+    .evening .task { background: rgba(30, 27, 75, .85); color: #e0e7ff; border-color: rgba(165, 180, 252, .4); }
+    .box { flex: none; width: 42px; height: 42px; border-radius: 12px; border: 3px solid currentColor;
+           display: grid; place-items: center; font-size: 30px; }
+    .task.done { background: #16a34a; border-color: #16a34a; color: #fff; }
+    .task.done .label { text-decoration: line-through; text-decoration-thickness: 3px; }
+    .task:focus { outline: 4px solid #f59e0b; outline-offset: 3px; }
+    .progress { margin-top: 3vh; font-size: 22px; font-weight: 700; }
+    .cheer { position: fixed; inset: 0; display: none; place-items: center; text-align: center;
+             background: rgba(22, 163, 74, .95); color: #fff; font-size: 48px; font-weight: 800; }
+    .cheer.show { display: grid; }
+    .cheer small { display: block; font-size: 24px; font-weight: 600; margin-top: 12px; }
+    #status { display: none; }
+  </style>
+</head>
+<body class="routine {{ routine.name }}" data-state="{{ state_key }}" data-unlocked="0"
+      data-routine="{{ routine.name }}" data-night="0">
+  <div class="sky" aria-hidden="true">{{ '&#9728;&#65039;'|safe if routine.name == 'morning' else '&#127769;'|safe }}</div>
+  <h1>{{ 'Good morning' if routine.name == 'morning' else 'Good evening' }}, {{ child_name }}!</h1>
+  <p class="lead">Your {{ routine.title|lower }}. Tap each one when it's done.</p>
+  <ul class="tasks" id="tasks">
+    {% for item in routine["items"] %}
+      <li><button type="button" class="task{{ ' done' if item in routine.done }}" data-item="{{ item }}"
+                  aria-pressed="{{ 'true' if item in routine.done else 'false' }}">
+        <span class="box" aria-hidden="true">{{ '✓' if item in routine.done }}</span><span class="label">{{ item }}</span>
+      </button></li>
+    {% endfor %}
+  </ul>
+  <p class="progress" id="progress"></p>
+  <div class="cheer" id="cheer" role="status"><div>&#11088; All done! &#11088;<small>Great job, {{ child_name }}!</small><small id="reward"></small></div></div>
+  <p id="status" role="status"></p>
+  <script>
+  (function () {
+    const name = document.body.dataset.routine;
+    const buttons = [...document.querySelectorAll('.task')];
+    const progress = document.getElementById('progress');
+    function update() {
+      const done = buttons.filter((b) => b.classList.contains('done')).length;
+      progress.textContent = done + ' of ' + buttons.length + ' done';
+    }
+    buttons.forEach((button) => button.addEventListener('click', async () => {
+      const done = !button.classList.contains('done');
+      button.classList.toggle('done', done);
+      button.setAttribute('aria-pressed', String(done));
+      button.querySelector('.box').textContent = done ? '✓' : '';
+      update();
+      try {
+        const response = await fetch('/routine/' + name + '/check', {
+          method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({item: button.dataset.item, done})});
+        const data = await response.json();
+        if (data.complete) {
+          if (data.reward) document.getElementById('reward').textContent = data.reward;
+          document.getElementById('cheer').classList.add('show');
+          setTimeout(() => window.location.replace('/'), 3500);  // his usual screen (or the night screen)
+        }
+      } catch (e) { /* Lesson Gate restarting: the tick shows; it is saved with the next one */ }
+    }));
+    update();
+    if (buttons[0]) buttons[0].focus();
+  })();
+  </script>
+  <script src="/static/child.js?v={{ v }}"></script>
+</body>
+</html>
