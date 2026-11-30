@@ -77,6 +77,44 @@
         </div>
       </article>
       {% endif %}
+      <article class="card manager home-claude" data-manager="home" data-drafts="{{ draft_total }}" data-suggestions="{{ home_cards|length }}" id="home-claude">
+        <div class="manager-head">
+          <h2>Claude</h2>
+          <small>Claude spend this month: <b class="spend">${{ '%.2f'|format(claude_spend) }}</b>{% if claude_cap %} of ${{ '%.2f'|format(claude_cap) }}{% endif %}</small>
+        </div>
+        <p class="hintline">Ask about any subject, paste the teacher's newsletter, or ask for changes to his missions, reward time or night time. Questions it writes wait as drafts on each subject's Questions page; changes come up here as cards, and nothing changes until you press Apply.</p>
+        {% for card in home_cards %}
+          <div class="suggestion">
+            {% if card.kind == 'setting' %}
+              <p><b>Change:</b> {{ card.summary }}</p>
+            {% else %}
+              <p><b>Retire {{ card.prompts|length }} {{ card.subject }} question{{ '' if card.prompts|length == 1 else 's' }}:</b></p>
+              <ul>{% for pr in card.prompts %}<li>{{ pr }}</li>{% endfor %}</ul>
+            {% endif %}
+            {% if card.reason %}<p class="hintline">Why: {{ card.reason }}</p>{% endif %}
+            <div class="row">
+              <form action="/parent/suggestions/{{ card.id }}/apply" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button>Apply</button></form>
+              <form action="/parent/suggestions/{{ card.id }}/dismiss" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Dismiss</button></form>
+            </div>
+          </div>
+        {% endfor %}
+        <div class="chat-log">
+          {% for m in home_chat %}<div class="msg {{ m.role }}">{{ m.display }}</div>{% endfor %}
+        </div>
+        <div class="row quick">
+          <button type="button" class="pill" data-ask="How is he doing overall? Which subjects need the most help?">How is he doing?</button>
+          <button type="button" class="pill" data-fill="Here is this week's class newsletter. Make practice questions for each subject on what they're doing: ">Paste the newsletter…</button>
+          <button type="button" class="pill" data-ask="Look at his missions and results. What would you change in his mission schedule, and why?">Review his schedule</button>
+          <button type="button" class="pill" data-ask="Make new questions on what he finds hardest, in the subjects where he struggles most.">Practice weak spots</button>
+        </div>
+        <form class="chat-form">
+          <textarea rows="2" maxlength="2000" placeholder="Ask Claude about anything in Lesson Gate…"></textarea>
+          <div class="row"><button type="submit">Send</button></div>
+        </form>
+        <form action="/parent/manager/home/new" method="post" class="inline new-chat">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="pill">New conversation</button>
+        </form>
+      </article>
       <article class="card">
         <p><b>His progress:</b> &#11088; {{ progress.stars }} stars{% if progress.spent %} ({{ progress.available }} to spend){% endif %} &middot; &#128293; {{ progress.streak }}-day streak (best {{ progress.best_streak }})
           {% if progress.trophies %}<br><small>Trophies: {{ progress.trophies|join(', ') }}</small>{% endif %}</p>

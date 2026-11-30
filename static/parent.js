@@ -95,7 +95,15 @@
         panel.querySelectorAll('.spend').forEach((s) => { s.textContent = '$' + Number(data.spend).toFixed(2); });
         const newDrafts = Number(data.drafts || 0) - Number(panel.dataset.drafts || 0);
         const newSuggestions = Number(data.suggestions || 0) - Number(panel.dataset.suggestions || 0);
-        if (newDrafts > 0 || newSuggestions > 0) {
+        if (subject === 'home') {  // the Today tab's Claude: drafts wait on the subjects' Questions pages
+          panel.dataset.drafts = data.drafts;
+          if (newDrafts > 0) add('done', '✓ ' + newDrafts + ' new question' + (newDrafts === 1 ? '' : 's') +
+            ' to review: Missions > a subject\'s Questions button.');
+          if (newSuggestions > 0) {
+            add('done', '✓ A change to approve. Showing it now…');
+            setTimeout(() => location.reload(), 1500);
+          }
+        } else if (newDrafts > 0 || newSuggestions > 0) {
           const parts = [];
           if (newDrafts > 0) parts.push(newDrafts + ' new question' + (newDrafts === 1 ? '' : 's') + ' to review');
           if (newSuggestions > 0) parts.push('a suggestion to look at');

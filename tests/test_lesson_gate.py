@@ -2427,6 +2427,7 @@ def test_guard_launches_steam_link_with_a_log(tmp_path, monkeypatch):
 
 # ---- back to Lesson Gate when the game ends on the PC ---------------------------
 import os  # noqa: E402
+import subprocess  # noqa: E402
 import shutil  # noqa: E402
 import signal  # noqa: E402
 import time  # noqa: E402
@@ -3513,6 +3514,10 @@ def test_guard_handles_a_steam_link_like_process_tree(tmp_path):
     launcher.write_text(f'#!/usr/bin/env sh\nexec "{sl}/steamlink.sh"\n')  # like /usr/bin/steamlink's env bash
     for script in (sl / "steamlink.sh", launcher):
         script.chmod(0o755)
+    probe = subprocess.run(["bash", "-c", 'exec -a sleep "$0" 0', str(sl / "bin" / "shell")],
+                           capture_output=True, text=True)
+    if probe.returncode != 0:  # e.g. /tmp doesn't allow running programs on this machine
+        pytest.skip(f"a copied sleep can't run here: {(probe.stderr or probe.stdout).strip()[:200]}")
     guard = load_guard("guard9", tmp_path)
     guard.PROC = True
     guard.STEAMLINK_COMMAND = [str(launcher)]
@@ -3528,7 +3533,9 @@ def test_guard_handles_a_steam_link_like_process_tree(tmp_path):
 
     try:
         guard.launch_steamlink({"launch": True})
-        assert wait_for(lambda: guard.steamlink_app_up() and len(guard.steamlink_processes()) == 2)
+        assert wait_for(lambda: guard.steamlink_app_up() and len(guard.steamlink_processes()) == 2), (
+            f"seen: {guard.describe(guard.steamlink_processes())}; all in its group: {guard.processes()}; "
+            f"its output: {guard.STEAMLINK_LOG.read_text(errors='replace')[-1000:]!r}")
         assert sorted(p["name"] for p in guard.steamlink_processes()) == ["shell", "steamlink-cec"]
         app = next(p for p in guard.steamlink_processes() if p["name"] == "shell")
         os.kill(app["pid"], signal.SIGTERM)  # he quits Steam Link from its menu; the helper stays behind
@@ -4887,3 +4894,103 @@ def test_the_updater_reports_a_failed_update_and_reboots_on_request(tmp_path, mo
     updater.REQUEST.write_text("reboot")
     updater.main()
     assert calls[-1] == ("reboot",) and json.loads(updater.STATUS.read_text())["state"] == "rebooting"
+
+
+# ---- Claude on the Today tab --------------------------------------------------------------------
+SPELL_Q = {"qtype": "letters", "prompt": "A place where you learn", "answer": "school", "wrong_choices": [],
+           "items": [], "groups": [], "sort_items": [], "hint": "Sounds like 'skool'", "explanation": "school"}
+
+
+def test_home_claude_drafts_for_any_subject_and_proposes_changes(parent, claude):
+    fake = claude([
+        ("tool_use", [tool_call("get_school_overview", {})]),
+        ("tool_use", [tool_call("create_draft_questions", {"subject": "spelling", "questions": [SPELL_Q]}, "tu2"),
+                      tool_call("create_draft_questions", {"subject": "math", "questions": [NEW_Q]}, "tu3")]),
+        ("tool_use", [tool_call("propose_mission_change", {
+            "mission": "facts", "active": True, "required": None, "days": ["Mon", "Wed", "Fri"],
+            "round_size": 10, "round_pass": 8, "reason": "Times tables are next in class."}, "tu4"),
+            tool_call("propose_reward_minutes", {"minutes": 700, "reason": "too much"}, "tu5"),
+            tool_call("propose_night_schedule", {"enabled": True, "start": "20:30", "end": "07:00",
+                                                 "reason": "A bit later on weekends."}, "tu6")]),
+        ("end_turn", [{"type": "text", "text": "I drafted spelling and math questions and put up two changes."}]),
+    ])
+    r = ask_manager(parent, "home", "Here is this week's newsletter: spelling word school, adding 2-digit numbers.")
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert "put up two changes" in data["reply"] and data["suggestions"] == 2 and data["drafts"] >= 2
+    assert {t["name"] for t in fake.calls[0]["tools"]} >= {"get_school_overview", "propose_mission_change"}
+    overview = json.loads(fake.calls[1]["messages"][-1]["content"][0]["content"])
+    assert {m["mission"] for m in overview["missions"]} == set(lesson_app.KINDS)
+    results = fake.calls[3]["messages"][-1]["content"]
+    assert "Not proposed" in results[1]["content"]  # 700 minutes is refused before it becomes a card
+    with lesson_app.database() as c:
+        drafts = {r["subject"] for r in c.execute("select subject from questions where status='draft'")}
+        cfg = c.execute("select active, days, round_size, round_pass from mission_config where kind='facts'").fetchone()
+    assert {"spelling", "math"} <= drafts
+    assert tuple(cfg) == (0, "01234", 10, 9)  # nothing changes until the parent applies it
+    page = parent.get("/parent").text
+    assert 'id="home-claude"' in page and "I drafted spelling and math" in page
+    assert "Times Tables mission: turn it on; days: Mon, Wed, Fri; 10 questions per round, 8 right to pass" in page
+    assert "Night time: on, 20:30 to 07:00" in page and "Why: Times tables are next in class." in page
+    with lesson_app.database() as c:
+        mission_card, night_card = [r["id"] for r in c.execute(
+            "select id from manager_suggestions where origin='home' and status='pending' order by id")]
+    r = parent.post(f"/parent/suggestions/{mission_card}/apply", data={"csrf_token": csrf(parent)})
+    assert r.status_code == 303 and r.headers["location"].endswith("#today")
+    parent.post(f"/parent/suggestions/{night_card}/dismiss", data={"csrf_token": csrf(parent)})
+    with lesson_app.database() as c:
+        cfg = c.execute("select active, days, round_size, round_pass from mission_config where kind='facts'").fetchone()
+        assert tuple(cfg) == (1, "024", 10, 8)
+        assert lesson_app.night_settings(c)["start"] == "20:00"  # dismissed
+    page = parent.get("/parent").text
+    assert "Night time: on, 20:30" not in page
+    assert "Applied Claude&#39;s suggestion: Times Tables mission" in page or "Applied Claude's suggestion" in page
+
+
+def test_home_claude_cards_are_checked_again_when_applied(parent):
+    activity = []
+    reply = json.loads(lesson_app.run_home_tool("home", "propose_mission_change", {
+        "mission": "math", "active": None, "required": None, "days": None, "round_size": None, "round_pass": 5,
+        "reason": ""}, activity))
+    assert "proposed" in reply  # 5 right of 5 questions (the general setting)
+    with lesson_app.database() as c:
+        card = c.execute("select id from manager_suggestions where origin='home'").fetchone()[0]
+        c.execute("update mission_config set round_size=3, round_pass=3 where kind='math'")  # changed since
+    r = parent.post(f"/parent/suggestions/{card}/apply", data={"csrf_token": csrf(parent)})
+    assert r.status_code == 400  # 5 right of 3 questions can't be applied
+    for bad in ({"mission": "math", "active": None, "required": None, "days": [], "round_size": None,
+                 "round_pass": None, "reason": ""},
+                {"mission": "chess", "active": True, "required": None, "days": None, "round_size": None,
+                 "round_pass": None, "reason": ""},
+                {"mission": "math", "active": None, "required": None, "days": None, "round_size": None,
+                 "round_pass": None, "reason": ""}):
+        assert "Not proposed" in lesson_app.run_home_tool("home", "propose_mission_change", bad, activity)
+    assert "Not proposed" in lesson_app.run_home_tool("home", "propose_night_schedule", {
+        "enabled": True, "start": "8pm", "end": "07:00", "reason": ""}, activity)
+    assert json.loads(lesson_app.run_home_tool("home", "list_questions", {
+        "subject": "nope", "status": "all", "search": ""}, activity)) == {"error": "unknown subject"}
+
+
+def test_home_claude_reward_minutes_and_retire_cards(parent):
+    activity = []
+    lesson_app.run_home_tool("home", "propose_reward_minutes", {"minutes": 60, "reason": "Weekend"}, activity)
+    with lesson_app.database() as c:
+        qid = c.execute("select id from questions where subject='math' and status='approved'").fetchone()[0]
+    lesson_app.run_home_tool("home", "suggest_retire", {"subject": "math", "question_ids": [qid],
+                                                        "reason": "He has mastered it"}, activity)
+    page = parent.get("/parent").text
+    assert "Daily reward time: 60 minutes" in page and "Retire 1 math question" in page
+    with lesson_app.database() as c:
+        cards = [r["id"] for r in c.execute("select id from manager_suggestions where origin='home' order by id")]
+    for card in cards:
+        assert parent.post(f"/parent/suggestions/{card}/apply", data={"csrf_token": csrf(parent)}).status_code == 303
+    with lesson_app.database() as c:
+        assert lesson_app.get_setting(c, "reward_minutes") == "60"
+        assert c.execute("select status from questions where id=?", (qid,)).fetchone()[0] == "retired"
+
+
+def test_home_claude_needs_a_parent_and_its_tools_are_strict(client):
+    assert client.post("/parent/manager/home", json={"message": "hi"}).status_code == 403
+    for tool in lesson_app.home_tools():
+        schema = tool["input_schema"]
+        assert set(schema["required"]) == set(schema["properties"]) and schema["additionalProperties"] is False

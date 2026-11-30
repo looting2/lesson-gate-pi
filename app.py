@@ -174,6 +174,8 @@ def init_schema(c: sqlite3.Connection) -> None:
     add_column(c, "questions", "evidence", "text default ''")
     add_column(c, "questions", "source_url", "text default ''")
     add_column(c, "rounds", "passage_id", "integer")
+    add_column(c, "manager_suggestions", "origin", "text default ''")   # 'home': from the Today tab's Claude
+    add_column(c, "manager_suggestions", "payload", "text default ''")  # a proposed settings change (JSON)
     add_column(c, "websites", "scope", "text default 'domain'")
     add_column(c, "reward_sessions", "app_id", "text default ''")
     add_column(c, "reward_sessions", "game_asked", "real")   # when the gaming PC was asked to start the game
@@ -2351,6 +2353,11 @@ def parent(request: Request):
                 "select * from manager_suggestions where subject=? and status='pending' order by id", (k,))]
                 for k in KINDS},
             "claude_cap": claude_cap(c),
+            "home_chat": [dict(r) for r in c.execute(
+                "select role, display from manager_messages where subject=? and conversation=? and display != '' "
+                "order by id", (HOME, manager_conversation(c, HOME)))],
+            "home_cards": home_suggestions(c),
+            "draft_total": sum(1 for q in drafts),
             "browser": {
                 "installed": policy_installed(),
                 "path": str(policy_path()),
@@ -4648,7 +4655,7 @@ def question_brief(row, stats=None) -> dict:
     return item
 
 
-def run_manager_tool(subject: str, name: str, args: dict, activity: list) -> str:
+def run_manager_tool(subject: str, name: str, args: dict, activity: list, origin: str = "") -> str:
     """Execute one manager tool on the Pi. Returns JSON text for the tool_result."""
     if name == "get_overview":
         with database() as c:
@@ -4718,9 +4725,9 @@ def run_manager_tool(subject: str, name: str, args: dict, activity: list) -> str
                 f"({','.join('?' * len(args.get('question_ids') or [0]))})",
                 (subject, *[int(i) for i in (args.get("question_ids") or [0])]))]
             if ids:
-                c.execute("insert into manager_suggestions(subject, kind, question_ids, reason, created_at) "
-                          "values(?,?,?,?,?)", (subject, "retire", json.dumps(ids), reason,
-                                                datetime.now().isoformat(timespec="seconds")))
+                c.execute("insert into manager_suggestions(subject, kind, question_ids, reason, origin, created_at) "
+                          "values(?,?,?,?,?,?)", (subject, "retire", json.dumps(ids), reason, origin,
+                                                  datetime.now().isoformat(timespec="seconds")))
         activity.append(f"Suggested retiring {len(ids)} questions")
         return json.dumps({"suggested": ids, "note": "The parent will see an Apply button for this suggestion."})
     if name == "draft_passage_from_sites" and subject in PASSAGE_KINDS:
@@ -4761,7 +4768,9 @@ def run_manager(subject: str, text: str) -> dict:
     turns (including thinking blocks) are sent back exactly as they were received."""
     with database() as c:
         history = manager_history(c, subject)
-        name_free_system = MANAGER_SYSTEM.format(subject=subject, subject_notes=SUBJECT_NOTES.get(subject, ""))
+        name_free_system = HOME_SYSTEM if subject == HOME else \
+            MANAGER_SYSTEM.format(subject=subject, subject_notes=SUBJECT_NOTES.get(subject, ""))
+    tools = home_tools() if subject == HOME else manager_tools(subject)
     user_turn = [{"type": "text", "text": text}]
     save_manager_message(subject, "user", user_turn, text)
     messages = history + [{"role": "user", "content": user_turn}]
@@ -4769,7 +4778,7 @@ def run_manager(subject: str, text: str) -> dict:
     for _ in range(MANAGER_MAX_STEPS):
         try:
             response = claude_create("manager", max_tokens=8000, system=name_free_system,
-                                     tools=manager_tools(subject), messages=messages,
+                                     tools=tools, messages=messages,
                                      cache_control={"type": "ephemeral"})
         except ClaudeCapReached:
             reply = "This month's Claude cap has been reached, so I stopped. You can raise it in Settings."
@@ -4787,7 +4796,8 @@ def run_manager(subject: str, text: str) -> dict:
         for block in content:
             if block.get("type") == "tool_use":
                 try:
-                    output = run_manager_tool(subject, block["name"], block.get("input") or {}, activity)
+                    output = (run_home_tool if subject == HOME else run_manager_tool)(
+                        subject, block["name"], block.get("input") or {}, activity)
                 except Exception as error:  # report the problem to Claude instead of failing the chat
                     output = json.dumps({"error": f"tool failed: {type(error).__name__}"})
                 results.append({"type": "tool_result", "tool_use_id": block["id"], "content": output})
@@ -4809,7 +4819,7 @@ def require_parent_json(request: Request) -> None:
 @app.post("/parent/manager/{subject}")
 async def manager_message(subject: str, request: Request):
     require_parent_json(request)
-    if subject not in KINDS:
+    if subject not in KINDS and subject != HOME:
         raise HTTPException(404)
     try:
         text = clean(str((await request.json())["message"]), 2000)
@@ -4825,20 +4835,25 @@ async def manager_message(subject: str, request: Request):
         raise HTTPException(502, "Claude could not answer right now. Try again.")
     with database() as c:
         result["spend"] = round(month_spend(c), 2)
-        result["drafts"] = c.execute("select count(*) from questions where subject=? and status='draft'",
-                                     (subject,)).fetchone()[0]
-        result["suggestions"] = c.execute("select count(*) from manager_suggestions where subject=? and "
-                                          "status='pending'", (subject,)).fetchone()[0]
+        if subject == HOME:
+            result["drafts"] = c.execute("select count(*) from questions where status='draft'").fetchone()[0]
+            result["suggestions"] = c.execute("select count(*) from manager_suggestions where origin='home' and "
+                                              "status='pending'").fetchone()[0]
+        else:
+            result["drafts"] = c.execute("select count(*) from questions where subject=? and status='draft'",
+                                         (subject,)).fetchone()[0]
+            result["suggestions"] = c.execute("select count(*) from manager_suggestions where subject=? and "
+                                              "status='pending'", (subject,)).fetchone()[0]
     return result
 
 
 @app.post("/parent/manager/{subject}/new", dependencies=[Depends(parent_post)])
 def manager_new_conversation(subject: str):
-    if subject not in KINDS:
+    if subject not in KINDS and subject != HOME:
         raise HTTPException(404)
     with database() as c:
         set_setting(c, f"manager_conversation_{subject}", str(manager_conversation(c, subject) + 1))
-    return back("questions")
+    return back("today" if subject == HOME else "questions")
 
 
 @app.post("/parent/suggestions/{suggestion_id}/{action}", dependencies=[Depends(parent_post)])
@@ -4855,9 +4870,288 @@ def suggestion_action(suggestion_id: int, action: str):
             c.execute(f"update questions set status='retired' where subject=? and id in ({','.join('?' * len(ids))})",
                       (row["subject"], *ids))
             log(c, f"Applied Claude manager suggestion: retired {len(ids)} {row['subject']} questions")
+        if action == "apply" and row["kind"] == "setting":
+            change = json.loads(row["payload"] or "{}")
+            check_change(c, change)  # checked again: things may have changed since Claude proposed it
+            apply_change(c, change)
+            log(c, f"Applied Claude's suggestion: {describe_change(c, change)}")
         c.execute("update manager_suggestions set status=? where id=?",
                   ("applied" if action == "apply" else "dismissed", suggestion_id))
-    return back("questions")
+    return back("today" if row["origin"] == HOME else "questions")
+
+
+# --------------------------------------------------------------------------
+# The Today tab's Claude: one conversation for every subject and the mission schedule. It can look at
+# everything and draft questions for any subject (drafts wait for the parent, as with the subject managers).
+# Changes to missions, reward minutes and night time are only PROPOSED: each becomes a card the parent applies
+# or dismisses, worded by Lesson Gate itself (describe_change), and checked again when applied.
+# --------------------------------------------------------------------------
+HOME = "home"
+DAY_NAMES = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+HOME_SYSTEM = """You are the parent's assistant for Lesson Gate, a learning app for a 3rd grade student (about 8 \
+years old). His daily missions (short rounds of questions in math, typing, spelling, reading, science, time & \
+measurement and times tables) unlock his reward time. You are talking with the student's parent.
+
+With your tools you can look at every subject, his results and the mission schedule; draft new questions for any \
+subject (saved as a DRAFT set the parent approves on that subject's Questions page); suggest retiring questions; \
+and PROPOSE changes to a mission (on/off, required, days, questions per round, right answers needed), the daily \
+reward minutes, and the night-time schedule. A proposal is only a card the parent applies or dismisses: you \
+cannot change anything yourself, so never say that you did; say you've put it up for them to approve.
+
+When the parent pastes a class newsletter or teacher's note, pick out what the class is doing in each subject, \
+draft a few practice questions per subject on exactly those topics (spelling words: 'letters' questions with a \
+clue that never contains the word), and say what you drafted where. Leave out names and personal details.
+
+Look at the data with your tools before describing how he is doing; never guess numbers. Call him "the student" \
+or "he". Keep replies short and practical for a busy parent. Keep questions original, accurate and right for a \
+3rd grader, each with a kind hint and a short explanation."""
+
+
+def _nullable(schema: dict) -> dict:
+    return {"anyOf": [schema, {"type": "null"}]}
+
+
+def home_tools() -> list:
+    subject_prop = {"type": "string", "enum": list(KINDS)}
+    allowed = "; ".join(f"{k}: {', '.join(qlib.SUBJECT_TYPES[k])}" for k in KINDS)
+    return [
+        {"name": "get_school_overview", "strict": True,
+         "description": "Everything at a glance: each mission's settings (on/off, required, days, questions per "
+                        "round, right answers needed), today's mission status, each subject's question counts, "
+                        "mastered and struggling questions and the last 14 days of answers, his stars and streak, "
+                        "the daily reward minutes and the night-time schedule.",
+         "input_schema": {"type": "object", "properties": {}, "required": [], "additionalProperties": False}},
+        {"name": "list_questions", "strict": True,
+         "description": "List one subject's questions with answers and his stats (times seen, right first time, "
+                        "misses, mastery box 0-4, last result). Max 60.",
+         "input_schema": {"type": "object", "properties": {
+             "subject": subject_prop,
+             "status": {"type": "string", "enum": ["approved", "draft", "retired", "all"]},
+             "search": {"type": "string", "description": "Optional text to match in the question; empty for all."}},
+             "required": ["subject", "status", "search"], "additionalProperties": False}},
+        {"name": "get_answer_history", "strict": True,
+         "description": "Every answer he gave in one subject over the last N days (max 60), per question.",
+         "input_schema": {"type": "object", "properties": {"subject": subject_prop, "days": {"type": "integer"}},
+                          "required": ["subject", "days"], "additionalProperties": False}},
+        {"name": "create_draft_questions", "strict": True,
+         "description": "Create new questions for ONE subject as one draft set for the parent to review (call it "
+                        "once per subject). Allowed types per subject: " + allowed + ". 'letters' (spelling): the "
+                        "answer is the word and the prompt a clue that never contains it. 'entry': a typed answer. "
+                        "'choice': answer plus 2-4 wrong_choices. Times tables are written exactly like '7 × 8 = ?'.",
+         "input_schema": {"type": "object", "properties": {
+             "subject": subject_prop, "questions": {"type": "array", "items": dict(QUESTION_SCHEMA)}},
+             "required": ["subject", "questions"], "additionalProperties": False}},
+        {"name": "suggest_retire", "strict": True,
+         "description": "Suggest retiring approved questions in one subject (mastered, duplicate or confusing). "
+                        "Only a suggestion; the parent decides.",
+         "input_schema": {"type": "object", "properties": {
+             "subject": subject_prop, "question_ids": {"type": "array", "items": {"type": "integer"}},
+             "reason": {"type": "string"}},
+             "required": ["subject", "question_ids", "reason"], "additionalProperties": False}},
+        {"name": "propose_mission_change", "strict": True,
+         "description": "Propose changing one mission. Use null for anything that stays as it is. days: the days "
+                        "it runs (at least one). round_size: questions per round (1-20); round_pass: right "
+                        "answers needed (at most round_size). The parent sees a card to apply or dismiss.",
+         "input_schema": {"type": "object", "properties": {
+             "mission": subject_prop,
+             "active": _nullable({"type": "boolean"}),
+             "required": _nullable({"type": "boolean"}),
+             "days": _nullable({"type": "array", "items": {"type": "string", "enum": list(DAY_NAMES)}}),
+             "round_size": _nullable({"type": "integer"}),
+             "round_pass": _nullable({"type": "integer"}),
+             "reason": {"type": "string"}},
+             "required": ["mission", "active", "required", "days", "round_size", "round_pass", "reason"],
+             "additionalProperties": False}},
+        {"name": "propose_reward_minutes", "strict": True,
+         "description": "Propose a new daily reward time in minutes (0-600; 0 means no limit).",
+         "input_schema": {"type": "object", "properties": {"minutes": {"type": "integer"}, "reason": {"type": "string"}},
+                          "required": ["minutes", "reason"], "additionalProperties": False}},
+        {"name": "propose_night_schedule", "strict": True,
+         "description": "Propose the night-time schedule: on/off and start/end times in 24-hour HH:MM (for "
+                        "example 20:00 to 07:00). The playlist stays as it is.",
+         "input_schema": {"type": "object", "properties": {
+             "enabled": {"type": "boolean"}, "start": {"type": "string"}, "end": {"type": "string"},
+             "reason": {"type": "string"}},
+             "required": ["enabled", "start", "end", "reason"], "additionalProperties": False}},
+    ]
+
+
+def home_overview(c) -> dict:
+    general = (int(get_setting(c, "round_size", "5")), int(get_setting(c, "round_pass", "4")))
+    today_status = {m["kind"]: m["status"] for m in today_missions(c)}
+    since = (date.fromisoformat(today()) - timedelta(days=13)).isoformat()
+    missions = []
+    for cfg in c.execute("select * from mission_config order by sort_order"):
+        kind = cfg["kind"]
+        counts = dict(c.execute("select status, count(*) from questions where subject=? group by status",
+                                (kind,)).fetchall())
+        stats = c.execute("""select sum(s.box >= ?), sum(s.box <= 1 and s.misses > 0)
+                             from question_stats s join questions q on q.id = s.question_id
+                             where q.subject=? and q.status='approved'""", (MASTERED_BOX, kind)).fetchone()
+        answers = c.execute("""select count(*), sum(result='first'), sum(result='missed') from answer_log
+                               where subject=? and day>=?""", (kind, since)).fetchone()
+        missions.append({
+            "mission": kind, "title": cfg["title"], "active": bool(cfg["active"]), "required": bool(cfg["required"]),
+            "days": [DAY_NAMES[int(d)] for d in (cfg["days"] or "")],
+            "round_size": cfg["round_size"] or general[0], "round_pass": cfg["round_pass"] or general[1],
+            "uses_general_round_setting": not (cfg["round_size"] and cfg["round_pass"]),
+            "today": today_status.get(kind, "not scheduled today"),
+            "questions_by_status": counts, "mastered": stats[0] or 0, "struggling": stats[1] or 0,
+            "last_14_days": {"answers": answers[0], "right_first_try": answers[1] or 0, "missed": answers[2] or 0}})
+    night = night_settings(c)
+    progress = progress_summary(c)
+    return {"today": today(), "weekday": DAY_NAMES[date.fromisoformat(today()).weekday()], "missions": missions,
+            "daily_reward_minutes": int(get_setting(c, "reward_minutes", "45") or 0),
+            "night": {"enabled": night["enabled"], "start": night["start"], "end": night["end"]},
+            "stars": progress["stars"], "streak_days": progress["streak"]}
+
+
+def check_change(c, change: dict) -> None:
+    """Raises HTTPException with a plain reason when a proposed change can't be applied as it stands."""
+    kind = change.get("type")
+    if kind == "mission":
+        if change.get("mission") not in KINDS:
+            raise HTTPException(400, "Unknown mission")
+        if all(change.get(k) is None for k in ("active", "required", "days", "round_size", "round_pass")):
+            raise HTTPException(400, "The change doesn't change anything")
+        days = change.get("days")
+        if days is not None and (not days or any(d not in EVERY_DAY for d in days)):
+            raise HTTPException(400, "Pick at least one day")
+        size, needed = mission_rules_after(c, change)
+        if not 1 <= size <= MAX_ROUND_SIZE:
+            raise HTTPException(400, f"Questions per round must be between 1 and {MAX_ROUND_SIZE}")
+        if not 1 <= needed <= size:
+            raise HTTPException(400, "Right answers needed must be at least 1 and no more than the questions per round")
+    elif kind == "reward_minutes":
+        if not isinstance(change.get("minutes"), int) or not 0 <= change["minutes"] <= 600:
+            raise HTTPException(400, "Daily reward minutes must be 0 to 600 (0 means no limit)")
+    elif kind == "night":
+        start, end = parse_clock_time(str(change.get("start", ""))), parse_clock_time(str(change.get("end", "")))
+        if not start or not end:
+            raise HTTPException(400, "Night time needs a start and an end like 20:00 and 07:00")
+        if start == end:
+            raise HTTPException(400, "The start and end times must be different")
+    else:
+        raise HTTPException(400, "Unknown change")
+
+
+def mission_rules_after(c, change: dict) -> tuple:
+    """(questions per round, right answers needed) the mission would have after this change."""
+    cfg = c.execute("select round_size, round_pass from mission_config where kind=?", (change["mission"],)).fetchone()
+    general = (int(get_setting(c, "round_size", "5")), int(get_setting(c, "round_pass", "4")))
+    size = change.get("round_size") or (cfg["round_size"] if cfg and cfg["round_size"] else general[0])
+    needed = change.get("round_pass")
+    if needed is None:
+        current = (cfg["round_pass"] if cfg and cfg["round_pass"] else general[1])
+        old_size = (cfg["round_size"] if cfg and cfg["round_size"] else general[0])
+        # a new round size keeps the same share (4 of 5 -> 8 of 10); the same size keeps its pass mark
+        needed = current if size == old_size else min(size, max(1, round(size * current / old_size)))
+    return int(size), int(needed)
+
+
+def apply_change(c, change: dict) -> None:
+    kind = change["type"]
+    if kind == "mission":
+        mission = change["mission"]
+        if change.get("active") is not None:
+            c.execute("update mission_config set active=? where kind=?", (int(change["active"]), mission))
+        if change.get("required") is not None:
+            c.execute("update mission_config set required=? where kind=?", (int(change["required"]), mission))
+        if change.get("days") is not None:
+            c.execute("update mission_config set days=? where kind=?", ("".join(sorted(set(change["days"]))), mission))
+        if change.get("round_size") is not None or change.get("round_pass") is not None:
+            c.execute("update mission_config set round_size=?, round_pass=? where kind=?",
+                      (*mission_rules_after(c, change), mission))
+    elif kind == "reward_minutes":
+        set_setting(c, "reward_minutes", str(change["minutes"]))
+    elif kind == "night":
+        set_setting(c, "night_enabled", "1" if change["enabled"] else "0")
+        set_setting(c, "night_start", change["start"])
+        set_setting(c, "night_end", change["end"])
+
+
+def describe_change(c, change: dict) -> str:
+    """The card's wording, made here (not by Claude) so it says exactly what Apply will do."""
+    kind = change.get("type")
+    if kind == "mission":
+        row = c.execute("select title from mission_config where kind=?", (change["mission"],)).fetchone()
+        parts = []
+        if change.get("active") is not None:
+            parts.append("turn it on" if change["active"] else "turn it off")
+        if change.get("required") is not None:
+            parts.append("required for rewards" if change["required"] else "optional (not needed for rewards)")
+        if change.get("days") is not None:
+            parts.append("days: " + ", ".join(DAY_NAMES[int(d)] for d in sorted(set(change["days"]))))
+        if change.get("round_size") is not None or change.get("round_pass") is not None:
+            size, needed = mission_rules_after(c, change)
+            parts.append(f"{size} questions per round, {needed} right to pass")
+        return f"{row['title'] if row else change['mission']} mission: " + "; ".join(parts)
+    if kind == "reward_minutes":
+        return ("Daily reward time: no limit" if change["minutes"] == 0
+                else f"Daily reward time: {change['minutes']} minutes")
+    if kind == "night":
+        return (f"Night time: on, {change['start']} to {change['end']}" if change["enabled"]
+                else f"Night time: off (times kept as {change['start']} to {change['end']})")
+    return "Unknown change"
+
+
+def propose(change: dict, reason: str, activity: list) -> str:
+    with database() as c:
+        try:
+            check_change(c, change)
+        except HTTPException as error:
+            return json.dumps({"error": f"Not proposed: {error.detail}"})
+        summary = describe_change(c, change)
+        c.execute("insert into manager_suggestions(subject, kind, question_ids, reason, origin, payload, created_at) "
+                  "values(?,?,?,?,?,?,?)", (HOME, "setting", "[]", clean(reason, 300), HOME, json.dumps(change),
+                                            datetime.now().isoformat(timespec="seconds")))
+    activity.append("Proposed: " + summary)
+    return json.dumps({"proposed": summary, "note": "The parent sees a card with Apply and Dismiss."})
+
+
+def run_home_tool(_subject: str, name: str, args: dict, activity: list) -> str:
+    """Execute one of the Today tab Claude's tools on the Pi. Returns JSON text for the tool_result."""
+    if name == "get_school_overview":
+        with database() as c:
+            overview = home_overview(c)
+        activity.append("Looked at all subjects and missions")
+        return json.dumps(overview)
+    if name in ("list_questions", "get_answer_history", "create_draft_questions", "suggest_retire"):
+        subject = args.get("subject")
+        if subject not in KINDS:
+            return json.dumps({"error": "unknown subject"})
+        return run_manager_tool(subject, name, {k: v for k, v in args.items() if k != "subject"}, activity,
+                                origin=HOME)
+    if name == "propose_mission_change":
+        days = args.get("days")
+        change = {"type": "mission", "mission": args.get("mission"), "active": args.get("active"),
+                  "required": args.get("required"),
+                  "days": None if days is None else [str(DAY_NAMES.index(d)) for d in days if d in DAY_NAMES],
+                  "round_size": args.get("round_size"), "round_pass": args.get("round_pass")}
+        return propose(change, str(args.get("reason", "")), activity)
+    if name == "propose_reward_minutes":
+        return propose({"type": "reward_minutes", "minutes": args.get("minutes")}, str(args.get("reason", "")),
+                       activity)
+    if name == "propose_night_schedule":
+        return propose({"type": "night", "enabled": bool(args.get("enabled")), "start": str(args.get("start", "")).strip(),
+                        "end": str(args.get("end", "")).strip()}, str(args.get("reason", "")), activity)
+    return json.dumps({"error": f"unknown tool {name}"})
+
+
+def home_suggestions(c) -> list:
+    """The Today tab's cards: proposed changes, and retire suggestions made from there."""
+    cards = []
+    for r in c.execute("select * from manager_suggestions where origin=? and status='pending' order by id", (HOME,)):
+        card = {"id": r["id"], "kind": r["kind"], "reason": r["reason"]}
+        if r["kind"] == "setting":
+            card["summary"] = describe_change(c, json.loads(r["payload"] or "{}"))
+        else:
+            ids = json.loads(r["question_ids"])
+            card["subject"] = r["subject"]
+            card["prompts"] = [q["prompt"] for q in c.execute(
+                f"select prompt from questions where id in ({','.join('?' * len(ids))})", ids)]
+        cards.append(card)
+    return cards
 
 
 # --------------------------------------------------------------------------
