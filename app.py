@@ -33,17 +33,19 @@ from starlette.middleware.sessions import SessionMiddleware
 
 import questions as qlib
 import sources
+import measurement_bank
 import visuals
 from scripts import virtual_keyboard
 
 ROOT = Path(__file__).resolve().parent
 load_dotenv(ROOT / ".env")
 
-KINDS = ("math", "typing", "spelling", "reading", "science")
+KINDS = ("math", "typing", "spelling", "reading", "science", "measurement")
 PASSAGE_KINDS = ("reading", "science")  # rounds built around a passage or Learn card
 NEW_SUBJECTS = {  # off until a parent switches them on; days are Python weekdays (Mon=0)
     "reading": ("Reading", "024"),
     "science": ("Science", "13"),
+    "measurement": ("Time & Measurement", "0123456"),
 }
 EVERY_DAY = "0123456"
 DEFAULT_YOUTUBE_URL = "https://families.youtube.com/"
@@ -169,6 +171,8 @@ def init_schema(c: sqlite3.Connection) -> None:
     c.execute("delete from missions where kind='handwriting'")
     legacy = {r["key"]: r["value"] for r in c.execute("select key, value from settings")}
     add_column(c, "mission_config", "days", f"text default '{EVERY_DAY}'")
+    add_column(c, "mission_config", "round_size", "integer")  # questions per round; empty: the general setting
+    add_column(c, "mission_config", "round_pass", "integer")  # right answers needed; empty: the general setting
     for order, kind in enumerate(KINDS):
         if kind in NEW_SUBJECTS:
             title, days = NEW_SUBJECTS[kind]
@@ -200,6 +204,13 @@ def init_schema(c: sqlite3.Connection) -> None:
 
 def seed_question_bank(c) -> None:
     """One-time carry-over of the older single question per subject, and of old Claude drafts."""
+    if not get_setting(c, "bank_seeded_measurement"):  # a ready-made set for Time & Measurement (Common Core 3.MD)
+        for raw in measurement_bank.questions():
+            try:
+                add_question(c, "measurement", raw, "approved", source="seed")
+            except ValueError:
+                continue
+        set_setting(c, "bank_seeded_measurement", "1")
     for kind in KINDS:
         if get_setting(c, "bank_seeded_" + kind) or kind in NEW_SUBJECTS:
             continue
@@ -771,7 +782,7 @@ def sync_url_policy(c) -> None:
 # Child routes
 # --------------------------------------------------------------------------
 @app.get("/", response_class=HTMLResponse)
-def child(request: Request, m: str = ""):
+def child(request: Request, m: str = "", practice: str = ""):
     with database() as c:
         session = open_session(c)
         if session and session["service"] != "games" and is_local(request):
@@ -783,8 +794,11 @@ def child(request: Request, m: str = ""):
     missions = state["missions"]
     pending = [x for x in missions if x["status"] != "complete"]
     selected = None
-    if not state["unlocked"] and pending:
+    if practice == "1":  # a finished mission, again just for practice (it changes nothing about today)
+        selected = next((x for x in missions if x["kind"] == m and x["status"] == "complete"), None)
+    if not selected and not state["unlocked"] and pending:
         selected = next((x for x in pending if x["kind"] == m), pending[0])
+    practicing = bool(selected and selected["status"] == "complete")
     games, sites = [], []
     with database() as c:
         games_on, youtube_on = service_on(c, "games"), service_on(c, "youtube")
@@ -802,7 +816,7 @@ def child(request: Request, m: str = ""):
         request,
         "child.html",
         {"child_name": name, "missions": missions, "selected": selected, "state": state,
-         "show_games": show_games, "games": games, "sites": sites,
+         "show_games": show_games, "games": games, "sites": sites, "practicing": practicing,
          "games_on": games_on, "youtube_on": youtube_on, "time_up": time_up,
          "minutes_left": None if remaining is None else int((remaining + 59) // 60), "state_key": state_key},
     )
@@ -835,7 +849,7 @@ def get_round(c, mission_id: int, kind: str):
         if ids and live == set(ids) and passage_ok:
             return row
         c.execute("delete from rounds where mission_id=?", (mission_id,))  # something was retired mid-round
-    size = int(get_setting(c, "round_size", "5"))
+    size = round_rules(c, kind)[0]
     if kind in PASSAGE_KINDS:
         passage = pick_passage(c, kind)
         if passage:
@@ -873,6 +887,7 @@ def get_round(c, mission_id: int, kind: str):
 
 
 REVIEW_PER_ROUND = 2
+MAX_ROUND_SIZE = 20
 MASTERED_BOX = 4
 REVIEW_DAYS = {1: 3, 2: 7, 3: 14}  # days until the next review after each first-try success
 
@@ -909,10 +924,17 @@ def pick_passage(c, kind: str):
                     coalesce(p.last_used_day, ''), random() limit 1""", (kind, today())).fetchone()
 
 
-def pass_mark(c, total: int) -> int:
-    """Correct answers needed: the parent's ratio (default 4 of 5) applied to the round's real size."""
-    size = int(get_setting(c, "round_size", "5"))
-    wanted = int(get_setting(c, "round_pass", "4"))
+def round_rules(c, kind: str) -> tuple:
+    """(questions per round, right answers needed) for this mission: its own, or else the general setting."""
+    row = c.execute("select round_size, round_pass from mission_config where kind=?", (kind,)).fetchone()
+    if row and row["round_size"] and row["round_pass"]:
+        return int(row["round_size"]), int(row["round_pass"])
+    return int(get_setting(c, "round_size", "5")), int(get_setting(c, "round_pass", "4"))
+
+
+def pass_mark(c, total: int, kind: str) -> int:
+    """Correct answers needed: the mission's ratio (default 4 of 5) applied to the round's real size."""
+    size, wanted = round_rules(c, kind)
     return min(total, max(1, int(total * wanted / size + 0.5)))
 
 
@@ -927,15 +949,16 @@ def current_question(c, rnd):
 
 
 @app.get("/round/{kind}")
-def round_current(kind: str):
-    """The child's current question. Never includes the correct answer."""
+def round_current(kind: str, practice: str = ""):
+    """The child's current question. Never includes the correct answer. With practice=1, a mission that is
+    already complete gets a practice round."""
     if kind not in KINDS:
         raise HTTPException(404)
     with database() as c:
         mission = active_mission(c, kind)
         if not mission:
             raise HTTPException(404, "Mission not assigned")
-        if mission["status"] == "complete":
+        if mission["status"] == "complete" and practice != "1":
             return JSONResponse({"state": "complete"}, status_code=409)
         rnd = get_round(c, mission["id"], kind)
         if not rnd:
@@ -955,7 +978,7 @@ def round_current(kind: str):
 
 
 @app.post("/round/{kind}/answer")
-async def round_answer(kind: str, request: Request):
+async def round_answer(kind: str, request: Request, practice: str = ""):
     if kind not in KINDS:
         raise HTTPException(404)
     try:
@@ -974,7 +997,8 @@ async def round_answer(kind: str, request: Request):
         mission = active_mission(c, kind)
         if not mission:
             raise HTTPException(404, "Mission not assigned")
-        if mission["status"] == "complete":
+        practicing = mission["status"] == "complete"  # a practice round: today's mission is already done
+        if practicing and practice != "1":
             return JSONResponse({"correct": False, "message": "You already finished this mission."}, status_code=409)
         rnd = get_round(c, mission["id"], kind)
         if not rnd:
@@ -1022,8 +1046,13 @@ async def round_answer(kind: str, request: Request):
                       (position, json.dumps(results), mission["id"]))
         else:
             right = sum(r in ("first", "second") for r in results)
-            needed = pass_mark(c, total)
-            if right >= needed:
+            needed = pass_mark(c, total, kind)
+            if practicing:  # nothing about today's mission or rewards changes
+                c.execute("delete from rounds where mission_id=?", (mission["id"],))
+                log(c, f"{kind} practice round ({right}/{total})")
+                reply.update(complete=True, practice=True,
+                             message=f"Practice done! You got {right} of {total}. Great job keeping your brain strong!")
+            elif right >= needed:
                 pct = round(right / total * 100)
                 c.execute("update missions set status='complete', score=? where id=?", (pct, mission["id"]))
                 c.execute("delete from rounds where mission_id=?", (mission["id"],))
@@ -1048,13 +1077,14 @@ def picture_response(payload: dict) -> Response:
 
 
 @app.get("/round/{kind}/visual.svg")
-def round_picture(kind: str):
+def round_picture(kind: str, practice: str = ""):
     """The current question's picture, drawn on the Pi from its numbers (shown as an image)."""
     if kind not in KINDS:
         raise HTTPException(404)
     with database() as c:
         mission = active_mission(c, kind)
-        rnd = get_round(c, mission["id"], kind) if mission and mission["status"] != "complete" else None
+        rnd = get_round(c, mission["id"], kind) if mission and (mission["status"] != "complete" or practice == "1") \
+            else None
         q = current_question(c, rnd) if rnd else None
     if not q:
         raise HTTPException(404)
@@ -1073,13 +1103,14 @@ def parent_question_picture(request: Request, question_id: int):
 
 
 @app.get("/round/{kind}/speak-passage")
-def round_speak_passage(kind: str):
+def round_speak_passage(kind: str, practice: str = ""):
     """Read the current passage aloud on the Pi."""
     if kind not in PASSAGE_KINDS:
         raise HTTPException(404)
     with database() as c:
         mission = active_mission(c, kind)
-        rnd = get_round(c, mission["id"], kind) if mission and mission["status"] != "complete" else None
+        rnd = get_round(c, mission["id"], kind) if mission and (mission["status"] != "complete" or practice == "1") \
+            else None
         passage = c.execute("select body from passages where id=?", (rnd["passage_id"],)).fetchone() \
             if rnd and rnd["passage_id"] else None
     if not (passage and speech_available()):
@@ -1088,13 +1119,14 @@ def round_speak_passage(kind: str):
 
 
 @app.get("/round/{kind}/speak")
-def round_speak(kind: str):
+def round_speak(kind: str, practice: str = ""):
     """Say the current spelling word aloud on the server, so the word is never sent as text."""
     if kind not in KINDS:
         raise HTTPException(404)
     with database() as c:
         mission = active_mission(c, kind)
-        rnd = get_round(c, mission["id"], kind) if mission and mission["status"] != "complete" else None
+        rnd = get_round(c, mission["id"], kind) if mission and (mission["status"] != "complete" or practice == "1") \
+            else None
         q = current_question(c, rnd) if rnd else None
     if not (q and q["qtype"] == "letters" and speech_available()):
         raise HTTPException(404)
@@ -1674,13 +1706,29 @@ def save_settings(
 
 @app.post("/parent/mission/{kind}", dependencies=[Depends(parent_post)])
 def save_mission(kind: str, title: str = Form(...), active: str = Form(""), required: str = Form(""),
-                 days: list[str] = Form(default=[]), days_present: str = Form("")):
+                 days: list[str] = Form(default=[]), days_present: str = Form(""),
+                 round_size: str = Form(""), round_pass: str = Form(""), rules_present: str = Form("")):
     if kind not in KINDS:
         raise HTTPException(404)
     title = clean(title, 40)
     if not title:
         raise HTTPException(400, "A title is required")
+    rules = None
+    if rules_present:  # both empty: use the general setting
+        if not round_size.strip() and not round_pass.strip():
+            rules = (None, None)
+        else:
+            try:
+                rules = (int(round_size), int(round_pass))
+            except ValueError:
+                raise HTTPException(400, "Enter both numbers (questions per round and right answers needed), "
+                                         "or leave both empty to use the general setting")
+            if not (1 <= rules[0] <= MAX_ROUND_SIZE and 1 <= rules[1] <= rules[0]):
+                raise HTTPException(400, f"Questions per round must be 1 to {MAX_ROUND_SIZE}, and right answers "
+                                         "needed from 1 up to that number")
     with database() as c:
+        if rules:
+            c.execute("update mission_config set round_size=?, round_pass=? where kind=?", (*rules, kind))
         c.execute("update mission_config set title=?, active=?, required=? where kind=?",
                   (title, int(bool(active)), int(bool(required)), kind))
         if days_present:
@@ -1991,7 +2039,7 @@ TYPE_RULES = {
     "shade_fraction": "shade_fraction: the child clicks parts of a picture to shade a fraction. 'answer' is the fraction like 3/4; 'visual_json' may give {\"shape\": \"bar\" or \"circle\", \"parts\": N} (N must split evenly into the fraction).",
 }
 PICTURE_RULES = (
-    "Any 'entry' or 'choice' math or science question may show a picture: put ONE JSON object in "
+    "Any 'entry' or 'choice' math, time & measurement or science question may show a picture: put ONE JSON object in "
     "'visual_json' (or an empty string for no picture). Lesson Gate draws it exactly and checks your answer "
     "against it, so the answer must be what the picture shows. Picture types: "
     '{"type":"clock","hour":1-12,"minute":0-59}; '
@@ -2411,7 +2459,7 @@ def import_spelling_list(request: Request, words: str = Form(...), use_claude: s
 # Passages: reading passages and science Learn cards with questions about them
 # --------------------------------------------------------------------------
 PASSAGE_LABELS = {"public_domain": "Real passage (public domain)", "in_my_words": "In Claude's words, from sources",
-                  "parent": "Your own text"}
+                  "parent": "Your own text", "story": "Original story (written by Claude)"}
 SOURCED_QUESTION_SCHEMA = {
     "type": "object",
     "properties": {**QUESTION_SCHEMA["properties"],
@@ -2488,6 +2536,58 @@ def call_claude_passage_questions(subject: str, title: str, text: str, count: in
         messages=[{"role": "user", "content": prompt}],
     )
     return response_json(message)
+
+
+def call_claude_story(topic: str, count: int) -> dict:
+    """An original short story for a 3rd grader with comprehension questions, like a class reading worksheet."""
+    prompt = (
+        "Write an ORIGINAL short story for a 3rd grade child (about 8 years old), like the short stories in a "
+        "3rd grade reading comprehension worksheet: 150 to 280 words, a title, a main character with a small "
+        "problem that gets solved, clear order of events, a few descriptive words, and simple dialogue. "
+        "Kind and age-appropriate; no real people, brands or scary content. Do not retell a story that already "
+        "exists." + (f" The story is about: {topic}." if topic else " Choose an everyday topic a child enjoys.")
+        + f"\nPut the title in 'title' and the story in 'passage' (blank lines between paragraphs). Then write "
+        f"{count} questions about it, mixed like a worksheet: the main idea, a character's feelings or why "
+        "they did something, details, the meaning of a word in the story, and, if possible, one 'order' "
+        "question putting 3 or 4 events in the order they happened. Most should be multiple choice; use typed "
+        "answers only for one-word answers. Allowed types:\n" + question_rules("reading") + "\n"
+        "For each question, 'evidence' must be copied word for word from YOUR story (3 to 30 words) and support "
+        "the answer. Leave 'source_title', 'source_url', 'source_quote' and each question's 'source_url' empty. "
+        "Give a kind hint and a short explanation. Unused fields must be empty. Return only the requested schema.")
+    message = claude_create(
+        "story-writing",
+        max_tokens=8000,
+        output_config={"format": {"type": "json_schema", "schema": PASSAGE_SET_SCHEMA}},
+        messages=[{"role": "user", "content": prompt}],
+    )
+    return response_json(message)
+
+
+@app.post("/parent/passages/story", dependencies=[Depends(parent_post)])
+def passage_story(request: Request, topic: str = Form(""), count: int = Form(5)):
+    """An original reading story with questions, drafted by Claude and checked like every passage."""
+    if not 3 <= count <= 8:
+        raise HTTPException(400, "Choose 3 to 8 questions")
+    topic = clean(topic, 200)
+    require_claude()
+    try:
+        result = call_claude_story(topic, count)
+        story = str(result.get("passage") or "").strip()[:6000]
+        title = clean(str(result.get("title") or ""), 120) or "A Short Story"
+        raw_questions = [q for q in result.get("questions", []) if isinstance(q, dict)]
+    except Exception:
+        raise HTTPException(502, "Claude could not write a story. Try again.")
+    if len(sources.words(story)) < 60:
+        raise HTTPException(502, "Claude's story was too short. Try again.")
+    try:
+        with database() as c:
+            _, saved, dropped = save_passage_set(c, "reading", "story", title, story, "", "", raw_questions, {}, count)
+            log(c, f"Claude wrote the story '{title}' with {saved} questions ({dropped} dropped by checks)")
+    except ValueError as error:
+        raise HTTPException(502, f"Claude's questions did not pass the checks ({error}). Try again.")
+    claude_finished(request, f"Claude finished: the story '{title}' and {saved} questions are ready for review below"
+                             + (f" ({dropped} dropped by the checks)." if dropped else "."))
+    return back("questions")
 
 
 @app.post("/parent/passages/own-text", dependencies=[Depends(parent_post)])
@@ -2730,6 +2830,10 @@ SUBJECT_NOTES = {
     "typing": "Typing questions are 'entry' type: the prompt is the sentence to copy (6 to 12 words).",
     "reading": "For a new reading passage use draft_passage_from_sites; standalone questions also work.",
     "science": "For a new science Learn card use draft_passage_from_sites; standalone questions also work.",
+    "measurement": "Time & Measurement follows Common Core Grade 3 Measurement and Data (3.MD): telling time to the "
+                   "minute and elapsed time, liquid volume and mass (liters, grams, kilograms), picture and bar "
+                   "graphs, area and perimeter, and money review. Use pictures (clock, bar_graph, area, perimeter, "
+                   "money) and set_clock questions often.",
 }
 
 

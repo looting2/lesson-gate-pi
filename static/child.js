@@ -60,6 +60,9 @@
   const round = document.getElementById('round');
   if (!round) return;
   const kind = round.dataset.kind;
+  const practice = round.dataset.practice === '1';  // a finished mission, again just for practice
+  const roundUrl = (path, query) => '/round/' + kind + path +
+    ((query || practice) ? '?' + [query, practice ? 'practice=1' : ''].filter(Boolean).join('&') : '');
   const dots = document.getElementById('dots');
   const prompt = document.getElementById('q-prompt');
   const body = document.getElementById('q-body');
@@ -84,7 +87,7 @@
   async function load() {
     clearKeys();
     busy = false;
-    const {data, status: code} = await api('/round/' + kind);
+    const {data, status: code} = await api(roundUrl(''));
     if (code === 409 || data.state === 'complete') { window.location.replace('/'); return; }
     if (data.state === 'empty') {
       prompt.textContent = 'No questions yet. Ask a parent to add some.';
@@ -112,7 +115,7 @@
     const read = document.getElementById('read-to-me');
     read.hidden = !passage.can_speak;
     read.onclick = () => {
-      new Audio('/round/' + kind + '/speak-passage?t=' + Date.now()).play().catch(() => show('Sound is not available.', 'try'));
+      new Audio(roundUrl('/speak-passage', 't=' + Date.now())).play().catch(() => show('Sound is not available.', 'try'));
     };
   }
 
@@ -122,7 +125,7 @@
     if (current.has_visual) {
       const picture = el('img', 'q-visual');
       picture.alt = 'Picture for this question';
-      picture.src = '/round/' + kind + '/visual.svg?q=' + current.id;
+      picture.src = roundUrl('/visual.svg', 'q=' + current.id);
       body.appendChild(picture);
     }
     ({entry: buildEntry, choice: buildChoice, letters: buildLetters, order: buildOrder, sort: buildSort,
@@ -134,7 +137,7 @@
     busy = true;
     show('Checking...');
     try {
-      const {data} = await api('/round/' + kind + '/answer', {question_id: current.id, answer: value});
+      const {data} = await api(roundUrl('/answer'), {question_id: current.id, answer: value});
       if (data.total) drawDots(data.position, data.total, data.results || []);
       const extra = data.revealed ? ' Answer: ' + data.revealed : (data.hint ? ' Hint: ' + data.hint : (data.explanation ? ' ' + data.explanation : ''));
       show((data.message || 'Something went wrong.') + extra, data.correct ? 'good' : 'try');
@@ -234,7 +237,7 @@
     if (current.can_speak) {
       const hear = el('button', 'secondary', 'Hear the word');
       hear.type = 'button';
-      hear.addEventListener('click', () => { new Audio('/round/' + kind + '/speak?t=' + Date.now()).play().catch(() => show('Sound is not available.', 'try')); });
+      hear.addEventListener('click', () => { new Audio(roundUrl('/speak', 't=' + Date.now())).play().catch(() => show('Sound is not available.', 'try')); });
       row.appendChild(hear);
     }
     row.appendChild(check);

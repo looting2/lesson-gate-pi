@@ -1060,7 +1060,7 @@ def test_sort_from_claude_shape():
 
 def test_pass_mark_scales_with_round_size(parent):
     with lesson_app.database() as c:
-        assert [lesson_app.pass_mark(c, n) for n in (1, 2, 3, 4, 5)] == [1, 2, 2, 3, 4]
+        assert [lesson_app.pass_mark(c, n, "math") for n in (1, 2, 3, 4, 5)] == [1, 2, 2, 3, 4]
 
 
 # ---- passages: reading and science --------------------------------------
@@ -3614,3 +3614,160 @@ def test_game_buttons_show_the_pictures(parent, monkeypatch):
     assert r.status_code == 200 and r.content == JPEG and r.headers["content-type"] == "image/jpeg"
     assert parent.get("/game-art/99").status_code == 404
     assert 'src="/game-art/1"' in parent.get("/parent").text
+
+
+# ---- practice: a finished mission, again --------------------------------------
+def practice_round(client, kind):
+    """Answer a whole practice round correctly. Returns the last reply."""
+    for _ in range(30):
+        q = client.get(f"/round/{kind}?practice=1").json()["question"]
+        reply = client.post(f"/round/{kind}/answer?practice=1",
+                            json={"question_id": q["id"], "answer": right_answer(kind, q["id"])}).json()
+        if reply["complete"]:
+            return reply
+    raise AssertionError("practice never finished")
+
+
+def test_finished_missions_can_be_practiced_without_changing_today(client):
+    complete_all(client)
+    with lesson_app.database() as c:
+        before = [dict(r) for r in c.execute("select kind, status, score from missions order by id")]
+        kind = before[0]["kind"]
+    html = client.get("/").text
+    assert f'href="/?m={kind}&amp;practice=1"' in html and "Tap a finished mission" in html
+    assert client.get(f"/round/{kind}").status_code == 409  # not without asking for practice
+    page = client.get(f"/?m={kind}&practice=1").text
+    assert "Practice: " in page and 'data-practice="1"' in page and "your rewards stay open" in page
+    q = client.get(f"/round/{kind}?practice=1").json()["question"]
+    assert "answer" not in q  # answers are never sent, in practice either
+    wrong = client.post(f"/round/{kind}/answer?practice=1", json={"question_id": q["id"], "answer": "zzz-wrong"})
+    assert wrong.json()["correct"] is False and "hint" in wrong.json()
+    reply = practice_round(client, kind)
+    assert reply["practice"] is True and reply["message"].startswith("Practice done!")
+    with lesson_app.database() as c:
+        after = [dict(r) for r in c.execute("select kind, status, score from missions order by id")]
+        assert after == before  # today's missions and scores are unchanged
+        assert lesson_app.gate(c)["unlocked"]
+        assert c.execute("select count(*) from activity where message like ?", (f"{kind} practice round%",)
+                         ).fetchone()[0] == 1
+    assert client.post(f"/round/{kind}/answer", json={"question_id": q["id"], "answer": "x"}).status_code == 409
+
+
+def test_practice_never_skips_a_mission_that_is_not_done(client):
+    with lesson_app.database() as c:
+        kind = lesson_app.today_missions(c)[0]["kind"]
+    page = client.get(f"/?m={kind}&practice=1").text
+    assert "Practice: " not in page and 'data-practice="0"' in page  # the real mission, as usual
+    assert client.get(f"/round/{kind}?practice=1").json()["state"] == "question"
+
+
+# ---- each mission's own round size ----------------------------------------------
+def test_each_mission_can_have_its_own_round_size(parent):
+    for i in range(6):
+        add_question(parent, "math", f"{i} + 2 = ?", str(i + 2))
+    assert mission_form(parent, "math", rules_present="1", round_size="3", round_pass="3").status_code == 303
+    assert "3 questions, 3 right to pass" in parent.get("/parent").text
+    assert parent.get("/round/math").json()["total"] == 3
+    with lesson_app.database() as c:
+        assert lesson_app.round_rules(c, "math") == (3, 3)
+        assert lesson_app.round_rules(c, "spelling") == (5, 4)  # the others keep the general setting
+        assert lesson_app.pass_mark(c, 3, "math") == 3
+    for size, needed in (("5", "6"), ("0", "0"), ("21", "3"), ("4", ""), ("x", "2")):
+        assert mission_form(parent, "math", rules_present="1", round_size=size, round_pass=needed).status_code == 400
+    assert mission_form(parent, "math", rules_present="1", round_size="", round_pass="").status_code == 303  # back to the general one
+    with lesson_app.database() as c:
+        assert lesson_app.round_rules(c, "math") == (5, 4)
+
+
+def test_a_missions_own_pass_mark_decides_the_round(parent):
+    retire_seed_questions(parent)
+    for i in range(3):
+        add_question(parent, "math", f"{i} + 1 = ?", str(i + 1))
+    mission_form(parent, "math", rules_present="1", round_size="3", round_pass="3")
+    results = []
+    for n in range(3):
+        q = current(parent, "math")["question"]
+        value = right_answer("math", q["id"]) if n else "999"
+        reply = post_answer(parent, "math", q["id"], value).json()
+        while not reply["advance"]:  # a wrong answer: two more tries, then it moves on
+            reply = post_answer(parent, "math", q["id"], "999").json()
+        results.append(reply)
+    assert results[-1]["round_failed"] and "2 of 3" in results[-1]["message"]  # 2 right, but 3 were needed
+
+
+# ---- reading: original short stories like a class worksheet -----------------
+STORY = ("Maya's Lost Kite\n\nMaya had a bright red kite with a long yellow tail. On a windy Saturday she ran to the "
+         "park with her little brother Leo. The kite rose higher and higher until it touched the clouds.\n\n"
+         "Suddenly the string snapped! The kite floated away and landed in a tall oak tree. Maya felt "
+         "disappointed and sat down on the grass.\n\nLeo had an idea. He asked the park ranger for help. The "
+         "ranger used a long pole to free the kite. Maya hugged her brother and thanked the ranger with a big smile.")
+
+
+def story_reply(passage=STORY):
+    base = {"items": [], "groups": [], "sort_items": [], "source_quote": "", "source_url": ""}
+    return {"title": "Maya's Lost Kite", "passage": passage, "source_title": "", "source_url": "", "questions": [
+        {**base, "qtype": "choice", "prompt": "Where did the kite land?", "answer": "In a tall oak tree",
+         "wrong_choices": ["On the roof", "In the pond"], "hint": "Read the second paragraph.",
+         "explanation": "The kite landed in a tall oak tree.", "evidence": "landed in a tall oak tree"},
+        {**base, "qtype": "order", "prompt": "Put these in the order they happened.", "answer": "",
+         "wrong_choices": [], "items": ["The string snapped", "Leo asked the ranger", "The ranger freed the kite"],
+         "hint": "", "explanation": "", "evidence": "He asked the park ranger for help"},
+        {**base, "qtype": "choice", "prompt": "What color was Leo's hat?", "answer": "Blue",
+         "wrong_choices": ["Green", "Red"], "hint": "", "explanation": "", "evidence": "Leo wore a blue hat"},
+    ]}
+
+
+def test_claude_writes_a_short_story_with_checked_questions(parent, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    asked = []
+    monkeypatch.setattr(lesson_app, "call_claude_story", lambda topic, count: asked.append((topic, count)) or story_reply())
+    page = parent.get("/parent").text
+    assert 'class="claude-form"' in page.split('action="/parent/passages/story"')[0][-120:]
+    r = parent.post("/parent/passages/story", data={"csrf_token": csrf(parent), "topic": "a lost kite", "count": "5"})
+    assert r.status_code == 303 and asked == [("a lost kite", 5)]
+    page = parent.get("/parent").text
+    assert "Lost Kite" in page and "Where did the kite land?" in page
+    assert "What color was Leo" not in page  # its evidence is not in the story: dropped
+    enable(parent, "reading")
+    parent.post("/parent/batches/1/approve", data={"csrf_token": csrf(parent)})
+    data = current(parent, "reading")
+    assert data["passage"]["title"] == "Maya's Lost Kite" and "oak tree" in data["passage"]["body"]
+    assert data["total"] == 2
+    monkeypatch.setattr(lesson_app, "call_claude_story", lambda topic, count: story_reply("Too short."))
+    assert parent.post("/parent/passages/story", data={"csrf_token": csrf(parent), "count": "4"}).status_code == 502
+    assert parent.post("/parent/passages/story", data={"csrf_token": csrf(parent), "count": "12"}).status_code == 400
+
+
+# ---- Time & Measurement (Common Core 3.MD) --------------------------------------
+import measurement_bank  # noqa: E402
+import questions as qlib_mod  # noqa: E402
+
+
+def test_time_and_measurement_comes_with_checked_questions(client):
+    with lesson_app.database() as c:
+        rows = c.execute("select qtype, payload, status from questions where subject='measurement'").fetchall()
+        cfg = c.execute("select title, active from mission_config where kind='measurement'").fetchone()
+    assert len(rows) == len(measurement_bank.questions()) >= 50 and {r["status"] for r in rows} == {"approved"}
+    assert {r["qtype"] for r in rows} >= {"entry", "choice", "set_clock"}
+    pictures = {json.loads(r["payload"]).get("visual", {}).get("type") for r in rows}
+    assert {"clock", "bar_graph", "area", "perimeter", "money"} <= pictures
+    assert cfg["title"] == "Time & Measurement" and cfg["active"] == 0  # off until a parent turns it on
+    assert "Time &amp; Measurement" not in client.get("/").text
+
+
+def test_time_and_measurement_mission_round(parent):
+    mission_form(parent, "measurement", title="Time & Measurement", days_present="1", days=list("0123456"))
+    page = parent.get("/").text
+    assert "Time &amp; Measurement" in page
+    data = current(parent, "measurement")
+    assert data["state"] == "question" and "answer" not in json.dumps(data["question"])
+    reply = post_answer(parent, "measurement", data["question"]["id"],
+                        right_answer("measurement", data["question"]["id"])).json()
+    assert reply["correct"]
+
+
+def test_time_answers_accept_a_leading_zero():
+    payload = {"answer": "3:05"}
+    assert qlib_mod.check("measurement", "entry", payload, "When does it end?", "03:05", 90)[0]
+    assert qlib_mod.check("measurement", "entry", payload, "When does it end?", "3:05", 90)[0]
+    assert not qlib_mod.check("measurement", "entry", payload, "When does it end?", "3:50", 90)[0]

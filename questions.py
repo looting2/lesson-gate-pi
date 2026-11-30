@@ -22,8 +22,9 @@ SUBJECT_TYPES = {
     "spelling": ("letters", "entry", "choice"),
     "reading": ("choice", "entry", "order"),
     "science": ("choice", "entry", "order", "sort"),
+    "measurement": ("entry", "choice", "set_clock", "order", "sort"),  # Time & Measurement (Common Core 3.MD)
 }
-PICTURE_SUBJECTS = ("math", "science")
+PICTURE_SUBJECTS = ("math", "science", "measurement")
 TYPE_LABELS = {
     "entry": "Type the answer",
     "choice": "Multiple choice",
@@ -185,7 +186,8 @@ def normalize(subject: str, raw: dict):
     picture = read_picture(raw)
     if picture:
         if subject not in PICTURE_SUBJECTS or qtype not in ("entry", "choice"):
-            raise ValueError("pictures can be added to typed-answer or multiple-choice math and science questions")
+            raise ValueError("pictures can be added to typed-answer or multiple-choice math, time & measurement "
+                             "and science questions")
         attach_picture(payload, qtype, answer, picture)
     standard = _text(raw.get("standard"), 80)
     if standard and "standard" not in payload:
@@ -327,6 +329,9 @@ def check(subject: str, qtype: str, payload: dict, prompt: str, submitted, accur
         score = typing_score(expected, submitted)
         return score >= accuracy, score
     if submitted.lower() == expected.lower():
+        return True, 100
+    expected_time = visuals.parse_answer("time", expected)  # "3:05" also accepts "03:05"
+    if expected_time and visuals.parse_answer("time", submitted) == expected_time:
         return True, 100
     try:  # accept "63.0" for "63"
         if float(submitted) == float(expected):

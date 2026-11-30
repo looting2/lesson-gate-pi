@@ -26,7 +26,7 @@
     <nav class="sidebar" aria-label="Today's missions">
       {% for m in missions %}
         {% if m.status == 'complete' %}
-          <span class="mission-btn done" aria-disabled="true">{{ m.title }}</span>
+          <a class="mission-btn done{{ ' selected' if practicing and m.kind == selected.kind }}" href="/?m={{ m.kind }}&amp;practice=1" title="Practice again"{% if practicing and m.kind == selected.kind %} aria-current="page"{% endif %}>{{ m.title }}</a>
         {% elif selected and m.kind == selected.kind %}
           <a class="mission-btn selected" aria-current="page" href="/?m={{ m.kind }}">{{ m.title }}</a>
         {% elif state.unlocked %}
@@ -36,7 +36,7 @@
         {% endif %}
       {% endfor %}
       {% if state.unlocked %}
-        <a class="mission-btn selected" aria-current="page" href="/">Rewards</a>
+        <a class="mission-btn{{ '' if practicing else ' selected' }}" {% if not practicing %}aria-current="page" {% endif %}href="/">Rewards</a>
       {% endif %}
     </nav>
 
@@ -57,12 +57,26 @@
           <p class="lead">No games yet. Ask a parent to add some.</p>
         {% endif %}
         <p class="lead"><a href="/">Back</a></p>
+      {% elif practicing %}
+        <h2>Practice: {{ selected.title }}</h2>
+        <p class="lead">Just for practice. Today's mission is already done{% if state.unlocked %} and your rewards stay open{% endif %}.</p>
+        <div id="round" data-kind="{{ selected.kind }}" data-practice="1">
+          <div class="dots" id="dots" aria-label="Your progress"></div>
+          <section class="passage" id="passage" hidden>
+            <h3 id="passage-title"></h3>
+            <div id="passage-body"></div>
+            <p class="credit" id="passage-credit"></p>
+            <button type="button" class="secondary" id="read-to-me" hidden>Read to me</button>
+          </section>
+          <p class="lead" id="q-prompt">Loading...</p>
+          <div id="q-body"></div>
+        </div>
       {% elif state.unlocked and time_up %}
         <h2>Time's up for today!</h2>
         <p class="lead">Great work today. Your reward time is used up. See you tomorrow!</p>
       {% elif state.unlocked %}
         <h2>Choose What You Want to Do</h2>
-        <p class="lead">Great work! Pick one.{% if minutes_left is not none %} You have {{ minutes_left }} minute{{ '' if minutes_left == 1 else 's' }} left today.{% endif %}</p>
+        <p class="lead">Great work! Pick one. Want more practice? Tap a finished mission on the left.{% if minutes_left is not none %} You have {{ minutes_left }} minute{{ '' if minutes_left == 1 else 's' }} left today.{% endif %}</p>
         {% if games_on or youtube_on or sites %}
         <div class="tiles">
           {% if games_on %}
@@ -89,7 +103,7 @@
         {% endif %}
       {% elif selected %}
         <h2>{{ selected.title }}</h2>
-        <div id="round" data-kind="{{ selected.kind }}">
+        <div id="round" data-kind="{{ selected.kind }}" data-practice="0">
           <div class="dots" id="dots" aria-label="Your progress"></div>
           <section class="passage" id="passage" hidden>
             <h3 id="passage-title"></h3>

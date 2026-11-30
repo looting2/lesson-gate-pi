@@ -134,6 +134,7 @@
             <p class="meta">
               <span class="badge">{% if days == '0123456' %}Every day{% elif days == '01234' %}Weekdays{% else %}{% for d, n in day_names if d in days %}{{ n }}{{ ', ' if not loop.last }}{% endfor %}{% endif %}</span>
               <span class="badge">{{ 'Required' if c.required else 'Optional' }}</span>
+              <span class="badge">{% if c.round_size and c.round_pass %}{{ c.round_size }} questions, {{ c.round_pass }} right to pass{% else %}{{ s.round_size }} questions, {{ s.round_pass }} right to pass (general){% endif %}</span>
               <span class="badge {{ 'ok' if counts[c.kind] }}">{{ counts[c.kind] }} question{{ '' if counts[c.kind] == 1 else 's' }}</span>
               {% if draft_counts.get(c.kind) %}<span class="badge warn">{{ draft_counts[c.kind] }} waiting for review</span>{% endif %}
             </p>
@@ -149,6 +150,12 @@
               {% if c.active %}<input type="hidden" name="active" value="1">{% endif %}
               <label>Title <input name="title" value="{{ c.title }}" maxlength="40" required></label>
               <label><input type="checkbox" name="required" value="1" {{ 'checked' if c.required }}> Required for rewards</label>
+              <input type="hidden" name="rules_present" value="1">
+              <div class="row">
+                <label>Questions per round <input type="number" name="round_size" min="1" max="20" value="{{ c.round_size or '' }}" placeholder="{{ s.round_size }}" style="width:90px"></label>
+                <label>Right answers needed <input type="number" name="round_pass" min="1" max="20" value="{{ c.round_pass or '' }}" placeholder="{{ s.round_pass }}" style="width:90px"></label>
+              </div>
+              <p class="hintline">Leave both empty to use the general setting (Settings tab: {{ s.round_size }} questions, {{ s.round_pass }} right).</p>
               <input type="hidden" name="days_present" value="1">
               <div class="day-pills">
                 {% for d, name in day_names %}
@@ -395,7 +402,17 @@
           <button>Add spelling list</button>
         </form>
         </details>
-        <details class="add-method" data-subjects="reading science" data-open-for="reading science">
+        <details class="add-method" data-subjects="reading" data-open-for="reading">
+          <summary>Short story with questions (like his class worksheets)</summary>
+        <p>Claude writes a new short story for a 3rd grader (150 to 280 words) and questions about it: the main idea, characters, details, a word's meaning, and the order of events. Every answer must be backed by a quote from the story. You review it before he sees it; in his round the story stays on screen above every question.</p>
+        <form class="claude-form" action="/parent/passages/story" method="post">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          <label>What it's about (optional) <input name="topic" maxlength="200" placeholder="a boy who loses his library book / a class garden"></label>
+          <label>How many questions <input type="number" name="count" min="3" max="8" value="5"></label>
+          <button>Write a story</button>
+        </form>
+        </details>
+        <details class="add-method" data-subjects="reading science" data-open-for="science">
           <summary>Passage from approved sites</summary>
         <p>Claude searches only the sites listed below, reads the pages, and drafts a passage with questions. Lesson Gate checks every answer against the passage and every fact against the page it came from. You review it before he sees it.</p>
         <form class="claude-form" action="/parent/passages/sourced" method="post">
@@ -612,8 +629,8 @@
             <input type="number" min="0" max="1000" step="1" name="claude_monthly_cap" value="{{ s.claude_monthly_cap }}"></label>
           <label>Reward minutes per day, shared by games, YouTube and websites (0 = no limit)
             <input type="number" min="0" max="600" name="reward_minutes" value="{{ s.reward_minutes }}"></label>
-          <label>Questions per mission <input type="number" min="1" max="10" name="round_size" value="{{ s.round_size }}"></label>
-          <label>Correct answers needed to pass <input type="number" min="1" max="10" name="round_pass" value="{{ s.round_pass }}"></label>
+          <label>Questions per round (missions without their own number) <input type="number" min="1" max="10" name="round_size" value="{{ s.round_size }}"></label>
+          <label>Correct answers needed to pass (the same) <input type="number" min="1" max="10" name="round_pass" value="{{ s.round_pass }}"></label>
           <label>YouTube destination (blank uses {{ youtube_effective }})
             <input name="youtube_url" value="{{ s.youtube_url }}" maxlength="500" placeholder="https://families.youtube.com/"></label>
           <button>Save</button>
