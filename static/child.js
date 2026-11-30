@@ -128,6 +128,14 @@
       picture.src = roundUrl('/visual.svg', 'q=' + current.id);
       body.appendChild(picture);
     }
+    if (current.has_image) {  // a picture a parent added (a diagram, map or photo)
+      const photo = el('img', 'q-visual q-photo');
+      photo.alt = 'Picture for this question';
+      photo.src = roundUrl('/image', 'q=' + current.id);
+      photo.title = 'Tap to make it bigger';
+      photo.addEventListener('click', () => photo.classList.toggle('zoomed'));
+      body.appendChild(photo);
+    }
     ({entry: buildEntry, choice: buildChoice, letters: buildLetters, order: buildOrder, sort: buildSort,
       set_clock: buildSetClock, shade_fraction: buildShadeFraction})[current.qtype]();
   }

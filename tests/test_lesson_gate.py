@@ -2316,7 +2316,7 @@ def test_set_the_clock(parent):
     assert add_question(parent, "math", "Show 4:30 on the clock.", "4:30", qtype="set_clock").status_code == 303
     assert add_question(parent, "math", "Show 4:32", "4:32", qtype="set_clock").status_code == 400  # 5-minute steps
     q = current(parent, "math")["question"]
-    assert q["qtype"] == "set_clock" and set(q) == {"id", "qtype", "prompt", "can_speak", "strict"}
+    assert q["qtype"] == "set_clock" and set(q) == {"id", "qtype", "prompt", "can_speak", "strict", "has_image"}
     assert not post_answer(parent, "math", q["id"], "6:20").json()["correct"]
     assert post_answer(parent, "math", q["id"], "4:30").json()["complete"]
 
@@ -3771,3 +3771,57 @@ def test_time_answers_accept_a_leading_zero():
     assert qlib_mod.check("measurement", "entry", payload, "When does it end?", "03:05", 90)[0]
     assert qlib_mod.check("measurement", "entry", payload, "When does it end?", "3:05", 90)[0]
     assert not qlib_mod.check("measurement", "entry", payload, "When does it end?", "3:50", 90)[0]
+
+
+# ---- a parent's own picture on a question -------------------------------------
+PNG = b"\x89PNG\r\n\x1a\n" + b"\0" * 64
+
+
+def test_a_parent_can_add_their_own_picture_to_a_question(parent):
+    data = {"csrf_token": csrf(parent), "subject": "math", "qtype": "choice", "prompt": "What does arrow 1 show?",
+            "answer": "Evaporation", "wrong_choices": "Rain\nSnow"}
+    r = parent.post("/parent/questions", data=data, files={"image": ("cycle.png", PNG, "image/png")})
+    assert r.status_code == 303
+    with lesson_app.database() as c:
+        row = c.execute("select id, image from questions where prompt=?", (data["prompt"],)).fetchone()
+    assert row["image"] and lesson_app.question_image_path(row["image"]).read_bytes() == PNG
+    page = parent.get("/parent").text
+    assert f'/parent/questions/{row["id"]}/image?f=' in page
+    shown = parent.get(f'/parent/questions/{row["id"]}/image')
+    assert shown.status_code == 200 and shown.content == PNG and shown.headers["content-type"] == "image/png"
+    assert shown.headers["x-content-type-options"] == "nosniff"
+    # replacing removes the old file; removing clears it
+    old = row["image"]
+    gif = b"GIF89a" + b"\0" * 20
+    assert parent.post(f'/parent/questions/{row["id"]}/image', data={"csrf_token": csrf(parent)},
+                       files={"image": ("x.gif", gif, "image/gif")}).status_code == 303
+    assert not lesson_app.question_image_path(old).exists()
+    assert parent.post(f'/parent/questions/{row["id"]}/image/remove', data={"csrf_token": csrf(parent)}).status_code == 303
+    with lesson_app.database() as c:
+        assert c.execute("select image from questions where id=?", (row["id"],)).fetchone()["image"] == ""
+
+
+def test_only_real_pictures_are_accepted(parent):
+    data = {"csrf_token": csrf(parent), "subject": "science", "qtype": "entry", "prompt": "Name it", "answer": "x"}
+    for name, content in (("evil.svg", b"<svg onload='alert(1)'></svg>"), ("a.html", b"<html></html>"),
+                          ("big.png", b"\x89PNG\r\n\x1a\n" + b"\0" * lesson_app.MAX_IMAGE_BYTES)):
+        r = parent.post("/parent/questions", data=data, files={"image": (name, content, "image/png")})
+        assert r.status_code == 400
+    with lesson_app.database() as c:
+        assert not c.execute("select 1 from questions where prompt='Name it'").fetchone()
+    assert lesson_app.image_type(b"RIFF\0\0\0\0WEBPVP8 ") == "image/webp"
+
+
+def test_he_sees_the_picture_with_his_question(parent, client):
+    retire_seed_questions(parent)
+    data = {"csrf_token": csrf(parent), "subject": "math", "qtype": "entry", "prompt": "How many arrows?", "answer": "3"}
+    parent.post("/parent/questions", data=data, files={"image": ("p.png", PNG, "image/png")})
+    q = current(parent, "math")["question"]
+    assert q["has_image"] is True
+    r = parent.get("/round/math/image")
+    assert r.status_code == 200 and r.content == PNG
+    parent.post("/logout", data={"sign_out": "1"})
+    with lesson_app.database() as c:
+        qid = c.execute("select id from questions where prompt='How many arrows?'").fetchone()["id"]
+    assert parent.get(f"/parent/questions/{qid}/image").status_code == 403  # the parent view needs the login
+    parent.post("/parent/questions/1/delete", data={})  # (not logged in: refused)

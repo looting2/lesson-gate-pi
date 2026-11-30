@@ -7,6 +7,16 @@
   <link rel="stylesheet" href="/static/app.css?v={{ v }}">
 </head>
 <body{% if scroll_review %} data-scroll-review="1"{% endif %}>
+{% macro picture_tools(d, csrf) %}
+  <details class="picture-tools"><summary>{{ 'Change picture' if d.image else 'Add a picture' }}</summary>
+    <form action="/parent/questions/{{ d.id }}/image" method="post" enctype="multipart/form-data" class="row">
+      <input type="hidden" name="csrf_token" value="{{ csrf }}">
+      <input type="file" name="image" accept="image/png,image/jpeg,image/gif,image/webp" required>
+      <button class="secondary">{{ 'Replace picture' if d.image else 'Add picture' }}</button>
+    </form>
+    {% if d.image %}<form action="/parent/questions/{{ d.id }}/image/remove" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Remove picture</button></form>{% endif %}
+  </details>
+{% endmacro %}
 {% macro switch(action, on, label, token) %}
 <form action="{{ action }}" method="post" class="inline">
   <input type="hidden" name="csrf_token" value="{{ token }}">
@@ -374,6 +384,7 @@
           {% for d in items %}
             <hr>
             {% if d.has_visual %}<img class="q-thumb" src="/parent/questions/{{ d.id }}/visual.svg?v={{ v }}" alt="Question picture">{% endif %}
+            {% if d.image %}<img class="q-thumb" src="/parent/questions/{{ d.id }}/image?f={{ d.image }}" alt="Question picture">{% endif %}
             <p><span class="badge">{{ d.type_label }}</span>{% if d.standard %} <span class="badge std">{{ d.standard.split(' ')[0] }}</span>{% endif %} {{ d.prompt }}<br>
               <b>Answer:</b> {{ d.answer_text }}{% if d.wrong_text %}<br><b>Wrong choices:</b> {{ d.wrong_text }}{% endif %}
               {% if d.hint %}<br><b>Hint:</b> {{ d.hint }}{% endif %}{% if d.explanation %}<br><b>Explanation:</b> {{ d.explanation }}{% endif %}
@@ -384,6 +395,7 @@
               <form action="/parent/questions/{{ d.id }}/approve" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Approve this one</button></form>
               <form action="/parent/questions/{{ d.id }}/delete" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger">Discard</button></form>
             </div>
+            {{ picture_tools(d, csrf) }}
           {% endfor %}
         </article>
       {% endfor %}
@@ -468,7 +480,7 @@
         </details>
         <details class="add-method" data-subjects="{{ kinds|join(' ') }}">
           <summary>Write one yourself</summary>
-        <form action="/parent/questions" method="post">
+        <form action="/parent/questions" method="post" enctype="multipart/form-data">
           <input type="hidden" name="csrf_token" value="{{ csrf }}">
           <label class="subject-field">Subject
             <select name="subject">{% for k in kinds %}<option value="{{ k }}">{{ k|capitalize }}</option>{% endfor %}</select></label>
@@ -487,8 +499,11 @@
           <label>Items in the first group, one per line <textarea name="items_a" rows="2"></textarea></label>
           <label>Second group name <input name="group_b" maxlength="40" placeholder="Not living"></label>
           <label>Items in the second group, one per line <textarea name="items_b" rows="2"></textarea></label>
+          <label>Your own picture (optional, any subject): a diagram, map or photo, shown above the question.
+            PNG, JPEG, GIF or WebP, up to 5 MB. It stays on the Pi.
+            <input type="file" name="image" accept="image/png,image/jpeg,image/gif,image/webp"></label>
           <fieldset class="picture-fields">
-            <legend>Picture (math and science, optional)</legend>
+            <legend>Drawn picture (math, measurement and science, optional)</legend>
             <label>Picture <select name="picture_type" style="width:auto">
               <option value="">No picture</option>
               {% for t, label in picture_labels.items() %}<option value="{{ t }}">{{ label }}</option>{% endfor %}
@@ -545,6 +560,7 @@
             {% for d in bank if d.subject == k %}
               <div class="bank-item">
                 {% if d.has_visual %}<img class="q-thumb" src="/parent/questions/{{ d.id }}/visual.svg?v={{ v }}" alt="Question picture">{% endif %}
+                {% if d.image %}<img class="q-thumb" src="/parent/questions/{{ d.id }}/image?f={{ d.image }}" alt="Question picture" loading="lazy">{% endif %}
                 <p><span class="badge {{ 'ok' if d.status == 'approved' }}">{{ d.status }}</span> <span class="badge">{{ d.type_label }}</span>{% if d.standard %} <span class="badge std" title="{{ d.standard }}">{{ d.standard.split(' ')[0] }}</span>{% endif %}
                   {{ d.prompt }} <b>→</b> {{ d.answer_text }}{% if d.flag %} <span class="error">{{ d.flag }}</span>{% endif %}</p>
                 <div class="row">
@@ -555,6 +571,7 @@
                   {% endif %}
                   <form action="/parent/questions/{{ d.id }}/delete" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger">Delete</button></form>
                 </div>
+                {{ picture_tools(d, csrf) }}
               </div>
             {% else %}
               <p>No questions yet.</p>

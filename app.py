@@ -156,6 +156,7 @@ def init_schema(c: sqlite3.Connection) -> None:
         """
     )
     add_column(c, "questions", "list_tag", "text")
+    add_column(c, "questions", "image", "text default ''")  # a picture the parent uploaded (data/question-images)
     add_column(c, "games", "pause_key", "text default ''")
     add_column(c, "questions", "passage_id", "integer")
     add_column(c, "questions", "evidence", "text default ''")
@@ -965,7 +966,7 @@ def round_current(kind: str, practice: str = ""):
             return {"state": "empty"}
         q = current_question(c, rnd)
         payload = json.loads(q["payload"])
-        question = {"id": q["id"], "qtype": q["qtype"], "prompt": q["prompt"],
+        question = {"id": q["id"], "qtype": q["qtype"], "prompt": q["prompt"], "has_image": bool(q["image"]),
                     "can_speak": q["qtype"] == "letters" and speech_available(),
                     "strict": kind == "typing" and get_setting(c, "typing_strict") == "1",
                     **qlib.client_view(q["qtype"], payload)}
@@ -2246,12 +2247,115 @@ async def ai_homework(
     return back("questions")
 
 
+# --------------------------------------------------------------------------
+# Pictures a parent uploads for a question (a science diagram, a map, a photo). Kept on the Pi only.
+# --------------------------------------------------------------------------
+IMAGE_TYPES = ((b"\x89PNG\r\n\x1a\n", "image/png"), (b"\xff\xd8\xff", "image/jpeg"), (b"GIF87a", "image/gif"),
+               (b"GIF89a", "image/gif"))
+IMAGE_HEADERS = {"X-Content-Type-Options": "nosniff", "Content-Security-Policy": "default-src 'none'",
+                 "Cache-Control": "no-store"}
+
+
+def image_type(data: bytes) -> str:
+    """The picture's type from its first bytes (PNG, JPEG, GIF or WebP); "" for anything else (SVG included)."""
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return next((kind for magic, kind in IMAGE_TYPES if data.startswith(magic)), "")
+
+
+def read_image_upload(upload) -> bytes:
+    """The uploaded picture's bytes, or b"" when no file was chosen. Raises 400 for anything else."""
+    if upload is None or not getattr(upload, "filename", ""):
+        return b""
+    data = upload.file.read(MAX_IMAGE_BYTES + 1)
+    if not data:
+        return b""
+    if len(data) > MAX_IMAGE_BYTES:
+        raise HTTPException(400, "That picture is too big (5 MB at most)")
+    if not image_type(data):
+        raise HTTPException(400, "Choose a PNG, JPEG, GIF or WebP picture")
+    return data
+
+
+def question_image_path(name: str) -> Path:
+    return data_dir() / "question-images" / name
+
+
+def set_question_image(c, question_id: int, data: bytes) -> None:
+    """Store a picture for the question (b"" removes it) and delete the one it replaces."""
+    row = c.execute("select image from questions where id=?", (question_id,)).fetchone()
+    name = ""
+    if data:
+        name = secrets.token_hex(12) + ".img"
+        path = question_image_path(name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    c.execute("update questions set image=? where id=?", (name, question_id))
+    old = row["image"] if row else ""
+    if old and re.fullmatch(r"[0-9a-f]{24}\.img", old):
+        question_image_path(old).unlink(missing_ok=True)
+
+
+def image_response(name: str) -> Response:
+    path = question_image_path(name) if re.fullmatch(r"[0-9a-f]{24}\.img", name or "") else None
+    if not path or not path.exists():
+        raise HTTPException(404)
+    data = path.read_bytes()
+    return Response(data, media_type=image_type(data) or "application/octet-stream", headers=IMAGE_HEADERS)
+
+
+@app.post("/parent/questions/{question_id}/image", dependencies=[Depends(parent_post)])
+def upload_question_image(question_id: int, image: UploadFile = File(None)):
+    data = read_image_upload(image)
+    if not data:
+        raise HTTPException(400, "Choose a picture first")
+    with database() as c:
+        question_row(c, question_id)
+        set_question_image(c, question_id, data)
+        log(c, "Picture added to a question")
+    return back("questions")
+
+
+@app.post("/parent/questions/{question_id}/image/remove", dependencies=[Depends(parent_post)])
+def remove_question_image(question_id: int):
+    with database() as c:
+        question_row(c, question_id)
+        set_question_image(c, question_id, b"")
+        log(c, "Picture removed from a question")
+    return back("questions")
+
+
+@app.get("/parent/questions/{question_id}/image")
+def parent_question_image(request: Request, question_id: int):
+    if not is_parent(request):
+        raise HTTPException(403)
+    with database() as c:
+        row = question_row(c, question_id)
+    return image_response(row["image"])
+
+
+@app.get("/round/{kind}/image")
+def round_image(kind: str, practice: str = ""):
+    """The current question's uploaded picture (like visual.svg, only ever the question on his screen)."""
+    if kind not in KINDS:
+        raise HTTPException(404)
+    with database() as c:
+        mission = active_mission(c, kind)
+        rnd = get_round(c, mission["id"], kind) if mission and (mission["status"] != "complete" or practice == "1") \
+            else None
+        q = current_question(c, rnd) if rnd else None
+    if not q:
+        raise HTTPException(404)
+    return image_response(q["image"])
+
+
 @app.post("/parent/questions", dependencies=[Depends(parent_post)])
 def add_manual_question(
     subject: str = Form(...), qtype: str = Form("entry"), prompt: str = Form(...), answer: str = Form(""),
     wrong_choices: str = Form(""), items: str = Form(""), hint: str = Form(""), explanation: str = Form(""),
     group_a: str = Form(""), group_b: str = Form(""), items_a: str = Form(""), items_b: str = Form(""),
     picture_type: str = Form(""), picture_text: str = Form(""), parts: str = Form(""), shape: str = Form("bar"),
+    image: UploadFile = File(None),
 ):
     raw = {"qtype": qtype, "prompt": prompt, "answer": answer, "wrong_choices": wrong_choices,
            "items": items, "hint": hint, "explanation": explanation,
@@ -2263,10 +2367,13 @@ def add_manual_question(
         qlib.normalize(subject, raw)
     except ValueError as error:
         raise HTTPException(400, str(error))
+    picture = read_image_upload(image)
     with database() as c:
-        add_question(c, subject, raw, "approved")
+        question_id = add_question(c, subject, raw, "approved")
+        if picture:
+            set_question_image(c, question_id, picture)
         reopen_mission(c, subject)
-        log(c, f"{subject} question added")
+        log(c, f"{subject} question added" + (" with a picture" if picture else ""))
     return back("questions")
 
 
@@ -2302,6 +2409,7 @@ def retire_question(question_id: int):
 def delete_question(question_id: int):
     with database() as c:
         question_row(c, question_id)
+        set_question_image(c, question_id, b"")
         c.execute("delete from questions where id=?", (question_id,))
         log(c, "Question deleted")
     return back("questions")
