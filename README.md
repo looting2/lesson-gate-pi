@@ -183,6 +183,8 @@ The launcher waits for the web app, allows only one instance, and reopens Chromi
 ```
 `update.sh` requires a clean tracked tree on `main`, backs up the database (newest 20 kept), fast-forwards from GitHub, updates dependencies, migrates the schema, restarts the service and verifies it responds. `.env`, `data/` and the Chromium profile are untouched.
 
+**From the dashboard (no SSH):** Parent > Settings > **Updates** shows the version running and, checked every hour (or with **Check for updates**), what's new on GitHub. **Update now** does the same as `./update.sh`, then restarts Lesson Gate and checks it answers; if the update fails or the new version doesn't start, it goes back to the version you had and says so. The card shows the result and the update's log, and says when an update also needs **Restart the Pi** (it changed the kiosk) or `./install_pi.sh` over SSH (it changed the Pi's setup). One-time setup, on the Pi: `./update.sh`, then `sudo ./scripts/install_updater.sh` (new installs get it from `install_pi.sh`). How it works: the button only writes the word `update` (or `reboot`) to `data/update-request`; a systemd path unit (`lesson-gate-update.path`) starts `scripts/run_update.py` as your user in its own service, so restarting Lesson Gate can't cut it off. A sudoers rule lets your user run only `systemctl restart lesson-gate` and `systemctl reboot` without a password.
+
 ## Development
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt

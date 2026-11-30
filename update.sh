@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Safe update from GitHub. Leaves .env, the database, data/ and the Chromium
 # profile ($HOME/.config/lesson-gate-chromium) untouched.
+#   ./update.sh                 update, restart Lesson Gate and check it answers
+#   ./update.sh --no-restart    update only (the dashboard's Update button: scripts/run_update.py restarts it)
+#   ./update.sh --stop-guard    only restart the screen-time guard
 set -euo pipefail
 
 # The screen-time guard runs in the desktop session (scripts/kiosk.sh runs "python3 <path>/reward_guard.py");
@@ -22,6 +25,7 @@ main() {
   APP_DIR="$(cd "$(dirname "$0")" && pwd)"
   BRANCH="${LESSON_GATE_BRANCH:-main}"
   cd "$APP_DIR"
+  if [ "${1:-}" = "--stop-guard" ]; then stop_guard; return 0; fi
 
   [ -d .git ] || { echo "This folder is not a Git clone. Clone the GitHub repository first."; exit 1; }
   if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
@@ -46,6 +50,7 @@ main() {
     ./scripts/install_piper.sh || echo "Natural voice not installed; the robot voice is used. Try ./scripts/install_piper.sh later."
   fi
 
+  if [ "${1:-}" = "--no-restart" ]; then echo "Updated; Lesson Gate restarts next."; return 0; fi
   sudo systemctl restart lesson-gate
   stop_guard
   for _ in $(seq 1 15); do

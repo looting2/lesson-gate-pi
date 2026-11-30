@@ -795,6 +795,39 @@
           </div>
         {% endif %}
       </article>
+      <article class="card" id="updates"{% if updates.busy %} data-update-busy="1"{% endif %}>
+        <h2>Updates</h2>
+        {% set u = updates %}
+        <p>Running: {% if u.version %}<b>{{ u.version.subject }}</b> <small>({{ u.version.sha }}, {{ u.version.date }})</small>{% else %}unknown version{% endif %}</p>
+        {% if u.busy %}
+          <p><span class="badge">{{ 'Starting the update...' if u.waiting else 'Updating now...' }}</span> His screen may blink for a moment. This page refreshes by itself when it's done.</p>
+        {% elif u.last.state == 'done' %}
+          <p><span class="badge ok">Updated {{ u.last.when }}</span>{% if u.last.old != u.last.new %} from {{ u.last.old }} to {{ u.last.new }}{% else %} (it was already up to date){% endif %}.</p>
+          {% if u.last.reboot %}<p class="error">This update changed the kiosk. Restart the Pi to finish (button below).</p>{% endif %}
+          {% if u.last.setup %}<p class="error">This update changed the Pi's setup files. Run <code>./install_pi.sh</code> once over SSH to apply them.</p>{% endif %}
+        {% elif u.last.state == 'failed' %}
+          <p><span class="badge warn">The update on {{ u.last.when }} didn't work</span> {{ u.last.message }}</p>
+        {% elif u.last.state == 'rebooting' %}
+          <p><small>The Pi was restarted {{ u.last.when }}.</small></p>
+        {% endif %}
+        {% if u.check.error %}<p class="error">Couldn't check GitHub{% if u.check.when %} at {{ u.check.when }}{% endif %}: {{ u.check.error }}</p>
+        {% elif u.check.new %}
+          <p><b>{{ u.check.new|length }} new change{{ '' if u.check.new|length == 1 else 's' }} on GitHub</b>{% if u.check.when %} <small>(checked {{ u.check.when }})</small>{% endif %}:</p>
+          <ul>{% for n in u.check.new[:8] %}<li>{{ n.subject }}</li>{% endfor %}{% if u.check.new|length > 8 %}<li>and {{ u.check.new|length - 8 }} more</li>{% endif %}</ul>
+        {% elif u.check.at %}<p><small>Up to date with GitHub ({{ u.branch }}), checked {{ u.check.when }}.</small></p>{% endif %}
+        {% if not u.installed %}
+          <p class="hintline">One-time setup for the Update and Restart buttons. On the Pi, run <code>./update.sh</code> as usual this once, then <code>sudo ./scripts/install_updater.sh</code>. After that, updates happen from here.</p>
+        {% endif %}
+        <div class="row">
+          <form action="/parent/update/check" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Check for updates</button></form>
+          {% if u.installed %}
+          <form action="/parent/update/start" method="post" onsubmit="return confirm('Update Lesson Gate from GitHub now? His screen may blink for a moment.')"><input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="action" value="update"><button {{ 'disabled' if u.busy }}>Update now</button></form>
+          <form action="/parent/update/start" method="post" onsubmit="return confirm('Restart the Pi? It is back in about a minute.')"><input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="action" value="reboot"><button class="secondary" {{ 'disabled' if u.busy }}>Restart the Pi</button></form>
+          {% endif %}
+          {% if u.last.state %}<a class="button secondary" href="/parent/update/log" target="_blank" rel="noopener">View the update log</a>{% endif %}
+        </div>
+        <p class="hintline">Update now does what <code>./update.sh</code> does: backs up the database, takes the latest version from GitHub ({{ u.branch }}), installs what it needs, and restarts Lesson Gate. If the new version doesn't start, it goes back to the one you had.</p>
+      </article>
       <article class="card">
         <h2>Weekend time bank</h2>
         <p>Reward minutes he doesn't use on a school day (Monday to Friday) are saved for the weekend: Saturday gets everything saved that week, and Sunday gets whatever Saturday didn't use. Only days his rewards were open count (not grounded days, or days his missions weren't finished). The bank starts again every Monday. Needs a daily reward limit.</p>

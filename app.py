@@ -2362,6 +2362,7 @@ def parent(request: Request):
             },
             "screen": screen_time_summary(c),
             "screen_sleep": screen_sleep_minutes(c),
+            "updates": update_status(c),
             "nintendo": {**switch_settings(c), "token": ""},  # never into the page
             "routines": [routine_status(c, name) for name in ROUTINES],
             "progress": progress_summary(c),
@@ -2750,6 +2751,164 @@ def switch_disconnect():
             set_setting(c, key, "")
         log(c, "Nintendo account disconnected")
     return back("settings")
+
+
+# --------------------------------------------------------------------------
+# Updates from the dashboard: the Update button writes a one-word request; scripts/run_update.py (started by
+# the lesson-gate-update systemd path unit, installed once with scripts/install_updater.sh) does the work in
+# its own service, so restarting Lesson Gate can't cut it off, and goes back to the old version if needed.
+# --------------------------------------------------------------------------
+UPDATE_CHECK_EVERY = 3600
+UPDATER_UNIT = Path("/etc/systemd/system/lesson-gate-update.path")
+UPDATE_RUN_LIMIT = 45 * 60  # a "running" status older than this is treated as finished (the job was stopped)
+
+
+def update_dir() -> Path:
+    """Where the updater's request, status and log live (always the app's own data folder: the path unit
+    watches a fixed place)."""
+    return Path(os.getenv("LESSON_GATE_UPDATE_DIR") or ROOT / "data")
+
+
+def update_branch() -> str:
+    return os.getenv("LESSON_GATE_BRANCH", "main")
+
+
+def updater_installed() -> bool:
+    return UPDATER_UNIT.exists()
+
+
+def git_output(*args: str, timeout: float = 30) -> str:
+    """Run git in the app folder. Raises RuntimeError with git's own words when it fails."""
+    try:
+        done = subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(str(error)) from error
+    if done.returncode != 0:
+        raise RuntimeError((done.stderr or done.stdout).strip()[:300] or f"git {args[0]} failed")
+    return done.stdout.strip()
+
+
+_version = {}
+
+
+def current_version() -> dict:
+    """The commit Lesson Gate is running. It only changes with a restart (every update restarts it), so it is
+    looked up once."""
+    if not _version:
+        try:
+            sha, when, subject = git_output("log", "-1", "--format=%h%x09%cs%x09%s").split("\t", 2)
+            _version.update(sha=sha, date=when, subject=subject)
+        except Exception:  # noqa: BLE001 - not a Git clone, or git missing: the card says "unknown version"
+            return {}
+    return dict(_version)
+
+
+def check_for_updates() -> dict:
+    """Ask GitHub what's new on the branch. Saves and returns {'new': [{'sha','subject'}], 'error', 'at'}."""
+    branch = update_branch()
+    try:
+        git_output("fetch", "--quiet", "origin", branch, timeout=60)
+        lines = git_output("log", "--format=%h%x09%s", "-30", f"HEAD..origin/{branch}").splitlines()
+        result = {"new": [dict(zip(("sha", "subject"), line.split("\t", 1))) for line in lines if "\t" in line],
+                  "error": ""}
+    except RuntimeError as error:
+        result = {"new": [], "error": str(error)}
+    result["at"] = now_ts()
+    with database() as c:
+        set_setting(c, "update_check", json.dumps(result))
+    return result
+
+
+def update_check_loop() -> None:
+    while True:
+        try:
+            check_for_updates()
+        except Exception:  # noqa: BLE001 - try again later
+            pass
+        time.sleep(UPDATE_CHECK_EVERY)
+
+
+@app.on_event("startup")
+def start_update_checks() -> None:
+    threading.Thread(target=update_check_loop, daemon=True, name="update-check").start()
+
+
+def update_status(c=None) -> dict:
+    """What the dashboard shows: version, what's new, the last update's result, and whether one is under way."""
+    if c is None:
+        with database() as own:
+            return update_status(own)
+    try:
+        last = json.loads((update_dir() / "update-status.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        last = {}
+    if not isinstance(last, dict):
+        last = {}
+    waiting = (update_dir() / "update-request").exists()
+    busy = waiting or (last.get("state") == "running" and now_ts() - float(last.get("at") or 0) < UPDATE_RUN_LIMIT)
+    if last.get("at"):
+        last["when"] = datetime.fromtimestamp(float(last["at"])).strftime("%a %b %d, %H:%M")
+    try:
+        check = json.loads(get_setting(c, "update_check") or "{}")
+    except ValueError:
+        check = {}
+    if check.get("at"):
+        check["when"] = datetime.fromtimestamp(float(check["at"])).strftime("%H:%M")
+    return {"installed": updater_installed(), "version": current_version(), "check": check, "last": last,
+            "busy": busy, "waiting": waiting, "branch": update_branch()}
+
+
+def request_update(action: str) -> None:
+    folder = update_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    tmp = folder / "update-request.tmp"
+    tmp.write_text(action, encoding="utf-8")
+    tmp.replace(folder / "update-request")  # whole, so the updater never reads half a word
+
+
+@app.post("/parent/update/check", dependencies=[Depends(parent_post)])
+def update_check_now(request: Request):
+    result = check_for_updates()
+    request.session["flash"] = (f"Couldn't reach GitHub: {result['error']}" if result["error"] else
+                                f"{len(result['new'])} new change{'' if len(result['new']) == 1 else 's'} on GitHub."
+                                if result["new"] else "You're up to date.")
+    return back("settings")
+
+
+@app.post("/parent/update/start", dependencies=[Depends(parent_post)])
+def update_start(request: Request, action: str = Form("update")):
+    if action not in ("update", "reboot"):
+        raise HTTPException(400)
+    if not updater_installed():
+        raise HTTPException(409, "Run the one-time setup on the Pi first: sudo ./scripts/install_updater.sh")
+    if update_status()["busy"]:
+        raise HTTPException(409, "An update is already under way")
+    request_update(action)
+    with database() as c:
+        log(c, "Parent started an update from GitHub" if action == "update" else "Parent restarted the Pi")
+    request.session["flash"] = ("Updating. His screen may blink for a moment; this page shows the result."
+                                if action == "update" else "Restarting the Pi. It's back in about a minute.")
+    return back("settings")
+
+
+@app.get("/parent/update/status")
+def update_status_json(request: Request):
+    if not is_parent(request):
+        raise HTTPException(403)
+    s = update_status()
+    return {"busy": s["busy"], "state": s["last"].get("state", ""), "at": s["last"].get("at")}
+
+
+@app.get("/parent/update/log", response_class=Response)
+def update_log(request: Request):
+    if not is_parent(request):
+        raise HTTPException(403)
+    try:
+        text = (update_dir() / "update.log").read_text(encoding="utf-8", errors="replace")[-200_000:]
+    except OSError:
+        text = "No update has run yet."
+    return Response(text or "The log is empty.", media_type="text/plain; charset=utf-8",
+                    headers={"Cache-Control": "no-store"})
 
 
 @app.post("/parent/screen-sleep", dependencies=[Depends(parent_post)])

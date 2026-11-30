@@ -4707,3 +4707,183 @@ def test_weekend_time_bank(parent, monkeypatch):
     day["d"] = "2030-01-12"
     with lesson_app.database() as c:
         assert lesson_app.budget_seconds(c) == 45 * 60  # off: no bank
+
+
+# ---- Updates from the dashboard -----------------------------------------------------------------
+@pytest.fixture
+def updates(monkeypatch, tmp_path):
+    folder = tmp_path / "updates"
+    monkeypatch.setenv("LESSON_GATE_UPDATE_DIR", str(folder))
+    state = {"installed": True, "git": []}
+    monkeypatch.setattr(lesson_app, "updater_installed", lambda: state["installed"])
+
+    def git(*args, timeout=30):
+        state["git"].append(args)
+        if args[0] == "log" and args[1] == "-1":
+            return "abc1234\t2026-11-30\tNight mode"
+        if args[0] == "fetch" and state.get("offline"):
+            raise RuntimeError("Could not resolve host: github.com")
+        if args[0] == "log":
+            return "def5678\tWord of the day\n0123abc\tTimes Tables"
+        return ""
+
+    monkeypatch.setattr(lesson_app, "git_output", git)
+    monkeypatch.setattr(lesson_app, "_version", {})
+    state["folder"] = folder
+    return state
+
+
+def test_update_card_and_check(parent, updates):
+    page = parent.get("/parent").text
+    assert "<h2>Updates</h2>" in page and "Night mode" in page and "abc1234" in page
+    parent.post("/parent/update/check", data={"csrf_token": csrf(parent)})
+    page = parent.get("/parent").text
+    assert "2 new changes on GitHub" in page and "Word of the day" in page and "Times Tables" in page
+    updates["offline"] = True
+    parent.post("/parent/update/check", data={"csrf_token": csrf(parent)})
+    assert "Couldn&#39;t check GitHub" in parent.get("/parent").text or "check GitHub" in parent.get("/parent").text
+
+
+def test_update_button_writes_a_request_once(parent, updates):
+    r = parent.post("/parent/update/start", data={"csrf_token": csrf(parent), "action": "update"})
+    assert r.status_code == 303
+    assert (updates["folder"] / "update-request").read_text() == "update"
+    assert parent.get("/parent/update/status").json()["busy"] is True
+    assert 'data-update-busy="1"' in parent.get("/parent").text
+    again = parent.post("/parent/update/start", data={"csrf_token": csrf(parent), "action": "reboot"})
+    assert again.status_code == 409  # one at a time
+    assert parent.post("/parent/update/start", data={"csrf_token": csrf(parent), "action": "rm -rf"}).status_code == 400
+    (updates["folder"] / "update-request").unlink()
+    parent.post("/parent/update/start", data={"csrf_token": csrf(parent), "action": "reboot"})
+    assert (updates["folder"] / "update-request").read_text() == "reboot"
+
+
+def test_update_needs_the_one_time_setup_and_a_parent(client, parent, updates):
+    updates["installed"] = False
+    page = parent.get("/parent").text
+    assert "sudo ./scripts/install_updater.sh" in page and "Update now</button>" not in page
+    assert parent.post("/parent/update/start", data={"csrf_token": csrf(parent)}).status_code == 409
+    parent.post("/logout", data={"csrf_token": csrf(parent)})
+    from fastapi.testclient import TestClient
+    stranger = TestClient(lesson_app.app, follow_redirects=False)
+    assert stranger.get("/parent/update/status").status_code == 403
+    assert stranger.get("/parent/update/log").status_code == 403
+    assert stranger.post("/parent/update/start", data={"action": "update"}).status_code in (303, 401, 403)
+    assert not (updates["folder"] / "update-request").exists()
+
+
+def test_update_results_on_the_card(parent, updates):
+    import json as _json
+    updates["folder"].mkdir()
+    status = updates["folder"] / "update-status.json"
+    status.write_text(_json.dumps({"state": "done", "old": "abc1234", "new": "def5678", "reboot": True,
+                                   "setup": False, "at": lesson_app.now_ts()}))
+    page = parent.get("/parent").text
+    assert "from abc1234 to def5678" in page and "Restart the Pi to finish" in page
+    status.write_text(_json.dumps({"state": "failed", "message": "The new version didn't start, so we went back "
+                                   "to the old one.", "at": lesson_app.now_ts()}))
+    assert "went back to the old one" in parent.get("/parent").text
+    (updates["folder"] / "update.log").write_text("2026-11-30 07:42:00 Updated to def5678\n")
+    assert "Updated to def5678" in parent.get("/parent/update/log").text
+
+
+def load_updater(tmp_path, monkeypatch, clone):
+    import importlib.util
+    monkeypatch.setenv("LESSON_GATE_UPDATE_DIR", str(tmp_path / "updater-data"))
+    spec = importlib.util.spec_from_file_location("run_update_test", lesson_app.ROOT / "scripts" / "run_update.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.ROOT = clone
+    module.START_WAIT = 1
+    calls = []
+    monkeypatch.setattr(module, "systemctl", lambda *args: calls.append(args) or 0)
+    return module, calls
+
+
+def make_repo(tmp_path):
+    """An 'origin' and a clone of it, with an update.sh that only fast-forwards (like the real one)."""
+    import subprocess as sp
+    origin, clone = tmp_path / "origin.git", tmp_path / "clone"
+    work = tmp_path / "work"
+    run = lambda *a, cwd=work: sp.run(a, cwd=cwd, check=True, capture_output=True)  # noqa: E731
+    sp.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
+    sp.run(["git", "init", "-q", "-b", "main", str(work)], check=True)
+    run("git", "config", "user.email", "t@example.invalid")
+    run("git", "config", "user.name", "Test")
+    (work / "update.sh").write_text('#!/bin/sh\nset -e\n[ "$1" = "--stop-guard" ] && exit 0\n'
+                                    'git fetch -q origin main\ngit merge -q --ff-only origin/main\n'
+                                    '[ -f fail-update ] && exit 1\nexit 0\n')
+    (work / "update.sh").chmod(0o755)
+    (work / "app.txt").write_text("v1\n")
+    run("git", "add", ".")
+    run("git", "commit", "-q", "-m", "v1")
+    run("git", "remote", "add", "origin", str(origin))
+    run("git", "push", "-q", "origin", "main")
+    sp.run(["git", "clone", "-q", str(origin), str(clone)], check=True, capture_output=True)
+
+    def publish(message, files):
+        for name, text in files.items():
+            (work / name).parent.mkdir(parents=True, exist_ok=True)
+            (work / name).write_text(text)
+        run("git", "add", ".")
+        run("git", "commit", "-q", "-m", message)
+        run("git", "push", "-q", "origin", "main")
+    return clone, publish
+
+
+def head(clone):
+    import subprocess as sp
+    return sp.run(["git", "rev-parse", "--short=7", "HEAD"], cwd=clone, capture_output=True, text=True).stdout.strip()
+
+
+def test_the_updater_updates_and_restarts(tmp_path, monkeypatch):
+    clone, publish = make_repo(tmp_path)
+    updater, calls = load_updater(tmp_path, monkeypatch, clone)
+    monkeypatch.setattr(updater, "answering", lambda: True)
+    old = head(clone)
+    publish("v2", {"app.txt": "v2\n", "scripts/kiosk.sh": "# changed\n"})
+    updater.REQUEST.parent.mkdir(parents=True)
+    updater.REQUEST.write_text("update")
+    updater.main()
+    status = json.loads(updater.STATUS.read_text())
+    assert status["state"] == "done" and status["old"] == old and status["new"] == head(clone) != old
+    assert status["reboot"] is True and status["setup"] is False  # kiosk.sh changed: restart the Pi
+    assert (clone / "app.txt").read_text() == "v2\n"
+    assert calls == [("restart", "lesson-gate")]
+    assert not updater.REQUEST.exists() and "Updated to" in updater.LOG.read_text()
+
+
+def test_the_updater_goes_back_when_the_new_version_fails(tmp_path, monkeypatch):
+    clone, publish = make_repo(tmp_path)
+    updater, calls = load_updater(tmp_path, monkeypatch, clone)
+    answers = iter([False, True])  # the new version doesn't answer; the old one does
+    monkeypatch.setattr(updater, "answering", lambda: next(answers))
+    old = head(clone)
+    publish("broken", {"app.txt": "broken\n"})
+    updater.REQUEST.parent.mkdir(parents=True)
+    updater.REQUEST.write_text("update")
+    updater.main()
+    status = json.loads(updater.STATUS.read_text())
+    assert status["state"] == "failed" and status["running"] is True and "went back" in status["message"]
+    assert head(clone) == old and (clone / "app.txt").read_text() == "v1\n"
+    assert calls == [("restart", "lesson-gate"), ("restart", "lesson-gate")]
+
+
+def test_the_updater_reports_a_failed_update_and_reboots_on_request(tmp_path, monkeypatch):
+    clone, publish = make_repo(tmp_path)
+    updater, calls = load_updater(tmp_path, monkeypatch, clone)
+    monkeypatch.setattr(updater, "answering", lambda: True)
+    (clone / "fail-update").write_text("")  # update.sh fails after fetching (e.g. a package didn't install)
+    old = head(clone)
+    publish("v2", {"app.txt": "v2\n"})
+    updater.REQUEST.parent.mkdir(parents=True)
+    updater.REQUEST.write_text("update")
+    updater.main()
+    status = json.loads(updater.STATUS.read_text())
+    assert status["state"] == "failed" and status["running"] is True and head(clone) == old
+    updater.REQUEST.write_text("please run something else")
+    updater.main()
+    assert "Unknown request ignored" in updater.LOG.read_text()
+    updater.REQUEST.write_text("reboot")
+    updater.main()
+    assert calls[-1] == ("reboot",) and json.loads(updater.STATUS.read_text())["state"] == "rebooting"

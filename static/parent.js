@@ -250,3 +250,20 @@
     }
   }
 })();
+
+// Updates card: while an update runs, check every few seconds and reload when it's done. Lesson Gate restarts
+// in the middle, so failed checks are expected for a moment.
+(() => {
+  const card = document.querySelector('[data-update-busy]');
+  if (!card) return;
+  let wasBusy = true;
+  setInterval(async () => {
+    try {
+      const reply = await fetch('/parent/update/status', {cache: 'no-store'});
+      if (!reply.ok) return;
+      const data = await reply.json();
+      if (wasBusy && !data.busy) window.location.reload();
+      wasBusy = data.busy;
+    } catch (e) { /* Lesson Gate is restarting */ }
+  }, 4000);
+})();

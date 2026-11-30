@@ -1,0 +1,9 @@
+[Unit]
+Description=Lesson Gate: watch for the dashboard's Update button
+
+[Path]
+PathExists=@DIR@/data/update-request
+Unit=lesson-gate-update.service
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,11 @@
+[Unit]
+Description=Lesson Gate: update from GitHub (started by the dashboard's Update button)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=@USER@
+WorkingDirectory=@DIR@
+ExecStart=/usr/bin/python3 @DIR@/scripts/run_update.py
+TimeoutStartSec=45min
