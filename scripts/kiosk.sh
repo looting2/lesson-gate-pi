@@ -28,7 +28,7 @@ while true; do
   # Maintenance mode (a parent is using the desktop) or a game is streaming in Steam Link:
   # keep the kiosk browser closed and check again shortly. It returns when that ends.
   if curl -fs "${URL%/}/kiosk/mode" | grep -q -e '"maintenance"' -e '"game"'; then
-    sleep 5
+    sleep 2
     continue
   fi
 

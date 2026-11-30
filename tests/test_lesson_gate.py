@@ -1628,7 +1628,7 @@ def test_heartbeat_tells_guard_the_steam_link_process(client, monkeypatch):
 
 def test_gaming_pc_routes_require_parent(client):
     for path in ("/parent/gaming-pc", "/parent/gaming-pc/toggle", "/parent/gaming-pc/test",
-                 "/parent/gaming-pc/new-token"):
+                 "/parent/gaming-pc/new-token", "/parent/gaming-pc/exit-return/toggle"):
         assert client.post(path, data={}).status_code == 403
 
 
@@ -1828,16 +1828,26 @@ def test_press_start_playing_uses_wtype_on_the_desktop(monkeypatch, tmp_path):
     assert lesson_app.press_start_playing(0) is False and len(calls) == 1
 
 
-def test_guard_matches_steam_link_by_command_line():
+def load_guard(name, tmp_path):
+    """A fresh copy of scripts/reward_guard.py whose log and process-group file live in tmp_path."""
     import importlib.util as iu
-    spec = iu.spec_from_file_location("guard", "scripts/reward_guard.py")
+    spec = iu.spec_from_file_location(name, "scripts/reward_guard.py")
     guard = iu.module_from_spec(spec)
     spec.loader.exec_module(guard)
+    guard.STEAMLINK_LOG = tmp_path / "steamlink.log"
+    guard.GROUP_FILE = tmp_path / "steamlink.pgid"
+    guard.STEAMLINK_COMMAND, guard.STEAMLINK = ["steamlink"], "steamlink"  # not this checkout's .env
+    guard.URL = "http://127.0.0.1:9"  # never a Lesson Gate running on this computer
+    return guard
+
+
+def test_guard_falls_back_to_the_command_line_without_proc(tmp_path):
+    guard = load_guard("guard", tmp_path)
+    guard.PROC = False
     seen = []
     guard.subprocess = NS(run=lambda cmd, **k: seen.append(cmd) or NS(returncode=0), DEVNULL=None)
-    assert guard.running("steamlink") and seen[-1] == ["pgrep", "-f", "-i", "--", "steamlink"]
+    assert guard.steamlink_running() and seen[-1] == ["pgrep", "-f", "-i", "--", "steamlink"]
     guard.say = lambda text: None
-    guard.STEAMLINK = "steamlink"
     guard.stop({"service": "games", "delay": 0})
     assert seen[-1] == ["pkill", "-f", "-i", "--", "steamlink"]
 
@@ -2374,19 +2384,1138 @@ def test_steam_link_log_for_parents(parent, client, data_dir):
 
 
 def test_guard_launches_steam_link_with_a_log(tmp_path, monkeypatch):
-    import importlib.util as iu
-    spec = iu.spec_from_file_location("guard2", "scripts/reward_guard.py")
-    guard = iu.module_from_spec(spec)
-    spec.loader.exec_module(guard)
+    guard = load_guard("guard2", tmp_path)
     started, pressed = [], []
-    monkeypatch.setattr(guard, "STEAMLINK_LOG", tmp_path / "steamlink.log")
-    monkeypatch.setattr(guard, "running", lambda name: bool(started))
-    monkeypatch.setattr(guard.subprocess, "Popen", lambda cmd, **k: started.append((cmd, k["stdout"].name)))
-    monkeypatch.setattr(guard.subprocess, "run", lambda cmd, **k: pressed.append(cmd))
-    monkeypatch.setattr(guard.shutil, "which", lambda name: "/usr/bin/" + name)
-    monkeypatch.setattr(guard.threading, "Thread", lambda target, args, daemon: NS(start=lambda: target(0)))
-    guard.launch_steamlink({"launch": True, "autostart": True, "delay": 0})
-    assert started[0][0] == guard.STEAMLINK_COMMAND and started[0][1].endswith("steamlink.log")
-    assert pressed == [["wtype", "-k", "Return"]]
+    monkeypatch.setattr(guard, "processes", lambda: [])  # never look at this computer's real programs
+    monkeypatch.setattr(guard, "steamlink_running", lambda procs=None: bool(started))
+    guard.subprocess = NS(STDOUT=-2, Popen=lambda cmd, **k: started.append(
+        (cmd, k["stdout"].name, k["start_new_session"])) or NS(pid=4321, poll=lambda: None))
+    monkeypatch.setattr(guard, "press_start_playing",
+                        lambda delay, sizes=None, launch=None: pressed.append((delay, launch)))
+    guard.threading = NS(Thread=lambda target, args, daemon: NS(start=lambda: target(*args)))
+    guard.launch_steamlink({"launch": True, "autostart": True, "delay": 6})
+    assert started == [(guard.STEAMLINK_COMMAND, str(tmp_path / "steamlink.log"), True)]
+    assert pressed == [(6.0, 1)]  # the press belongs to this start of Steam Link
+    assert (tmp_path / "steamlink.pgid").read_text() == "4321"  # a restarted guard can still close it
     guard.launch_steamlink({"launch": True})  # already running: not started twice
     assert len(started) == 1
+    assert "Steam Link is already open" in (tmp_path / "steamlink.log").read_text()
+
+
+# ---- back to Lesson Gate when the game ends on the PC ---------------------------
+import os  # noqa: E402
+import shutil  # noqa: E402
+import signal  # noqa: E402
+import time  # noqa: E402
+
+
+def pc_status(running=False, updating=False, sure=True, other=False, launch="", stream=None, started=False,
+              steam=None):
+    return {"running": running, "updating": updating, "sure_not_started": sure, "other_game": other,
+            "launch": launch, "stream": stream, "started": started, "steam_running": steam}
+
+
+def start_a_game(parent, clock):
+    add_game(parent)
+    complete_all(parent)
+    beat(parent, clock)  # the guard is running
+    assert parent.post("/play/1").status_code == 200
+
+
+def game_check(client):
+    return client.get("/kiosk/game-check").json()
+
+
+def test_play_remembers_the_game_and_waits_for_steam_link(parent, clock, monkeypatch):
+    monkeypatch.setenv("ALLOW_STEAM_LAUNCH", "true")
+    sent = []
+    monkeypatch.setattr(lesson_app, "call_gaming_pc", lambda path, body, timeout: sent.append((path, body)) or {})
+    start_a_game(parent, clock)
+    assert sent == [("/launch", {"app_id": "440", "after_stream": True})]  # the helper starts it after the stream
+    with lesson_app.database() as c:
+        session = lesson_app.open_session(c)
+    assert session["app_id"] == "440" and session["game_asked"] == clock.t
+
+
+def test_steam_link_closes_when_the_game_ends(parent, clock, steam, monkeypatch):
+    status = pc_status(running=True, launch="started the game")
+    monkeypatch.setattr(lesson_app, "game_status_on_pc", lambda app_id: status)
+    start_a_game(parent, clock)
+    reply = game_check(parent)
+    assert reply["action"] == "none" and reply["note"] == "the game is running (started the game)"
+    status["running"] = False
+    for _ in range(2):
+        clock.t += 5
+        assert game_check(parent)["game"] == "closing"  # it must stay closed for 10 seconds, 3 checks in a row
+    clock.t += 5
+    reply = game_check(parent)
+    assert reply["action"] == "close" and reply["service"] == "games" and reply["say"] == ""
+    assert parent.get("/kiosk/mode").json()["mode"] == "kiosk"  # kiosk.sh reopens the reward chooser
+    assert game_check(parent) == {"action": "none"}
+    assert "Game closed on the PC" in parent.get("/parent").text
+
+
+def test_a_short_gap_does_not_close_the_game(parent, clock, steam, monkeypatch):
+    status = pc_status(running=True)
+    monkeypatch.setattr(lesson_app, "game_status_on_pc", lambda app_id: status)
+    start_a_game(parent, clock)
+    game_check(parent)
+    for running, expected in ((False, "closing"), (True, "running"), (False, "closing"), (False, "closing")):
+        status["running"] = running
+        clock.t += 4
+        assert game_check(parent)["game"] == expected
+    clock.t += 6  # 10 seconds and 3 checks since it last went missing
+    assert game_check(parent)["action"] == "close"
+
+
+def test_only_checks_in_a_row_close_the_game(parent, clock, steam, monkeypatch):
+    replies = [pc_status(running=True), pc_status(), None, pc_status(), pc_status(), pc_status()]
+    monkeypatch.setattr(lesson_app, "game_status_on_pc", lambda app_id: replies.pop(0))
+    start_a_game(parent, clock)
+    games = []
+    for _ in range(6):
+        clock.t += 5
+        games.append(game_check(parent)["game"])
+    assert games == ["running", "closing", "unknown", "closing", "closing", "closed"]  # the unknown reply restarts
+
+
+def test_a_game_that_never_starts_returns_to_lesson_gate(parent, clock, steam, monkeypatch):
+    status = pc_status(launch="started the game")
+    monkeypatch.setattr(lesson_app, "game_status_on_pc", lambda app_id: status)
+    start_a_game(parent, clock)
+    clock.t += 200
+    assert game_check(parent)["game"] == "starting"
+    status["updating"] = True
+    clock.t += 100
+    assert game_check(parent)["game"] == "updating"  # Steam is updating it: the wait starts again
+    status["updating"] = False
+    clock.t += 200
+    assert game_check(parent)["game"] == "starting"
+    clock.t += lesson_app.GAME_START_TIMEOUT - 200
+    reply = game_check(parent)
+    assert reply["action"] == "close" and reply["say"].startswith("The game didn't start")
+    assert parent.get("/kiosk/mode").json()["mode"] == "kiosk"
+    assert "the PC said: started the game" in parent.get("/parent").text
+
+
+def test_a_long_update_does_not_keep_him_waiting(parent, clock, steam, monkeypatch):
+    monkeypatch.setattr(lesson_app, "game_status_on_pc", lambda app_id: pc_status(updating=True))
+    start_a_game(parent, clock)
+    clock.t += lesson_app.GAME_UPDATE_LIMIT - 60
+    assert game_check(parent)["game"] == "updating"
+    clock.t += 60
+    reply = game_check(parent)
+    assert reply["action"] == "close" and reply["say"].startswith("The game is still updating")
+
+
+def test_another_open_game_is_explained(parent, clock, steam, monkeypatch):
+    monkeypatch.setattr(lesson_app, "game_status_on_pc", lambda app_id: pc_status(other=True))
+    start_a_game(parent, clock)
+    clock.t += lesson_app.GAME_START_TIMEOUT
+    assert game_check(parent)["say"].startswith("Another game is still open on the gaming PC")
+
+
+def test_an_unsure_or_silent_helper_never_closes_the_game(parent, clock, steam, monkeypatch):
+    monkeypatch.setattr(lesson_app, "game_status_on_pc", lambda app_id: pc_status(sure=False))
+    start_a_game(parent, clock)
+    clock.t += 3600
+    assert game_check(parent) == {"action": "none", "game": "starting", "note": "waiting for the game to start",
+                                  "stream": None}
+    monkeypatch.setattr(lesson_app, "game_status_on_pc", lambda app_id: None)
+    assert game_check(parent)["game"] == "unknown"
+    assert parent.get("/kiosk/mode").json()["mode"] == "game"
+
+
+def test_game_exit_return_can_be_switched_off(parent, clock, steam, monkeypatch):
+    asked = []
+    monkeypatch.setattr(lesson_app, "game_status_on_pc", lambda app_id: asked.append(app_id) or pc_status())
+    start_a_game(parent, clock)
+    toggle(parent, "/parent/gaming-pc/exit-return/toggle")
+    assert "Off (he closes Steam Link himself)" in parent.get("/parent").text
+    clock.t += 3600
+    assert game_check(parent) == {"action": "none"} and asked == []
+    toggle(parent, "/parent/gaming-pc/exit-return/toggle")
+    assert game_check(parent)["action"] == "close" and asked == ["440"]
+
+
+def test_steam_link_never_stays_open_without_a_game(parent, clock, steam, monkeypatch):
+    status = pc_status(running=True)
+    monkeypatch.setattr(lesson_app, "game_status_on_pc", lambda app_id: status)
+    start_a_game(parent, clock)
+    assert "close_steamlink" not in beat(parent, clock, steam=True)  # his game is open
+    game_check(parent)
+    status["running"] = False
+    for _ in range(3):
+        clock.t += 5
+        reply = game_check(parent)
+    assert reply["action"] == "close"
+    assert beat(parent, clock, seconds=5, steam=True).get("close_steamlink") is True  # the guard missed it
+    assert "close_steamlink" not in beat(parent, clock, seconds=5, steam=False)  # gone now
+    clock.t += 3600
+    assert beat(parent, clock, steam=True).get("close_steamlink") is True  # any time, outside maintenance
+    parent.post("/parent/maintenance", data={"csrf_token": csrf(parent), "minutes": 15})
+    assert "close_steamlink" not in beat(parent, clock, steam=True)  # a parent may use it on the desktop
+
+
+def test_time_up_also_retries_closing_steam_link(parent, clock, steam, monkeypatch):
+    monkeypatch.setattr(lesson_app, "pause_game_on_pc", lambda key: None)
+    add_game(parent)
+    complete_all(parent)
+    set_minutes(parent, 1)
+    parent.post("/play/1")
+    reply = {}
+    for _ in range(6):
+        reply = beat(parent, clock, steam=True)
+        if reply["action"] == "stop":
+            break
+    assert reply["action"] == "stop"
+    assert beat(parent, clock, steam=True).get("close_steamlink") is True
+
+
+def test_a_game_quit_before_it_started_is_cancelled_on_the_pc(parent, clock, steam, monkeypatch):
+    cancelled = []
+    monkeypatch.setattr(lesson_app, "cancel_launch_on_pc", cancelled.append)
+    monkeypatch.setattr(lesson_app, "game_status_on_pc", lambda app_id: pc_status())
+    start_a_game(parent, clock)
+    beat(parent, clock, steam=True)
+    clock.t += lesson_app.STEAM_START_GRACE
+    assert beat(parent, clock, steam=False)["active"] is False  # he quit Steam Link while it was connecting
+    for _ in range(40):
+        if cancelled:
+            break
+        time.sleep(0.05)
+    assert cancelled == ["440"]  # so the PC doesn't start the game a minute later with nobody watching
+
+
+def test_every_end_of_a_game_session_tells_the_pc(parent, clock, steam, monkeypatch):
+    """However a game session ends, the PC's helper stops waiting to start that game and stops putting it in
+    front of Big Picture (a game that runs is left alone). Not when he picks another game: that game's start
+    has already replaced the PC's job, and for the same game a cancel would stop it."""
+    cancelled = []
+    monkeypatch.setattr(lesson_app, "cancel_launch_on_pc", cancelled.append)
+    monkeypatch.setattr(lesson_app, "pause_game_on_pc", lambda key: None)
+    status = pc_status(running=True)
+    monkeypatch.setattr(lesson_app, "game_status_on_pc", lambda app_id: status)
+
+    def cancels(expected):
+        for _ in range(40):
+            if len(cancelled) >= len(expected):
+                break
+            time.sleep(0.05)
+        time.sleep(0.1)  # nothing more arrives
+        assert cancelled == expected
+        cancelled.clear()
+
+    start_a_game(parent, clock)  # game 1, App ID 440
+    add_game(parent, "Other Game", "570")
+    add_site(parent)
+    assert game_check(parent)["game"] == "running"
+    assert parent.post("/play/2").status_code == 200  # another game: its own start replaces the PC's job
+    cancels([])
+    assert parent.get("/youtube-kids").status_code == 302
+    cancels(["570"])
+    for leave in (lambda: parent.get("/site/1"),
+                  lambda: parent.post("/parent/maintenance", data={"csrf_token": csrf(parent), "minutes": 15})):
+        assert parent.post("/play/1").status_code == 200
+        assert leave().status_code in (302, 303)
+        cancels(["440"])
+        parent.post("/parent/maintenance/end", data={"csrf_token": csrf(parent)})
+    assert parent.post("/play/1").status_code == 200
+    with lesson_app.database() as c:  # maintenance mode started while the game was open
+        lesson_app.set_setting(c, "maintenance_until", str(clock.t + 600))
+    reply = beat(parent, clock, steam=True)
+    assert reply["action"] == "maintenance" and "close_steamlink" not in reply
+    cancels(["440"])
+    with lesson_app.database() as c:
+        lesson_app.set_setting(c, "maintenance_until", "0")
+    assert parent.post("/play/1").status_code == 200
+    game_check(parent)
+    status["running"] = False
+    for _ in range(3):
+        clock.t += 5
+        reply = game_check(parent)
+    assert reply["action"] == "close"  # the game ended on the PC
+    cancels(["440"])
+    status["running"] = True
+    assert parent.post("/play/1").status_code == 200
+    assert game_check(parent)["game"] == "running"
+    beat(parent, clock, steam=True)
+    clock.t += lesson_app.STEAM_START_GRACE
+    assert beat(parent, clock, steam=False)["active"] is False  # he quit Steam Link while the game ran
+    cancels(["440"])
+    assert parent.post("/play/1").status_code == 200
+    assert game_check(parent)["game"] == "running"
+    set_minutes(parent, 1)
+    for _ in range(8):
+        if beat(parent, clock, steam=True)["action"] == "stop":
+            break
+    cancels(["440"])  # time is up, though the game was running
+
+
+def test_tests_never_reach_a_real_gaming_pc(data_dir):
+    assert lesson_app.gaming_pc() == {"url": "", "token": "", "enabled": False}  # whatever this checkout's .env says
+
+
+def test_app_ids_are_kept_without_leading_zeros(parent):
+    add_game(parent, "Team Fortress 2", "0440")
+    with lesson_app.database() as c:
+        assert c.execute("select app_id from games").fetchone()[0] == "440"  # as Steam writes it
+
+
+def test_a_game_that_closes_right_away_returns_to_lesson_gate(parent, clock, steam, monkeypatch):
+    status = pc_status(started=True)  # Steam started it, and it was gone again before the first check
+    monkeypatch.setattr(lesson_app, "game_status_on_pc", lambda app_id: status)
+    start_a_game(parent, clock)
+    games = []
+    for _ in range(3):
+        clock.t += 5
+        games.append(game_check(parent)["game"])
+    assert games == ["closing", "closing", "closed"]
+
+
+def test_an_update_wins_over_a_started_updater(parent, clock, steam, monkeypatch):
+    monkeypatch.setattr(lesson_app, "game_status_on_pc", lambda app_id: pc_status(started=True, updating=True))
+    start_a_game(parent, clock)
+    for _ in range(5):
+        clock.t += 5
+        assert game_check(parent)["game"] == "updating"
+
+
+def test_steam_not_running_is_explained(parent, clock, steam, monkeypatch):
+    monkeypatch.setattr(lesson_app, "game_status_on_pc", lambda app_id: pc_status(steam=False))
+    start_a_game(parent, clock)
+    clock.t += lesson_app.GAME_START_TIMEOUT
+    assert game_check(parent)["say"] == "Steam isn't running on the gaming PC. Ask a parent for help."
+
+
+def test_dashboard_asks_for_a_restart_while_an_old_guard_runs(parent, clock):
+    parent.post("/kiosk/heartbeat", json={"steamlink_running": False})  # a guard from before this update
+    assert "Restart the Pi (sudo reboot) to finish the update" in parent.get("/parent").text
+    parent.post("/kiosk/heartbeat", json={"steamlink_running": False, "guard": lesson_app.GUARD_VERSION})
+    assert "Restart the Pi" not in parent.get("/parent").text
+    parent.post("/kiosk/heartbeat", json={"steamlink_running": False, "guard": "x"})  # odd values: treated as old
+    assert "Restart the Pi (sudo reboot)" in parent.get("/parent").text
+
+
+def test_update_restarts_the_guard_and_the_versions_match(tmp_path):
+    script = open("update.sh").read()
+    assert script.index("sudo systemctl restart lesson-gate\n  stop_guard\n") > script.index("stop_guard() {")
+    assert load_guard("guard_v", tmp_path).VERSION == lesson_app.GUARD_VERSION
+
+
+@pytest.mark.skipif(not (os.path.isdir("/proc/self") and shutil.which("pgrep") and shutil.which("realpath")),
+                    reason="needs Linux /proc, pgrep and realpath")
+def test_update_stops_only_the_guard(tmp_path):
+    """update.sh stops the guard the way kiosk.sh runs it (python3 <path>/reward_guard.py), also through a
+    symlinked path, but never another program that has the file open, nor another checkout's guard.
+    Only processes this test started can match (their files are in tmp_path)."""
+    import subprocess
+    real, other = tmp_path / "real" / "scripts", tmp_path / "other" / "scripts"
+    for folder in (real, other):
+        folder.mkdir(parents=True)
+        (folder / "reward_guard.py").write_text("import time\nwhile True:\n    time.sleep(1)\n")
+    (tmp_path / "link").symlink_to(tmp_path / "real")
+    started = {
+        "guard via a symlink": ["python3", str(tmp_path / "link/scripts/reward_guard.py")],
+        "guard, relative path": ["python3", "reward_guard.py"],
+        "pager on the file": ["tail", "-f", str(real / "reward_guard.py")],
+        "another checkout": ["python3", str(other / "reward_guard.py")],
+    }
+    procs = {name: subprocess.Popen(argv, cwd=real, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+             for name, argv in started.items()}
+    try:
+        time.sleep(0.5)
+        result = subprocess.run(
+            ["bash", "-c", 'set -euo pipefail; source <(sed -n "/^stop_guard()/,/^}/p" update.sh); '
+                           'APP_DIR="$1"; stop_guard', "bash", str(tmp_path / "real")],
+            capture_output=True, text=True, timeout=30)
+        assert result.returncode == 0, result.stderr
+        for p in procs.values():
+            try:
+                p.wait(5)
+            except subprocess.TimeoutExpired:
+                pass
+        stopped = {name for name, p in procs.items() if p.poll() is not None}
+        assert stopped == {"guard via a symlink", "guard, relative path"}
+    finally:
+        for p in procs.values():
+            if p.poll() is None:
+                p.kill()
+                p.wait(5)
+
+
+def test_game_checks_only_from_the_pi(client):
+    assert client.get("/kiosk/game-check").status_code == 403
+
+
+def test_game_status_reads_the_helper_reply(monkeypatch):
+    import http.client
+    import urllib.error
+    replies = []
+
+    def fake(path, body, timeout):
+        assert path == "/status" and body == {"app_id": "440"} and timeout <= 5
+        reply = replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    monkeypatch.setattr(lesson_app, "call_gaming_pc", fake)
+    replies.append({"known": True, "running": True, "version": 3, "not_started": False, "launch": "started the game"})
+    assert lesson_app.game_status_on_pc("440") == {"running": True, "updating": False, "sure_not_started": False,
+                                                   "started": False, "steam_running": None, "other_game": False,
+                                                   "stream": None, "launch": "started the game"}
+    replies.append({"known": True, "version": 3, "not_started": True, "running_app_id": "440"})
+    assert lesson_app.game_status_on_pc("440")["sure_not_started"] is False  # Steam says this game runs
+    replies.append({"known": True, "version": 3, "started": True, "steam_running": False})
+    assert lesson_app.game_status_on_pc("440")["started"] is True
+    replies.append({"known": True, "version": 3, "steam_running": False})
+    assert lesson_app.game_status_on_pc("440")["steam_running"] is False
+    replies.append({"known": True, "version": 3, "stream": True})
+    assert lesson_app.game_status_on_pc("440")["stream"] is True
+    replies.append({"known": True, "version": 3, "log_ok": True, "not_started": True})
+    assert lesson_app.game_status_on_pc("440")["sure_not_started"] is True
+    replies.append({"known": True, "running": False, "updating": True, "log_ok": True, "not_started": True})
+    assert lesson_app.game_status_on_pc("440")["sure_not_started"] is False  # helper 2 can't be sure
+    replies.append({"known": True, "version": float("inf"), "running": True})  # odd JSON: treated as helper 2
+    assert lesson_app.game_status_on_pc("440")["running"] is True
+    for reply in ({"known": False}, ["odd"], urllib.error.URLError("down"),
+                  urllib.error.HTTPError("u", 404, "no", {}, None), ValueError("no address")):
+        replies.append(reply)
+        assert lesson_app.game_status_on_pc("440") is None
+
+
+def test_a_cut_off_reply_from_the_pc_counts_as_no_answer(monkeypatch):
+    import http.client
+    import urllib.error
+    monkeypatch.setattr(lesson_app, "gaming_pc", lambda: {"url": "http://10.0.0.9:8765", "token": "t" * 20})
+
+    def cut_off(request, timeout):
+        raise http.client.IncompleteRead(b"{")
+
+    monkeypatch.setattr(lesson_app.urllib.request, "urlopen", cut_off)
+    with pytest.raises(urllib.error.URLError):
+        lesson_app.call_gaming_pc("/status", {"app_id": "440"}, 4)
+    assert lesson_app.game_status_on_pc("440") is None
+
+
+def test_connection_test_names_the_helper_version(parent, monkeypatch):
+    reply = {"message": "ok", "computer": "GAMER", "version": 2}
+    monkeypatch.setattr(lesson_app, "call_gaming_pc", lambda path, body, timeout: reply)
+    toggle(parent, "/parent/gaming-pc/test")
+    page = parent.get("/parent").text
+    assert "Connected to the gaming PC (GAMER), helper version 2." in page and "That helper is older" in page
+    reply["version"] = 3
+    toggle(parent, "/parent/gaming-pc/test")
+    page = parent.get("/parent").text
+    assert "helper version 3." in page and "That helper is older" not in page
+    reply["version"] = float("inf")
+    toggle(parent, "/parent/gaming-pc/test")
+    assert "helper version 1." in parent.get("/parent").text
+
+
+# ---- the gaming-PC helper (version 3) ---------------------------------------------
+GAMEPROCESS_LOG = r'''[2026-10-04 22:25:16] AppID 1422450 no longer tracking PID 56128, exit code 0
+[2026-10-04 22:27:59] AppID 1422450 adding PID 52896 as a tracked process "V:\Deadlock\game\bin\win64\deadlock.exe -steam"
+[2026-10-04 22:28:05] AppID 1422450 adding PID 33048 as a tracked process "C:\WINDOWS\nvngx_update.exe -api update"
+[2026-10-04 22:28:40] AppID 1422450 adding PID 33148 as a tracked process "C:\Steam\steamerrorreporter64.exe -pid=52896"
+[2026-03-14 09:14:21] AppID 440 adding PID 31400 as a tracked process ""C:\Steam\steamapps\common\Team Fortress 2\hl2.exe" -NoCrashReports"
+[2026-03-14 09:20:00] Game 570 going away; no longer tracking PID 999
+'''.replace("\n", "\r\n")
+
+
+def test_helper_reads_steams_process_log():
+    helper = load_helper("x" * 20)
+    seen, pids, ok = helper.tracked_pids(GAMEPROCESS_LOG, "440")
+    assert seen and ok and pids == {31400: r'C:\Steam\steamapps\common\Team Fortress 2\hl2.exe" -NoCrashReports'}
+    assert helper.program_name(pids[31400]) == "hl2.exe"  # a game flag like -NoCrashReports isn't a crash helper
+    seen, pids, ok = helper.tracked_pids(GAMEPROCESS_LOG, "1422450")
+    assert set(pids) == {52896, 33048, 33148}
+    assert [helper.program_name(c) for c in pids.values()] == ["deadlock.exe", "nvngx_update.exe",
+                                                                "steamerrorreporter64.exe"]
+    ended = GAMEPROCESS_LOG + "[2026-10-04 22:28:41] AppID 1422450 no longer tracking PID 52896, exit code 0\n"
+    assert set(helper.tracked_pids(ended, "1422450")[1]) == {33048, 33148}  # crash/update helpers are filtered later
+    assert helper.tracked_pids(GAMEPROCESS_LOG, "570")[:2] == (True, {})
+    assert helper.tracked_pids("no such lines", "440") == (False, {}, False)
+    bare = "[t] AppID 730 adding PID 4242 as a tracked process\n"  # some Steam builds leave the command out
+    assert helper.tracked_pids(bare, "730") == (True, {4242: ""}, True)
+    content = ("[t] AppID 264160 state changed : Update Required,Update Running,Update Started,\n"
+               "[t] AppID 264160 state changed : Fully Installed,App Running,\n")
+    assert helper.content_state(content, "264160") == "running"
+    assert helper.content_state(content.splitlines()[0], "264160") == "updating"
+    assert helper.content_state(content, "440") == "stopped"
+
+
+def test_helper_reads_one_continuous_piece_of_a_log(tmp_path):
+    helper = load_helper("x" * 20)
+    (tmp_path / "gameprocess_log.previous.txt").write_text("OLD\n")
+    (tmp_path / "gameprocess_log.txt").write_text("new\n")
+    assert helper.read_log(tmp_path, "gameprocess_log") == "OLD\n\nnew\n\n"
+    (tmp_path / "gameprocess_log.txt").write_text("x" * 100 + "end\n")
+    assert "OLD" not in helper.read_log(tmp_path, "gameprocess_log", tail=50)  # long enough on its own
+
+
+def test_helper_follows_the_streaming_log(tmp_path):
+    helper = load_helper("x" * 20)
+    log = tmp_path / "streaming_log.txt"
+    log.write_text("an old stream: Streaming started to tv at 1.2.3.4:5, audio channels = 2\n")
+    tail = helper.LogTail(log)
+    assert tail.new_text() == ""  # only what comes after the request counts
+    with open(log, "a") as f:
+        f.write("[x] Streaming started to raspberrypi at 10.0.0.5:27031, audio chan")
+    assert tail.new_text() == ""  # a half-written line waits for the rest
+    with open(log, "a") as f:
+        f.write("nels = 2, MTU = 1400\n")
+    assert helper.STREAM_START_RE.search(tail.new_text())
+    with open(log, "a") as f:
+        f.write("last line before the move\n")
+    log.rename(tmp_path / "streaming_log.previous.txt")  # Steam moves a log aside at about 1 MB
+    log.write_text("first line after the move\n")
+    assert tail.new_text() == "last line before the move\nfirst line after the move\n"
+
+
+def fake_windows_helper(helper, monkeypatch, tmp_path):
+    """Pretend the helper runs on Windows: Steam's logs in tmp_path, no real windows or registry."""
+    (tmp_path / "logs").mkdir(exist_ok=True)
+    monkeypatch.setattr(helper, "WINDOWS", True)
+    monkeypatch.setattr(helper, "LOG_PATH", tmp_path / "helper.log")
+    monkeypatch.setattr(helper, "steam_logs", lambda: tmp_path / "logs")
+    monkeypatch.setattr(helper, "big_picture_open", lambda: False)
+    monkeypatch.setattr(helper, "foreground", lambda: (None, 0))
+    monkeypatch.setattr(helper, "steam_alive", lambda: True)
+    monkeypatch.setattr(helper, "SETTLE", 0)
+    monkeypatch.setattr(helper, "BIG_PICTURE_WAIT", 0.2)
+    monkeypatch.setattr(helper, "STREAM_WAIT", 10)
+    monkeypatch.setattr(helper, "JOB_LIFETIME", 1)
+    return tmp_path / "logs"
+
+
+def test_helper_starts_the_game_once_steam_link_connects(tmp_path, monkeypatch):
+    helper = load_helper("x" * 20)
+    logs = fake_windows_helper(helper, monkeypatch, tmp_path)
+    (logs / "streaming_log.txt").write_text("old\n")
+    started = []
+    monkeypatch.setattr(helper, "start_game", started.append)
+    monkeypatch.setattr(helper, "running_game_pids", lambda app_id: [])
+    monkeypatch.setattr(helper.Launch, "watch", lambda self: None)
+    job = helper.start_launch("440", after_stream=True)
+    try:
+        assert job.listening.wait(5)
+        time.sleep(0.6)
+        assert started == [] and job.state == "waiting for Steam Link to connect"
+        assert helper.start_launch("440", after_stream=True) is job  # a double click doesn't restart the wait
+        with open(logs / "streaming_log.txt", "a") as f:
+            f.write("[t] Streaming started to raspberrypi at 10.0.0.5:27031, audio channels = 2, MTU = 1400\n")
+        job.join(5)
+        assert started == ["440"] and job.stream is True and job.state == "started the game"
+        assert "Steam Link connected" in (tmp_path / "helper.log").read_text()
+    finally:
+        job.cancelled.set()
+
+
+def test_helper_starts_the_game_at_once_when_steam_is_not_running(tmp_path, monkeypatch):
+    helper = load_helper("x" * 20)
+    fake_windows_helper(helper, monkeypatch, tmp_path)
+    started = []
+    monkeypatch.setattr(helper, "start_game", started.append)
+    monkeypatch.setattr(helper, "running_game_pids", lambda app_id: [])
+    monkeypatch.setattr(helper.Launch, "watch", lambda self: None)
+    monkeypatch.setattr(helper, "steam_alive", lambda: None)  # Steam Link can't connect before Steam runs
+    job = helper.start_launch("440", after_stream=True)
+    job.join(5)
+    assert started == ["440"] and "Steam isn't running yet" in (tmp_path / "helper.log").read_text()
+
+
+def test_helper_starts_the_game_anyway_without_a_stream(tmp_path, monkeypatch):
+    helper = load_helper("x" * 20)
+    fake_windows_helper(helper, monkeypatch, tmp_path)
+    started = []
+    monkeypatch.setattr(helper, "start_game", started.append)
+    monkeypatch.setattr(helper, "running_game_pids", lambda app_id: [])
+    monkeypatch.setattr(helper.Launch, "watch", lambda self: None)
+    monkeypatch.setattr(helper, "STREAM_WAIT", 0.6)
+    old = helper.start_launch("570", after_stream=True)
+    job = helper.start_launch("440", after_stream=True)  # the child picked another game: the first is dropped
+    job.join(5)
+    old.join(5)
+    assert started == ["440"] and job.state == "started the game without seeing Steam Link connect"
+    assert "no stream seen within" in (tmp_path / "helper.log").read_text()
+
+
+def test_helper_cancel_stops_a_game_waiting_for_steam_link(tmp_path, monkeypatch):
+    helper = load_helper("x" * 20)
+    fake_windows_helper(helper, monkeypatch, tmp_path)
+    started = []
+    monkeypatch.setattr(helper, "start_game", started.append)
+    job = helper.start_launch("440", after_stream=True)
+    assert job.listening.wait(5)
+    assert helper.cancel_launch("570") is False  # another game: nothing to cancel
+    assert helper.cancel_launch("440") is True
+    job.join(5)
+    assert started == [] and not job.is_alive()
+    assert "cancelled by the Pi before it started" in (tmp_path / "helper.log").read_text()
+
+
+def test_helper_brings_a_running_game_forward_instead_of_starting_it(tmp_path, monkeypatch):
+    helper = load_helper("x" * 20)
+    fake_windows_helper(helper, monkeypatch, tmp_path)
+    started, raised = [], []
+    monkeypatch.setattr(helper, "start_game", started.append)
+    monkeypatch.setattr(helper, "running_game_pids", lambda app_id: [31400])
+    monkeypatch.setattr(helper, "game_window", lambda pids: 77)
+    monkeypatch.setattr(helper, "bring_to_front", lambda hwnd: raised.append(hwnd) or True)
+    monkeypatch.setattr(helper.Launch, "watch", lambda self: None)
+    monkeypatch.setattr(helper, "foreground", lambda: (5, 10))  # Big Picture in front
+    job = helper.start_launch("440", after_stream=False)
+    job.join(5)
+    assert started == [] and raised == [77] and job.state == "the game was already running; put it in front"
+    monkeypatch.setattr(helper, "foreground", lambda: (6, 31400))  # already in front: no key press at all
+    job = helper.start_launch("440", after_stream=False)
+    job.join(5)
+    assert started == [] and raised == [77] and job.state == "the game was already running, in front"
+    monkeypatch.setattr(helper, "foreground", lambda: (5, 10))
+    monkeypatch.setattr(helper, "game_window", lambda pids: None)  # no window: let Steam show it
+    job = helper.start_launch("440", after_stream=False)
+    job.join(5)
+    assert started == ["440"]
+
+
+def test_helper_puts_the_game_back_in_front_of_big_picture(tmp_path, monkeypatch):
+    helper = load_helper("x" * 20)
+    logs = fake_windows_helper(helper, monkeypatch, tmp_path)
+    monkeypatch.setattr(helper, "FRONT_POLL", 0.01)
+    monkeypatch.setattr(helper, "FRONT_WATCH", 0.3)
+    monkeypatch.setattr(helper, "JOB_LIFETIME", 0.6)
+    programs = {10: r"C:\Program Files (x86)\Steam\steamwebhelper.exe", 20: r"C:\Games\Launcher\launcher.exe",
+                30: r"C:\Windows\explorer.exe", 31400: r"C:\Steam\steamapps\common\Team Fortress 2\hl2.exe"}
+    monkeypatch.setattr(helper, "image_name", lambda pid: programs.get(pid, ""))
+    monkeypatch.setattr(helper, "running_game_pids", lambda app_id: [31400])
+    monkeypatch.setattr(helper, "game_window", lambda pids: 77)
+    raised = []
+    monkeypatch.setattr(helper, "bring_to_front", lambda hwnd: raised.append(hwnd) or True)
+    for front_pid, expected in ((31400, 0), (20, 0), (10, helper.FRONT_FIXES), (30, helper.FRONT_FIXES)):
+        raised.clear()
+        monkeypatch.setattr(helper, "foreground", lambda: (5, front_pid))
+        helper.Launch("440", after_stream=False).watch()
+        assert len(raised) == expected  # only when Steam (Big Picture) or the desktop covers the game
+    # Steam Link connects again later (e.g. he pressed Start Playing late): the watch starts over
+    raised.clear()
+    monkeypatch.setattr(helper, "foreground", lambda: (5, 10))
+    monkeypatch.setattr(helper, "JOB_LIFETIME", 1.5)
+    (logs / "streaming_log.txt").write_text("")
+    job = helper.Launch("440", after_stream=False)
+    job.tails = {"streaming_log": helper.LogTail(logs / "streaming_log.txt")}
+
+    def connect_later():
+        time.sleep(0.8)
+        with open(logs / "streaming_log.txt", "a") as f:
+            f.write("[t] Streaming started to raspberrypi at 10.0.0.5:27031, audio channels = 2, MTU = 1400\n")
+
+    threading.Thread(target=connect_later, daemon=True).start()
+    job.watch()
+    assert len(raised) == 2 * helper.FRONT_FIXES
+    assert "Steam Link connected; making sure the game is in front" in (tmp_path / "helper.log").read_text()
+
+
+def test_helper_keeps_a_late_game_in_front(tmp_path, monkeypatch):
+    """Steam may update a game for minutes before it starts: the two minutes of putting it back in front of
+    Big Picture start when it shows up, and again when Steam starts another process for it (a launcher handing
+    over to the game), but not for a crash reporter."""
+    helper = load_helper("x" * 20)
+    logs = fake_windows_helper(helper, monkeypatch, tmp_path)
+    monkeypatch.setattr(helper, "FRONT_POLL", 0.01)
+    monkeypatch.setattr(helper, "FRONT_WATCH", 0.3)
+    monkeypatch.setattr(helper, "JOB_LIFETIME", 1.2)
+    monkeypatch.setattr(helper, "image_name", lambda pid: r"C:\Program Files (x86)\Steam\steamwebhelper.exe")
+    monkeypatch.setattr(helper, "foreground", lambda: (5, 10))  # Big Picture in front
+    monkeypatch.setattr(helper, "game_window", lambda pids: 77)
+    raised = []
+    monkeypatch.setattr(helper, "bring_to_front", lambda hwnd: raised.append(time.monotonic()) or True)
+    shown = {"pids": []}
+    monkeypatch.setattr(helper, "running_game_pids", lambda app_id: shown["pids"])
+
+    def later(seconds, action):
+        threading.Timer(seconds, action).start()
+
+    later(0.6, lambda: shown.update(pids=[31400]))  # the update took longer than FRONT_WATCH
+    began = time.monotonic()
+    helper.Launch("440", after_stream=False).watch()
+    assert len(raised) == helper.FRONT_FIXES and min(raised) - began >= 0.6
+
+    raised.clear()
+    window = {"hwnd": None}  # the game runs at once, but loads for longer than FRONT_WATCH before its window
+    monkeypatch.setattr(helper, "game_window", lambda pids: window["hwnd"])
+    later(0.6, lambda: window.update(hwnd=77))
+    began = time.monotonic()
+    helper.Launch("440", after_stream=False).watch()
+    assert len(raised) == helper.FRONT_FIXES and min(raised) - began >= 0.6
+    monkeypatch.setattr(helper, "game_window", lambda pids: 77)
+
+    (logs / "gameprocess_log.txt").write_text("")
+    for lines, expected in (([r'"C:\Steam\steamerrorreporter64.exe -pid=31400"'], 1),
+                            ([r'"C:\tf\hl2.exe"', r'"C:\Steam\steamerrorreporter64.exe -pid=31401"'], 2)):
+        raised.clear()
+        job = helper.Launch("440", after_stream=False)
+        job.tails = {"gameprocess_log": helper.LogTail(logs / "gameprocess_log.txt")}
+
+        def log_processes(lines=lines):
+            with open(logs / "gameprocess_log.txt", "a") as f:
+                for pid, command in enumerate(lines, 31401):
+                    f.write(f"[t] AppID 440 adding PID {pid} as a tracked process {command}\n")
+
+        later(0.6, log_processes)
+        job.watch()
+        assert len(raised) == expected * helper.FRONT_FIXES
+    assert "the game started; making sure it stays in front" in (tmp_path / "helper.log").read_text()
+
+    calls = []
+    monkeypatch.setattr(helper, "running_game_pids", lambda app_id: calls.append(time.monotonic()) or [])
+    monkeypatch.setattr(helper, "SHOW_WAIT", 0.3)
+    began = time.monotonic()
+    helper.Launch("440", after_stream=False).watch()  # the game never shows up
+    assert calls and not [t for t in calls if t - began > 0.6]  # it stops looking for it
+
+
+def test_helper_status_trusts_any_sign_that_the_game_runs(tmp_path, monkeypatch):
+    helper = load_helper("x" * 20)
+    logs = fake_windows_helper(helper, monkeypatch, tmp_path)
+    registry = {}
+    monkeypatch.setattr(helper, "reg_number", lambda path, name: registry.get((path.rsplit("\\", 1)[-1], name), 0))
+    monkeypatch.setattr(helper, "steam_alive", lambda: True)
+    programs = {31400: r"C:\Steam\steamapps\common\Team Fortress 2\hl2.exe", 777: r"C:\dota\dota2.exe"}
+    monkeypatch.setattr(helper, "image_name", lambda pid: programs.get(pid, ""))
+    (logs / "gameprocess_log.txt").write_text(GAMEPROCESS_LOG)
+    status = helper.game_status("440")
+    assert status["known"] and status["running"] and status["log_ok"] and status["game_pids"] == [31400]
+    with open(logs / "gameprocess_log.txt", "a") as f:
+        f.write("[t] AppID 440 no longer tracking PID 31400, exit code 0\n")
+    assert helper.game_status("440")["running"] is False
+    registry[("Steam", "RunningAppID")] = 440  # the log missed it, but the registry says it runs: running
+    assert helper.game_status("440")["running"] is True
+    registry.clear()
+    registry[("440", "Running")] = 1
+    assert helper.game_status("440")["running"] is True
+    registry.clear()
+    programs[31400] = "?"  # alive but unreadable: only counts when the registry agrees
+    assert helper.live_game_pids({31400: r"C:\Steam\hl2.exe"}, registry_running=False) == []
+    assert helper.live_game_pids({31400: r"C:\Steam\hl2.exe"}, registry_running=True) == [31400]
+    programs[31400] = r"C:\Windows\notepad.exe"  # a reused process number is not the game
+    assert helper.live_game_pids({31400: r"C:\Steam\hl2.exe"}, registry_running=True) == []
+    programs[31400] = r"C:\Program Files\Java\bin\javaw.exe"  # a Java game is logged as 'javaw -jar ...'
+    assert helper.live_game_pids({31400: "javaw -Xmx2G -jar game.jar"}, registry_running=False) == [31400]
+    assert helper.live_game_pids({31400: r"C:\Program Files\Java\bin\javaw -jar game.jar"}, False) == [31400]
+    programs[31400] = r"C:\Program Files (x86)\Steam\steam.exe"  # Steam got the number of a game left in the log
+    for command in (r"D:\SteamLibrary\steamapps\common\Terraria\Terraria.exe", 'hl2.exe" -steam -game tf',
+                    r"D:\Steam Library\steamapps\common\Terraria\Terraria.exe", "game.exe -platform steam",
+                    r'E:\Steam Games\steamapps\common\Team Fortress 2\hl2.exe" -steam -game tf'):
+        assert helper.live_game_pids({31400: command}, registry_running=False) == []
+    assert helper.program_name("javaw -jar launcher.jar --game game.exe") == "javaw"  # an .exe after an option
+    registry[("730", "Updating")] = 1
+    status = helper.game_status("730")
+    assert status["running"] is False and status["updating"] is True
+    assert status["other_game"] is False  # nothing else is alive
+    with open(logs / "gameprocess_log.txt", "a") as f:
+        f.write('[t] AppID 570 adding PID 777 as a tracked process "C:\\dota\\dota2.exe"\n')
+    assert helper.game_status("730")["other_game"] is True
+    registry[("Steam", "RunningAppID")] = 730
+    monkeypatch.setattr(helper, "steam_alive", lambda: False)  # Steam itself has closed: stale values
+    assert helper.game_status("730")["running"] is False
+
+
+def test_helper_says_not_started_only_when_every_sign_agrees(tmp_path, monkeypatch):
+    helper = load_helper("x" * 20)
+    logs = fake_windows_helper(helper, monkeypatch, tmp_path)
+    monkeypatch.setattr(helper, "reg_number", lambda path, name: 0)
+    monkeypatch.setattr(helper, "steam_alive", lambda: True)
+    monkeypatch.setattr(helper, "image_name", lambda pid: r"C:\Program Files (x86)\Steam\steamwebhelper.exe")
+    monkeypatch.setattr(helper, "foreground", lambda: (5, 10))  # Big Picture in front
+    (logs / "gameprocess_log.txt").write_text(GAMEPROCESS_LOG)
+    assert helper.game_status("730")["not_started"] is False  # this helper never started it
+    job = helper.Launch("730", after_stream=False)
+    job.tails = {"gameprocess_log": helper.LogTail(logs / "gameprocess_log.txt")}
+    job.launched = True
+    monkeypatch.setattr(helper, "_job", job)
+    assert helper.game_status("730")["not_started"] is True
+    monkeypatch.setattr(helper, "image_name", lambda pid: r"C:\Games\Launcher\launcher.exe")
+    assert helper.game_status("730")["not_started"] is False  # something else in front: maybe its launcher
+    monkeypatch.setattr(helper, "image_name", lambda pid: r"C:\Program Files (x86)\Steam\steamwebhelper.exe")
+    with open(logs / "gameprocess_log.txt", "a") as f:
+        f.write('[t] AppID 730 adding PID 4242 as a tracked process "C:\\cs2\\cs2.exe"\n')
+    job.poll_logs()
+    assert job.started_seen and helper.game_status("730")["not_started"] is False  # Steam did start it
+
+
+def test_helper_v3_over_http(tmp_path, monkeypatch):
+    import urllib.request
+    helper = load_helper("z" * 20)
+    monkeypatch.setattr(helper, "LOG_PATH", tmp_path / "helper.log")
+    started = []
+    monkeypatch.setattr(helper, "start_game", started.append)
+    server = HTTPServer(("127.0.0.1", 0), helper.Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    def post(path, body):
+        req = urllib.request.Request(f"http://127.0.0.1:{server.server_address[1]}{path}", method="POST",
+                                     data=json.dumps(body).encode(), headers={"Authorization": "Bearer " + "z" * 20})
+        try:
+            return json.load(urllib.request.urlopen(req, timeout=5))
+        except urllib.error.HTTPError as error:
+            return {"code": error.code}
+
+    try:
+        assert post("/ping", {})["version"] == 3
+        assert post("/status", {"app_id": "440"}) == {"message": "ok", "known": False, "version": 3, "launch": "",
+                                                      "stream": None, "started": None}
+        reply = post("/launch", {"app_id": "440", "after_stream": True})  # not Windows: starts at once
+        assert reply == {"message": "started", "mode": "now"}
+        helper.current_job("440").join(5)
+        assert started == ["440"]
+        assert post("/cancel", {"app_id": "440"}) == {"message": "nothing to cancel"}
+        assert post("/launch", {"app_id": "0440"}) == {"message": "started", "mode": "now"}  # Steam's AppID 440
+        assert helper.current_job("440").app_id == "440"
+        helper.current_job("440").join(5)
+        assert started == ["440", "440"]
+        assert post("/launch", {"app_id": "44O"}) == {"code": 400}
+        assert post("/launch", ["440"]) == {"code": 400}
+        assert post("/status", {"app_id": "1; rm"}) == {"code": 400}
+    finally:
+        server.shutdown()
+
+
+def test_helper_waits_for_its_port_and_keeps_it_to_itself(tmp_path, monkeypatch):
+    import socket
+    helper = load_helper("z" * 20)
+    monkeypatch.setattr(helper, "LOG_PATH", tmp_path / "helper.log")
+    busy = socket.socket()
+    busy.bind(("0.0.0.0", 0))
+    busy.listen()
+    port = busy.getsockname()[1]
+    threading.Timer(0.5, busy.close).start()  # e.g. Windows still holds the port after a restart
+    monkeypatch.setattr(helper, "BIND_WAIT", 10)
+    server = helper.listen(port)
+    server.server_close()
+    assert server.server_address[1] == port and "still taken" in (tmp_path / "helper.log").read_text()
+    # On Windows it asks for the port to itself (SO_EXCLUSIVEADDRUSE; SO_KEEPALIVE stands in for it here)
+    monkeypatch.setattr(helper, "WINDOWS", True)
+    monkeypatch.setattr(helper, "socket", NS(SOL_SOCKET=socket.SOL_SOCKET, SO_EXCLUSIVEADDRUSE=socket.SO_KEEPALIVE))
+    server = helper.Server(("127.0.0.1", 0), helper.Handler)
+    try:
+        assert server.socket.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE)
+    finally:
+        server.server_close()
+
+
+def test_helper_explains_when_it_cannot_start(tmp_path, monkeypatch):
+    import socket
+    helper = load_helper("z" * 20)
+    monkeypatch.setattr(helper, "LOG_PATH", tmp_path / "helper.log")
+    monkeypatch.setattr(helper, "BIND_WAIT", 0.3)
+    busy = socket.socket()
+    busy.bind(("0.0.0.0", 0))
+    busy.listen()
+    try:
+        monkeypatch.setattr(helper.sys, "argv", ["steam_host_helper.py", str(busy.getsockname()[1])])
+        with pytest.raises(SystemExit):
+            helper.main()  # another copy of the helper is still running
+        assert "is in use" in (tmp_path / "helper.log").read_text()
+    finally:
+        busy.close()
+    monkeypatch.setattr(helper, "TOKEN", "short")
+    with pytest.raises(SystemExit):
+        helper.main()
+    assert "shorter than 16 characters" in (tmp_path / "helper.log").read_text()
+
+
+# ---- the guard finds and closes Steam Link ----------------------------------------
+SL = "/home/kid/.local/share/SteamLink"
+
+
+def proc(pid, name, exe, argv, pgid=None):
+    return {"pid": pid, "pgid": pgid or pid, "name": name, "exe": exe, "argv": argv}
+
+
+def test_guard_finds_steam_links_real_program(tmp_path):
+    """Steam Link's program is ~/.local/share/SteamLink/bin/shell: a process called just 'shell'."""
+    guard = load_guard("guard3", tmp_path)
+    app = proc(50, "shell", SL + "/bin/shell", ["shell"])
+    cec = proc(51, "steamlink-cec", SL + "/bin/steamlink-cec", ["steamlink-cec"], pgid=50)
+    launcher = proc(40, "steamlink", "/usr/bin/bash", ["/bin/bash", "/usr/bin/steamlink"])
+    script = proc(41, "steamlink.sh", "/usr/bin/bash", ["bash", SL + "/steamlink.sh"])
+    other = proc(70, "chromium", "/usr/lib/chromium/chromium", ["chromium", "--kiosk"])
+    assert guard.steamlink_running([app, cec, other]) and guard.steamlink_app_up([app, cec])
+    assert guard.steamlink_running([launcher]) and not guard.steamlink_app_up([launcher])  # e.g. an update
+    assert guard.steamlink_running([script])
+    assert not guard.steamlink_running([cec, other])  # a left-over TV-remote helper doesn't count
+    assert [p["pid"] for p in guard.steamlink_processes([app, cec, other])] == [50, 51]
+    bystanders = [proc(60, "less", "/usr/bin/less", ["less", "/home/kid/lesson-gate-pi/data/steamlink.log"]),
+                  proc(61, "nano", "/usr/bin/nano", ["nano", SL + "/steamlink.sh"]),
+                  proc(62, "less", "/usr/bin/less", ["less", "/usr/bin/steamlink"]),
+                  proc(63, "man", "/usr/bin/man", ["man", "steamlink"]),
+                  proc(64, "grep", "/usr/bin/grep", ["grep", "-r", "steamlink", "/etc"]),
+                  proc(65, "kiosk.sh", "/usr/bin/bash", ["bash", "/home/kid/lesson-gate-pi/scripts/kiosk.sh"])]
+    assert guard.steamlink_processes(bystanders) == []  # mentioning Steam Link is not being Steam Link
+    guard.STEAMLINK = "bash"  # a wrapper command must never make every shell look like Steam Link
+    assert guard.steamlink_processes(bystanders) == []
+    guard.STEAMLINK = "my-steamlink-wrapper"
+    assert guard.steamlink_running([proc(80, "my-steamlink-wr", "/usr/bin/bash", ["sh", "/opt/my-steamlink-wrapper"])])
+
+
+def test_guard_matches_a_custom_command_only_by_a_steam_link_name(tmp_path, monkeypatch):
+    guard = load_guard("guard3d", tmp_path)
+    stranger = proc(90, "timeout", "/usr/bin/timeout", ["timeout", "5", "curl", "https://example.test"])
+    guard.STEAMLINK = "timeout"  # STEAMLINK_COMMAND="timeout 4h steamlink" is found through its process group
+    assert guard.steamlink_processes([stranger]) == []
+    guard.STEAMLINK = "my-steamlink-wrapper"
+    assert guard.steamlink_running([proc(91, "bash", "/usr/bin/bash", ["bash", "/opt/my-steamlink-wrapper"])])
+    monkeypatch.setattr(guard, "processes", lambda: [])
+    monkeypatch.setattr(guard, "steamlink_running", lambda procs=None: False)
+    monkeypatch.setattr(guard, "heartbeat", lambda steam: {"action": "none", "steamlink_process": "my-steamlink-wr"})
+    guard.beat_once()  # a Lesson Gate from before this update sent the name cut to 15 letters
+    assert guard.STEAMLINK == "my-steamlink-wrapper"
+    monkeypatch.setenv("STEAMLINK_COMMAND", "/opt/my-steamlink-wrapper --tv")
+    assert lesson_app.steamlink_process_name() == "my-steamlink-wrapper"  # now sent in full
+
+
+def test_guard_keeps_the_group_of_the_steam_link_it_started(tmp_path):
+    """/usr/bin/steamlink starts with '#!/usr/bin/env bash', so for a moment its process is env, named after
+    the script. Neither that moment nor a process list read just before Steam Link started may make the guard
+    forget the process group it started Steam Link in."""
+    guard = load_guard("guard3c", tmp_path)
+    env_stage = proc(80, "steamlink", "/usr/bin/env", ["/usr/bin/env", "bash", "/usr/bin/steamlink"])
+    assert guard.steamlink_running([env_stage])  # known by its process name
+    guard.remember_group(80)
+    exited = {"code": None}
+    guard._launcher = NS(pid=80, poll=lambda: exited["code"])
+    assert guard.launched_group([]) == 80  # it still runs: its group stays remembered
+    zenity = proc(81, "zenity", "/usr/bin/zenity", ["zenity", "--progress"], pgid=80)  # its update window
+    assert [p["pid"] for p in guard.steamlink_processes([zenity])] == [81]
+    exited["code"] = 0  # once it has exited, only what is in the group decides
+    assert guard.launched_group([zenity]) == 0 and not (tmp_path / "steamlink.pgid").exists()
+
+
+def test_guard_presses_start_playing_only_for_its_own_steam_link(tmp_path, monkeypatch):
+    guard = load_guard("guard7b", tmp_path)
+    guard.PROC = False  # (no waiting for Steam Link's own program here)
+    guard.time = NS(monotonic=time.monotonic, sleep=lambda seconds: None, strftime=time.strftime, ctime=time.ctime)
+    guard.shutil = NS(which=lambda name: "/usr/bin/" + name)
+    pressed = []
+    guard.subprocess = NS(run=lambda cmd, **k: pressed.append(cmd) or NS(returncode=0, stderr=""),
+                          SubprocessError=Exception)
+    monkeypatch.setattr(guard, "steamlink_running", lambda procs=None: True)
+    session = {"open": True}
+    monkeypatch.setattr(guard, "game_session_open", lambda: session["open"])
+    guard._launches = 2
+    guard.press_start_playing(30, None, launch=1)  # its Steam Link closed and was started again meanwhile
+    assert pressed == [] and "this Start Playing press is dropped" in (tmp_path / "steamlink.log").read_text()
+    session["open"] = False  # e.g. a parent turned on maintenance mode meanwhile
+    guard.press_start_playing(6, None, launch=2)
+    assert pressed == [] and "the game session has ended" in (tmp_path / "steamlink.log").read_text()
+    session["open"] = True
+    guard.press_start_playing(6, None, launch=2)
+    assert pressed == [["wtype", "-k", "Return"]]
+
+
+def test_guard_asks_lesson_gate_whether_the_game_session_is_open(tmp_path):
+    from http.server import BaseHTTPRequestHandler
+    guard = load_guard("guard7c", tmp_path)
+    assert guard.game_session_open() is True  # no answer: press as before
+    mode = {"mode": "game"}
+
+    class Mode(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = json.dumps(mode).encode()
+            self.send_response(200 if self.path == "/kiosk/mode" else 404)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Mode)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        guard.URL = f"http://127.0.0.1:{server.server_address[1]}"
+        assert guard.game_session_open() is True
+        mode["mode"] = "maintenance"
+        assert guard.game_session_open() is False
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_guard_never_counts_its_own_process_group(tmp_path):
+    """The guard shares a process group with the kiosk and its launcher script: only Steam Link's own program
+    files count there (e.g. Steam Link started from the desktop menu), never a script or a group member."""
+    guard = load_guard("guard3b", tmp_path)
+    mine = os.getpgid(0)
+    app = proc(50, "shell", SL + "/bin/shell", ["shell"], pgid=mine)
+    launcher = proc(51, "steamlink", "/usr/bin/bash", ["/bin/bash", "/usr/bin/steamlink"], pgid=mine)
+    assert guard.steamlink_processes([app, launcher]) == [app]
+    guard.remember_group(mine)  # a wrong number in the group file
+    assert guard.steamlink_processes([proc(60, "bash", "/usr/bin/bash", ["bash"], pgid=mine)]) == []
+    assert guard._group == 0
+
+
+def test_guard_counts_the_process_group_it_started(tmp_path):
+    guard = load_guard("guard4", tmp_path)
+    guard.remember_group(80)
+    launcher = proc(80, "steamlink", "/usr/bin/bash", ["/bin/bash", "/usr/bin/steamlink"])
+    update_window = proc(81, "zenity", "/usr/bin/zenity", ["zenity", "--progress"], pgid=80)
+    assert [p["pid"] for p in guard.steamlink_processes([launcher, update_window])] == [80, 81]
+    stranger = proc(82, "bash", "/usr/bin/bash", ["bash"], pgid=80)  # the number now belongs to someone else
+    assert guard.steamlink_processes([stranger]) == []
+    assert guard._group == 0 and not (tmp_path / "steamlink.pgid").exists()  # forgotten
+
+
+def test_guard_closes_steam_link_and_forces_it_if_needed(tmp_path, monkeypatch):
+    guard = load_guard("guard5", tmp_path)
+    app = proc(50, "shell", SL + "/bin/shell", ["shell"])
+    cec = proc(51, "steamlink-cec", SL + "/bin/steamlink-cec", ["steamlink-cec"], pgid=50)
+    alive, sent = [app, cec], []
+    guard.remember_group(50)
+    monkeypatch.setattr(guard, "processes", lambda: list(alive))
+    monkeypatch.setattr(guard, "CLOSE_WAIT", 0.3)
+
+    def fake_send(procs, group, sig):
+        sent.append(([p["pid"] for p in procs], group, sig))
+        alive.remove(cec) if sig == signal.SIGTERM else alive.clear()  # the app ignores the polite request
+
+    monkeypatch.setattr(guard, "send", fake_send)
+    guard.close_steamlink("the game closed on the PC")
+    assert sent == [([50, 51], 50, signal.SIGTERM), ([50], 50, signal.SIGKILL)]
+    assert guard._group == 0
+    log = (tmp_path / "steamlink.log").read_text()
+    assert "closing Steam Link (the game closed on the PC)" in log and "forcing shell (50)" in log
+    sent.clear()
+    guard.close_steamlink("again")  # nothing left: nothing sent
+    assert sent == []
+
+
+def test_guard_never_signals_its_own_process_group(tmp_path):
+    guard = load_guard("guard6", tmp_path)
+    calls = []
+    guard.os = NS(getpgid=lambda pid: 7, killpg=lambda group, sig: calls.append(("group", group)),
+                  kill=lambda pid, sig: calls.append(("pid", pid)))
+    guard.send([proc(50, "shell", SL + "/bin/shell", ["shell"])], 7, signal.SIGTERM)
+    guard.send([], 1, signal.SIGTERM)
+    guard.send([], 9, signal.SIGTERM)
+    assert calls == [("pid", 50), ("group", 9)]
+
+
+def test_guard_clears_what_an_earlier_steam_link_left_before_starting(tmp_path, monkeypatch):
+    guard = load_guard("guard6b", tmp_path)
+    cec = proc(51, "steamlink-cec", SL + "/bin/steamlink-cec", ["steamlink-cec"], pgid=50)
+    monkeypatch.setattr(guard, "processes", lambda: [cec])
+    sent = []
+    monkeypatch.setattr(guard, "send", lambda procs, group, sig: sent.append(([p["pid"] for p in procs], sig)))
+    guard.subprocess = NS(STDOUT=-2, Popen=lambda cmd, **k: NS(pid=4321, poll=lambda: None))
+    guard.launch_steamlink({"launch": True})
+    assert sent == [([51], signal.SIGTERM)] and guard._group == 4321
+
+
+def test_guard_presses_start_playing_once_steam_link_is_up(tmp_path, monkeypatch):
+    guard = load_guard("guard7", tmp_path)
+    guard.PROC = True
+    guard.time = NS(monotonic=time.monotonic, sleep=lambda seconds: None, strftime=time.strftime, ctime=time.ctime)
+    guard.shutil = NS(which=lambda name: "/usr/bin/" + name)
+    pressed = []
+    guard.subprocess = NS(run=lambda cmd, **k: pressed.append(cmd) or NS(returncode=0, stderr=""),
+                          SubprocessError=Exception)
+    up = iter([False, False, True])
+    monkeypatch.setattr(guard, "steamlink_app_up", lambda procs=None: next(up))
+    monkeypatch.setattr(guard, "steamlink_running", lambda procs=None: True)
+    monkeypatch.setattr(guard, "steamlink_processes", lambda procs=None: [])
+    client_log = tmp_path / "streaming_client.log"
+    client_log.write_text("Fri Dec 05 22:07:57 2025 UTC - an earlier session: Starting Streaming\n")
+    monkeypatch.setattr(guard, "CLIENT_LOGS", (client_log, tmp_path / "missing.log"))
+    guard.press_start_playing(6, guard.client_log_sizes())
+    assert pressed == [["wtype", "-k", "Return"]]
+    log = (tmp_path / "steamlink.log").read_text()
+    assert "Steam Link is up after" in log and "pressed Enter on Start Playing" in log
+    sizes = guard.client_log_sizes()
+    with open(client_log, "a") as f:
+        f.write("Fri Dec 05 22:08:01 2025 UTC - Starting Streaming\n")  # he pressed Start Playing himself
+    monkeypatch.setattr(guard, "steamlink_app_up", lambda procs=None: True)
+    guard.press_start_playing(6, sizes)
+    assert len(pressed) == 1 and "already streaming" in (tmp_path / "steamlink.log").read_text()
+    monkeypatch.setattr(guard, "steamlink_app_up", lambda procs=None: False)
+    monkeypatch.setattr(guard, "steamlink_running", lambda procs=None: False)  # he closed it first
+    guard.press_start_playing(6)
+    assert len(pressed) == 1 and "closed before its screen appeared" in (tmp_path / "steamlink.log").read_text()
+
+
+def test_guard_closes_steam_link_when_the_game_ends(tmp_path, monkeypatch):
+    guard = load_guard("guard8", tmp_path)
+    running = {"action": "none", "game": "running", "note": "the game is running"}
+    replies = iter([running, running, {"action": "close", "say": "", "reason": "the game closed on the PC",
+                                       "note": "the game closed, so Steam Link closes"}])
+    monkeypatch.setattr(guard, "check_game", lambda: next(replies))
+    closed, said = [], []
+    monkeypatch.setattr(guard, "close_steamlink", closed.append)
+    monkeypatch.setattr(guard, "say", said.append)
+    last = ""
+    for _ in range(3):
+        last = guard.game_check_once(last)
+    assert closed == ["the game closed on the PC"] and said == []
+    assert (tmp_path / "steamlink.log").read_text().count("gaming PC: the game is running") == 1
+    monkeypatch.setattr(guard, "check_game", lambda: {"action": "close", "say": "The game didn't start.",
+                                                      "reason": "the game did not start on the PC"})
+    guard.game_check_once("")
+    assert said == ["The game didn't start."]
+
+    def down():
+        raise OSError("Lesson Gate is restarting")
+
+    monkeypatch.setattr(guard, "check_game", down)
+    assert guard.game_check_once("same") == "same" and len(closed) == 2
+    monkeypatch.setattr(guard, "heartbeat", lambda steam: {"action": "none", "close_steamlink": True})
+    monkeypatch.setattr(guard, "steamlink_running", lambda procs=None: True)
+    guard.beat_once()  # the server says Steam Link outlived its game: close it
+    assert closed[-1] == "no game is open"
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self"), reason="needs Linux /proc")
+def test_guard_handles_a_steam_link_like_process_tree(tmp_path):
+    """Like on the Pi: a launcher script runs SteamLink/steamlink.sh, which starts a TV-remote helper and then
+    becomes the program 'shell'. The guard must see it, ignore the helper left behind and close everything.
+    Only processes this test started are looked at (never a real Steam Link on this computer)."""
+    import shutil as sh
+    sl = tmp_path / "home" / ".local" / "share" / "SteamLink"
+    (sl / "bin").mkdir(parents=True)
+    sh.copy(sh.which("sleep"), sl / "bin" / "shell")
+    sh.copy(sh.which("sleep"), sl / "bin" / "steamlink-cec")
+    (sl / "steamlink.sh").write_text('#!/bin/sh\nPATH="$(dirname "$0")/bin:$PATH"\nsteamlink-cec 60 &\nexec shell 60\n')
+    launcher = tmp_path / "bin" / "steamlink"
+    launcher.parent.mkdir()
+    launcher.write_text(f'#!/usr/bin/env sh\nexec "{sl}/steamlink.sh"\n')  # like /usr/bin/steamlink's env bash
+    for script in (sl / "steamlink.sh", launcher):
+        script.chmod(0o755)
+    guard = load_guard("guard9", tmp_path)
+    guard.PROC = True
+    guard.STEAMLINK_COMMAND = [str(launcher)]
+    every_process = guard.processes
+    guard.processes = lambda: [p for p in every_process()
+                               if guard._launcher and p["pgid"] == guard._launcher.pid]
+
+    def wait_for(condition):
+        deadline = time.monotonic() + 10
+        while not condition() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return condition()
+
+    try:
+        guard.launch_steamlink({"launch": True})
+        assert wait_for(lambda: guard.steamlink_app_up() and len(guard.steamlink_processes()) == 2)
+        assert sorted(p["name"] for p in guard.steamlink_processes()) == ["shell", "steamlink-cec"]
+        app = next(p for p in guard.steamlink_processes() if p["name"] == "shell")
+        os.kill(app["pid"], signal.SIGTERM)  # he quits Steam Link from its menu; the helper stays behind
+        assert wait_for(lambda: not guard.steamlink_running())
+        assert [p["name"] for p in guard.steamlink_processes()] == ["steamlink-cec"]
+        guard.close_steamlink("test")
+        assert wait_for(lambda: guard.steamlink_processes() == [])
+    finally:
+        for p in guard.processes():
+            os.kill(p["pid"], signal.SIGKILL)
+        if guard._launcher:
+            guard._launcher.wait(5)

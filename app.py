@@ -5,6 +5,7 @@ Application logic lives here; presentation lives in templates/ and static/.
 import base64
 import hashlib
 import hmac
+import http.client
 import json
 import os
 import random
@@ -158,6 +159,11 @@ def init_schema(c: sqlite3.Connection) -> None:
     add_column(c, "questions", "source_url", "text default ''")
     add_column(c, "rounds", "passage_id", "integer")
     add_column(c, "websites", "scope", "text default 'domain'")
+    add_column(c, "reward_sessions", "app_id", "text default ''")
+    add_column(c, "reward_sessions", "game_asked", "real")   # when the gaming PC was asked to start the game
+    add_column(c, "reward_sessions", "game_seen", "real")    # last time the PC said the game was running
+    add_column(c, "reward_sessions", "game_gone", "real")    # first check that found it gone after it had run
+    add_column(c, "reward_sessions", "gone_checks", "integer default 0")  # checks in a row that found it gone
     # Retire the removed handwriting mission type.
     c.execute("delete from missions where kind='handwriting'")
     legacy = {r["key"]: r["value"] for r in c.execute("select key, value from settings")}
@@ -529,15 +535,23 @@ def open_session(c):
     return c.execute("select * from reward_sessions where ended_at is null order by id desc limit 1").fetchone()
 
 
-def end_session(c, reason: str) -> None:
+def end_session(c, reason: str) -> str:
+    """End the open reward session. Returns its Steam game's App ID when it was a game ("" otherwise), so the
+    caller can tell the gaming PC once this is saved (cancel_launch_later)."""
+    session = open_session(c)
     c.execute("update reward_sessions set ended_at=?, end_reason=? where ended_at is null",
               (datetime.now().isoformat(timespec="seconds"), reason))
+    return (session["app_id"] or "") if session and session["service"] == "games" else ""
 
 
-def start_session(c, service: str, label: str, pause_key: str = "") -> None:
-    end_session(c, "switched")
-    c.execute("insert into reward_sessions(day, service, label, pause_key, started_ts, last_seen) values(?,?,?,?,?,?)",
-              (today(), service, label, pause_key, now_ts(), now_ts()))
+def start_session(c, service: str, label: str, pause_key: str = "", app_id: str = "") -> str:
+    """app_id: the Steam game the gaming PC was just asked to start (its start time is game_asked).
+    Returns the game of the session this one replaces, as end_session does."""
+    ended = end_session(c, "switched")
+    c.execute("insert into reward_sessions(day, service, label, pause_key, started_ts, last_seen, app_id, game_asked) "
+              "values(?,?,?,?,?,?,?,?)",
+              (today(), service, label, pause_key, now_ts(), now_ts(), app_id, now_ts() if app_id else None))
+    return ended
 
 
 def require_reward_access(c, service: str) -> None:
@@ -550,8 +564,9 @@ def require_reward_access(c, service: str) -> None:
 
 
 def steamlink_process_name() -> str:
+    """The configured Steam Link program's name (the guard matches it against command lines, so not cut short)."""
     command = shlex.split(os.getenv("STEAMLINK_COMMAND", "steamlink")) or ["steamlink"]
-    return os.path.basename(command[0])[:15]
+    return os.path.basename(command[0])
 
 
 def gaming_pc() -> dict:
@@ -572,11 +587,14 @@ def call_gaming_pc(path: str, body: dict, timeout: float) -> dict:
     request = urllib.request.Request(
         pc["url"] + path, data=json.dumps(body).encode(), method="POST",
         headers={"Content-Type": "application/json", "Authorization": "Bearer " + pc["token"]})
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        try:
-            return json.load(response)
-        except ValueError:
-            return {}
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            try:
+                return json.load(response)
+            except ValueError:
+                return {}
+    except http.client.HTTPException as error:  # a cut-off or garbled reply: same as no answer
+        raise urllib.error.URLError(error)
 
 
 def pause_game_on_pc(key: str) -> None:
@@ -624,21 +642,25 @@ async def kiosk_heartbeat(request: Request):
     except ValueError:
         data = {}
     steam_running = bool(isinstance(data, dict) and data.get("steamlink_running"))
-    pause_key = ""
+    pause_key = cancel_app = ""
     with database() as c:
         set_setting(c, "guard_seen", str(int(now_ts())))
+        guard = data.get("guard") if isinstance(data, dict) else None
+        set_setting(c, "guard_version", str(guard if isinstance(guard, int) and not isinstance(guard, bool) else 1))
         reply = {"active": False, "action": "none", "steamlink_process": steamlink_process_name()}
-        if in_maintenance(c):  # the guard closes the kiosk browser; kiosk.sh waits instead of reopening it
-            if open_session(c):
-                end_session(c, "maintenance")
+        maintenance = in_maintenance(c)
+        if maintenance:  # the guard closes the kiosk browser; kiosk.sh waits instead of reopening it
+            cancel_app = end_session(c, "maintenance")
             reply["action"] = "maintenance"
-            sync_url_policy(c)
-            return reply
-        session = open_session(c)
+        session = None if maintenance else open_session(c)
         if session and session["service"] == "games" and not steam_running \
                 and now_ts() - session["started_ts"] > STEAM_START_GRACE:
-            end_session(c, "closed")
+            cancel_app = end_session(c, "closed")  # he quit Steam Link (perhaps before the game even started)
             session = None
+        if steam_running and not maintenance and not (session and session["service"] == "games"):
+            # No game is open (it ended, or a close was missed): Steam Link must not keep streaming behind the
+            # kiosk. Outside maintenance mode only, so a parent can still use it on the desktop.
+            reply["close_steamlink"] = True
         if session:
             gap = min(max(0.0, now_ts() - session["last_seen"]), HEARTBEAT_CAP)
             c.execute("update reward_sessions set seconds=seconds+?, last_seen=? where id=?",
@@ -647,7 +669,7 @@ async def kiosk_heartbeat(request: Request):
             reply.update(active=True, service=session["service"], remaining=remaining)
             paused = reward_paused_reason(c, session)
             if paused or (remaining is not None and remaining <= 0):
-                end_session(c, "parent_paused" if paused else "time_up")
+                cancel_app = end_session(c, "parent_paused" if paused else "time_up")
                 log(c, f"Reward closed: {paused} ({session['label']})" if paused
                     else f"Reward time used up ({session['label']})")
                 pause_key = session["pause_key"] if session["service"] == "games" else ""
@@ -662,6 +684,7 @@ async def kiosk_heartbeat(request: Request):
         sync_url_policy(c)
     if pause_key:
         pause_game_on_pc(pause_key)  # outside the database transaction; may take a few seconds
+    cancel_launch_later(cancel_app)
     return reply
 
 
@@ -1089,9 +1112,11 @@ def speech_response(text: str, slow: bool) -> Response:
 def youtube_kids():
     with database() as c:
         require_reward_access(c, "youtube")
-        start_session(c, "youtube", "YouTube")
+        ended = start_session(c, "youtube", "YouTube")
         log(c, "YouTube opened")
-        return RedirectResponse(youtube_destination(c), status_code=302)
+        destination = youtube_destination(c)
+    cancel_launch_later(ended)  # it replaced a game session
+    return RedirectResponse(destination, status_code=302)
 
 
 @app.get("/site/{site_id}")
@@ -1102,18 +1127,22 @@ def open_site(site_id: int):
         site = c.execute("select * from websites where id=? and enabled=1", (site_id,)).fetchone()
         if not site or not valid_url(site["url"]):
             raise HTTPException(404, "That website is not available.")
-        start_session(c, "website", site["name"])
+        ended = start_session(c, "website", site["name"])
         log(c, f"Website opened: {site['name']}")
-        return RedirectResponse(site["url"], status_code=302)
+        url = site["url"]
+    cancel_launch_later(ended)  # it replaced a game session
+    return RedirectResponse(url, status_code=302)
 
 
 _steamlink_process = None
 
 
 def notify_gaming_pc(app_id: str) -> None:
-    """Ask the helper on the gaming PC to start one Steam game."""
+    """Ask the helper on the gaming PC to start one Steam game. Helper version 3 waits until Steam Link has
+    connected, so the game opens on top of Big Picture (which Steam opens for the stream) rather than under it;
+    older helpers ignore after_stream and start the game at once."""
     try:
-        call_gaming_pc("/launch", {"app_id": app_id}, 8)
+        call_gaming_pc("/launch", {"app_id": app_id, "after_stream": True}, 8)
     except ValueError:
         raise HTTPException(500, "The gaming PC needs a parent's attention.")
     except (urllib.error.URLError, OSError):
@@ -1156,6 +1185,143 @@ def kiosk_launch_request(request: Request):
     if now_ts() - float(pending.get("ts", 0)) > 60:
         return {}  # stale: the child has moved on
     return {"launch": True, "autostart": bool(pending.get("autostart")), "delay": int(pending.get("delay", 6))}
+
+
+# --------------------------------------------------------------------------
+# Back to Lesson Gate when the game ends: the guard asks every 5 seconds, and Lesson Gate asks the
+# gaming-PC helper whether that game is still running (helper version 2 or later; 3 is the current one).
+# --------------------------------------------------------------------------
+HELPER_VERSION = 3          # current helper: waits for Steam Link, keeps the game in front, reads Steam's logs
+GAME_GONE_SECONDS = 10      # the game must stay closed this long...
+GAME_GONE_CHECKS = 3        # ...over this many checks in a row (5 s apart) before Steam Link closes
+GAME_START_TIMEOUT = 240    # close if the game never starts (only when the helper is sure; an update restarts it)
+GAME_UPDATE_LIMIT = 600     # but don't keep him waiting longer than this for Steam to update the game
+GUARD_VERSION = 2           # reward_guard.py's version; an older one still running needs the Pi restarted
+
+
+def game_status_on_pc(app_id: str):
+    """What the gaming-PC helper says about this game, or None when it can't tell (an older helper, a PC that
+    isn't Windows, or no answer). None never closes anything."""
+    try:
+        reply = call_gaming_pc("/status", {"app_id": app_id}, 4)
+    except (ValueError, urllib.error.URLError, OSError):  # HTTPError (e.g. 404 from an older helper) included
+        return None
+    if not isinstance(reply, dict) or not reply.get("known"):
+        return None
+    try:
+        version = int(reply.get("version") or 2)
+    except (TypeError, ValueError, OverflowError):
+        version = 2
+    return {"running": bool(reply.get("running")), "updating": bool(reply.get("updating")),
+            # Helper 3 says not_started only when every sign agrees: it started the game, Steam logged no process
+            # for it since, the registry doesn't say it runs, and Big Picture or the desktop is in front.
+            "sure_not_started": version >= 3 and reply.get("not_started") is True
+            and str(reply.get("running_app_id") or "").lstrip("0") != app_id.lstrip("0"),
+            # Steam started a process for it since the request (it may have closed again right away)
+            "started": reply.get("started") is True,
+            "steam_running": reply.get("steam_running") if isinstance(reply.get("steam_running"), bool) else None,
+            "other_game": bool(reply.get("other_game")),
+            "stream": reply.get("stream") if isinstance(reply.get("stream"), bool) else None,
+            "launch": str(reply.get("launch") or "")[:200]}
+
+
+def cancel_launch_on_pc(app_id: str) -> None:
+    """A game session ended: ask the helper (3+) not to start that game any more if it still waits for Steam
+    Link, and to stop putting it in front of Big Picture. A game that is running is left alone."""
+    try:
+        call_gaming_pc("/cancel", {"app_id": app_id}, 4)
+    except (ValueError, urllib.error.URLError, OSError):
+        pass
+
+
+def cancel_launch_later(app_id: str) -> None:
+    """cancel_launch_on_pc in the background, called once the session's end is saved. For every games
+    session that ends, except one replaced by play(): its /launch has already replaced the helper's job, and
+    for the same game a cancel would stop the new one."""
+    if app_id:
+        threading.Thread(target=cancel_launch_on_pc, args=(app_id,), daemon=True).start()
+
+
+def game_exit_return_on(c) -> bool:
+    return get_setting(c, "game_exit_return", "1") == "1"
+
+
+def game_exit_return_setting() -> bool:
+    with database() as c:
+        return game_exit_return_on(c)
+
+
+@app.get("/kiosk/game-check")
+def kiosk_game_check(request: Request):
+    """Polled by the guard every 5 seconds. Pi only. Answers {"action": "close"} once the game has ended on
+    the PC (or never started), after ending the session, so the kiosk comes back."""
+    if not is_local(request):
+        raise HTTPException(403)
+    with database() as c:
+        session = open_session(c)
+        if not (session and session["service"] == "games" and session["app_id"] and session["game_asked"]
+                and game_exit_return_on(c)):
+            return {"action": "none"}
+        session_id, app_id = session["id"], session["app_id"]
+    status = game_status_on_pc(app_id)  # outside the database transaction; may take a few seconds
+    reply = game_check_answer(session_id, status)
+    if reply["action"] == "close":
+        cancel_launch_later(app_id)  # the session has ended: the PC can stop waiting for or watching the game
+    return reply
+
+
+def game_check_answer(session_id: int, status) -> dict:
+    """kiosk_game_check's answer for this session, given what the gaming PC said (None: it can't tell)."""
+    now = now_ts()
+    with database() as c:
+        session = open_session(c)
+        if not session or session["id"] != session_id:
+            return {"action": "none"}
+        if status is None:  # can't tell: only checks in a row that find the game gone may close it
+            c.execute("update reward_sessions set game_gone=null, gone_checks=0 where id=?", (session_id,))
+            return {"action": "none", "game": "unknown",
+                    "note": "its helper can't tell whether the game is running (an older helper, or no answer)"}
+        launch = f" ({status['launch']})" if status["launch"] else ""
+        stream = {"stream": status["stream"]}  # has the PC seen Steam Link connect? (the guard then won't press Enter)
+        if status["running"]:
+            c.execute("update reward_sessions set game_seen=?, game_gone=null, gone_checks=0 where id=?",
+                      (now, session_id))
+            return {"action": "none", "game": "running", "note": "the game is running" + launch, **stream}
+        seen = bool(session["game_seen"])
+        if not seen and status["updating"]:  # Steam is updating the game first: wait for it, but not forever
+            if now - session["started_ts"] >= GAME_UPDATE_LIMIT:
+                end_session(c, "game_updating")
+                log(c, f"The game was still updating on the PC; back to Lesson Gate ({session['label']})")
+                return {"action": "close", "service": "games", "game": "updating",
+                        "say": "The game is still updating on the gaming PC. Pick something else, or try it later.",
+                        "reason": "the game was still updating", "note": "the game is still updating, so Steam Link closes"}
+            c.execute("update reward_sessions set game_asked=? where id=?", (now, session_id))
+            return {"action": "none", "game": "updating", "note": "Steam is updating the game first", **stream}
+        if seen or status["started"]:  # it ran (perhaps only between two checks) and is gone now
+            if not seen:
+                c.execute("update reward_sessions set game_seen=? where id=?", (now, session_id))
+            gone_since, checks = session["game_gone"] or now, (session["gone_checks"] or 0) + 1
+            c.execute("update reward_sessions set game_gone=?, gone_checks=? where id=?",
+                      (gone_since, checks, session_id))
+            if checks < GAME_GONE_CHECKS or now - gone_since < GAME_GONE_SECONDS:
+                return {"action": "none", "game": "closing", "note": "the game has closed; making sure", **stream}
+            end_session(c, "game_closed")
+            log(c, f"Game closed on the PC; back to Lesson Gate ({session['label']})")
+            return {"action": "close", "service": "games", "say": "", "game": "closed",
+                    "reason": "the game closed on the PC", "note": "the game closed, so Steam Link closes"}
+        if not status["sure_not_started"] or now - session["game_asked"] < GAME_START_TIMEOUT:
+            return {"action": "none", "game": "starting", "note": "waiting for the game to start" + launch, **stream}
+        end_session(c, "game_not_started")
+        log(c, f"The game did not start on the PC; back to Lesson Gate ({session['label']}"
+               + (f"; the PC said: {status['launch']}" if status["launch"] else "") + ")")
+        if status["steam_running"] is False:
+            say = "Steam isn't running on the gaming PC. Ask a parent for help."
+        elif status["other_game"]:
+            say = "Another game is still open on the gaming PC, so this one couldn't start. Ask a parent for help."
+        else:
+            say = "The game didn't start. Pick something else, or ask a parent for help."
+        return {"action": "close", "service": "games", "say": say, "game": "not started",
+                "reason": "the game did not start on the PC", "note": "the game never started, so Steam Link closes"}
 
 
 @app.get("/parent/steamlink-log", response_class=Response)
@@ -1233,7 +1399,8 @@ def steam_app_id(value: str):
     """Accept a numeric App ID or a store.steampowered.com/app/<id> link."""
     value = (value or "").strip()
     match = re.fullmatch(r"\d{1,10}", value) or re.search(r"steampowered\.com/app/(\d{1,10})", value)
-    return (match.group(1) if match.groups() else match.group(0)) if match else None
+    # '0440' is App ID 440 (Steam's logs and the gaming PC's helper write it without leading zeros)
+    return str(int(match.group(1) if match.groups() else match.group(0))) if match else None
 
 
 @app.post("/play/{game_id}")
@@ -1253,7 +1420,8 @@ def play(game_id: int):
             set_setting(c, "steamlink_launch", json.dumps({"ts": now_ts(), "autostart": enabled, "delay": delay}))
         elif open_steam_link() and enabled:  # fallback when the guard isn't running
             schedule_start_playing(delay)
-        start_session(c, "games", game["name"], game["pause_key"] or "")
+        # No cancel for a game session this replaces: the /launch above already replaced the PC's job.
+        start_session(c, "games", game["name"], game["pause_key"] or "", app_id=game["app_id"])
         log(c, f"Game started: {game['name']}")
     close_kiosk_browser()  # Steam Link must be the only window; the kiosk returns when the game ends
     return {"message": f"Starting {game['name']}..."}
@@ -1295,6 +1463,13 @@ def weekly_report(c) -> dict:
     }
 
 
+def setting_number(c, key: str, default: int) -> int:
+    try:
+        return int(get_setting(c, key, str(default)) or default)
+    except ValueError:
+        return default
+
+
 def screen_time_summary(c) -> dict:
     remaining = remaining_seconds(c)
     seen = int(get_setting(c, "guard_seen", "0") or 0)
@@ -1304,6 +1479,7 @@ def screen_time_summary(c) -> dict:
         "remaining": None if remaining is None else int((remaining + 59) // 60),
         "session": dict(session) if session else None,
         "guard_ok": now_ts() - seen < 120,
+        "guard_old": now_ts() - seen < 120 and setting_number(c, "guard_version", 1) < GUARD_VERSION,
         "guard_seen": datetime.fromtimestamp(seen).isoformat(timespec="minutes") if seen else "never",
     }
 
@@ -2761,6 +2937,7 @@ def gaming_pc_summary() -> dict:
         "token_hint": ("…" + pc["token"][-4:]) if len(pc["token"]) >= 12 else ("set" if pc["token"] else ""),
         "configured": valid_url(pc["url"]) and bool(pc["token"]),
         "steamlink_command": os.getenv("STEAMLINK_COMMAND", "steamlink"),
+        "exit_return": game_exit_return_setting(),
         "autostart": steamlink_autostart()[0],
         "autostart_delay": steamlink_autostart()[1],
         "wtype_installed": bool(shutil.which("wtype")),
@@ -2806,6 +2983,15 @@ def toggle_steamlink_autostart():
     return back("games")
 
 
+@app.post("/parent/gaming-pc/exit-return/toggle", dependencies=[Depends(parent_post)])
+def toggle_game_exit_return():
+    with database() as c:
+        now = not game_exit_return_on(c)
+        set_setting(c, "game_exit_return", "1" if now else "0")
+        log(c, f"Back to Lesson Gate when a game closes: {'on' if now else 'off'}")
+    return back("games")
+
+
 @app.post("/parent/gaming-pc/new-token", dependencies=[Depends(parent_post)])
 def new_gaming_pc_token(request: Request):
     token = secrets.token_urlsafe(24)
@@ -2829,7 +3015,17 @@ def toggle_game_launching():
 def test_gaming_pc(request: Request):
     try:
         reply = call_gaming_pc("/ping", {}, 5)
-        message = "Connected to the gaming PC" + (f" ({reply['computer']})" if reply.get("computer") else "") + "."
+        reply = reply if isinstance(reply, dict) else {}
+        try:
+            version = int(reply.get("version") or 1)
+        except (TypeError, ValueError, OverflowError):
+            version = 1
+        message = ("Connected to the gaming PC" + (f" ({reply['computer']})" if reply.get("computer") else "")
+                   + f", helper version {version}.")
+        if version < HELPER_VERSION:
+            message += (" That helper is older: it starts the game before Steam Link connects, and Lesson Gate may"
+                        " not notice when the game closes. Copy the latest scripts/steam_host_helper.py to the PC"
+                        " and restart the helper.")
     except ValueError as error:
         message = f"Not tested: {error}."
     except urllib.error.HTTPError as error:
@@ -3004,11 +3200,11 @@ def start_maintenance(request: Request, minutes: int = Form(60)):
         raise HTTPException(400, "Choose 5 to 480 minutes")
     with database() as c:
         set_setting(c, "maintenance_until", str(now_ts() + minutes * 60))
-        if open_session(c):
-            end_session(c, "maintenance")
+        ended = end_session(c, "maintenance")
         log(c, f"Maintenance mode started for {minutes} minutes")
         sync_url_policy(c)
         until = maintenance_summary(c)["until"]
+    cancel_launch_later(ended)  # a game he picked must not start on the PC now
     request.session["flash"] = (f"Maintenance mode is on until {until}. The kiosk closes within about 15 seconds. "
                                 "Double-click 'Start Lesson Gate' on the Pi's desktop when you're done.")
     return back("today")

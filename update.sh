@@ -3,6 +3,21 @@
 # profile ($HOME/.config/lesson-gate-chromium) untouched.
 set -euo pipefail
 
+# The screen-time guard runs in the desktop session (scripts/kiosk.sh runs "python3 <path>/reward_guard.py");
+# stop it so the kiosk loop restarts it with the new code within a few seconds. Only that program is signalled
+# (not, say, an editor that has the file open), also when one of the two paths goes through a symlink.
+stop_guard() {
+  local guard pid script
+  guard="$(realpath -- "$APP_DIR/scripts/reward_guard.py")"
+  for pid in $(pgrep -u "$(id -un)" -x python3 || true); do
+    script="$(tr '\0' '\n' 2>/dev/null < "/proc/$pid/cmdline" | sed -n 2p || true)"
+    case "$script" in /*) ;; ?*) script="/proc/$pid/cwd/$script" ;; esac   # relative to that program's folder
+    if [ -n "$script" ] && [ "$(realpath -q -- "$script" 2>/dev/null || true)" = "$guard" ]; then
+      kill "$pid" 2>/dev/null || true
+    fi
+  done
+}
+
 main() {
   APP_DIR="$(cd "$(dirname "$0")" && pwd)"
   BRANCH="${LESSON_GATE_BRANCH:-main}"
@@ -32,6 +47,7 @@ main() {
   fi
 
   sudo systemctl restart lesson-gate
+  stop_guard
   for _ in $(seq 1 15); do
     if systemctl is-active --quiet lesson-gate && curl -fs -o /dev/null http://127.0.0.1:8000/; then  # quiet while the app is still starting
       echo "Lesson Gate updated and running."; return 0

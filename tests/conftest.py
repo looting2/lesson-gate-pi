@@ -6,6 +6,8 @@ import tempfile
 # Must be set before app is imported so it never touches the real data folder.
 os.environ["LESSON_GATE_DATA"] = tempfile.mkdtemp(prefix="lesson-gate-import-")
 os.environ.update(PARENT_PASSWORD="test-password", PARENT_PIN="13579", SECRET_KEY="test-secret-key-for-sessions")
+# Never the checkout's real gaming PC: app.py loads .env, which doesn't replace values that are already set.
+os.environ.update(STEAM_HOST_URL="", STEAM_HOST_TOKEN="", ALLOW_STEAM_LAUNCH="")
 
 import pytest
 from fastapi.testclient import TestClient
@@ -25,6 +27,7 @@ def data_dir(tmp_path, monkeypatch):
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     lesson_app._failed_logins.clear()
     monkeypatch.setattr(lesson_app, "close_kiosk_browser", lambda: None)  # never touch real processes
+    monkeypatch.setattr(lesson_app, "cancel_launch_on_pc", lambda app_id: None)  # nor a real gaming PC
     return tmp_path
 
 

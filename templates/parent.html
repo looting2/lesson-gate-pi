@@ -86,6 +86,8 @@
           {% if screen.session %}Now: <span class="badge ok">{{ screen.session.label }}</span>{% endif %}</p>
         {% if not screen.guard_ok %}
           <p class="error">The screen-time guard on the Pi has not checked in recently (last: {{ screen.guard_seen }}). Reward time is not being counted. Reboot the Pi or check scripts/kiosk.sh.</p>
+        {% elif screen.guard_old %}
+          <p class="error">The Pi is still running the screen-time guard from before the last update, so games don't return to Lesson Gate yet. Restart the Pi (sudo reboot) to finish the update.</p>
         {% endif %}
         <form action="/parent/time/add" method="post" class="row">
           <input type="hidden" name="csrf_token" value="{{ csrf }}">
@@ -244,6 +246,11 @@
         {% if pc_test %}
           <p class="test-result {{ 'ok' if pc_test.ok else 'bad' }}" role="status" id="pc-test-result">{{ pc_test.message }} <small>({{ pc_test.at }})</small></p>
         {% endif %}
+        <div class="switch-row" style="margin-top:12px">
+          <b>Back to Lesson Gate when the game closes</b>
+          {{ switch('/parent/gaming-pc/exit-return/toggle', pc.exit_return, 'On' if pc.exit_return else 'Off (he closes Steam Link himself)', csrf) }}
+        </div>
+        <p class="hintline">Closes Steam Link about 15 seconds after the game ends on the PC, so his reward screen comes back. Needs helper version 3 on the PC (Test connection shows the version).</p>
         <div class="switch-row" style="margin-top:12px">
           <b>Start streaming automatically</b>
           {{ switch('/parent/gaming-pc/autostart/toggle', pc.autostart, 'On' if pc.autostart else 'Off (he presses Start Playing)', csrf) }}
