@@ -3504,7 +3504,10 @@ def test_guard_handles_a_steam_link_like_process_tree(tmp_path):
     (sl / "bin").mkdir(parents=True)
     sh.copy(sh.which("sleep"), sl / "bin" / "shell")
     sh.copy(sh.which("sleep"), sl / "bin" / "steamlink-cec")
-    (sl / "steamlink.sh").write_text('#!/bin/sh\nPATH="$(dirname "$0")/bin:$PATH"\nsteamlink-cec 60 &\nexec shell 60\n')
+    # The copies are started with argv[0] "sleep": a multicall coreutils (uutils, the default since Ubuntu 25.10)
+    # picks its job from that name. Their process names still come from the file names, shell and steamlink-cec.
+    (sl / "steamlink.sh").write_text('#!/bin/bash\nbin="$(dirname "$0")/bin"\n(exec -a sleep "$bin/steamlink-cec" 60) &\n'
+                                     'exec -a sleep "$bin/shell" 60\n')
     launcher = tmp_path / "bin" / "steamlink"
     launcher.parent.mkdir()
     launcher.write_text(f'#!/usr/bin/env sh\nexec "{sl}/steamlink.sh"\n')  # like /usr/bin/steamlink's env bash
