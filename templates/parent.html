@@ -260,7 +260,7 @@
           <label>Press Start Playing after <input type="number" name="delay" min="3" max="30" value="{{ pc.autostart_delay }}" style="width:90px"> seconds</label>
           <button class="secondary">Save delay</button>
         </form>
-        {% if pc.autostart and not pc.wtype_installed %}<p class="error">Auto-start needs wtype on the Pi: sudo apt install -y wtype</p>{% endif %}
+        {% if pc.autostart and not pc.keyboard_ok %}<p class="error">To press Start Playing, Lesson Gate needs a one-time setup on the Pi: <code>cd ~/lesson-gate-pi && sudo ./scripts/allow_virtual_keyboard.sh</code></p>{% endif %}
         <p><small>Steam Link command on the Pi: <code>{{ pc.steamlink_command }}</code> (set in .env for safety).
           <a href="/parent/steamlink-log" target="_blank" rel="noopener">View Steam Link log</a></small></p>
       </article>
@@ -278,6 +278,7 @@
       </article>
       {% for g in games %}
         <article class="card">
+          <img src="/game-art/{{ g.id }}" alt="" width="184" height="86" style="border-radius:8px;object-fit:cover" onerror="this.remove()">
           <h3>{{ g.name }} <span class="badge {{ 'ok' if g.enabled }}">{{ 'on' if g.enabled else 'off' }}</span></h3>
           <p>Steam App ID {{ g.app_id }}</p>
           <form action="/parent/games/{{ g.id }}/pause-key" method="post" class="row">

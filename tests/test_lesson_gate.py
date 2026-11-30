@@ -1814,18 +1814,41 @@ def test_autostart_switch_and_delay(parent, monkeypatch):
     assert scheduled == [9]
 
 
-def test_press_start_playing_uses_wtype_on_the_desktop(monkeypatch, tmp_path):
-    (tmp_path / "wayland-0").touch()
-    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
-    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
-    monkeypatch.setattr(lesson_app.shutil, "which", lambda name: "/usr/bin/" + name)
+def test_press_start_playing_uses_a_real_enter_key(monkeypatch):
     monkeypatch.setattr(lesson_app, "steamlink_running", lambda: True)
     calls = []
-    monkeypatch.setattr(lesson_app.subprocess, "run", lambda cmd, **k: calls.append((cmd, k["env"])))
-    assert lesson_app.press_start_playing(0) is True
-    assert calls[0][0] == ["/usr/bin/wtype", "-k", "Return"] and calls[0][1]["WAYLAND_DISPLAY"] == "wayland-0"
+    monkeypatch.setattr(lesson_app.virtual_keyboard, "press_enter", lambda: calls.append("Enter") or "")
+    assert lesson_app.press_start_playing(0) is True and calls == ["Enter"]
     monkeypatch.setattr(lesson_app, "steamlink_running", lambda: False)  # closed before the delay ended
-    assert lesson_app.press_start_playing(0) is False and len(calls) == 1
+    assert lesson_app.press_start_playing(0) is False and calls == ["Enter"]
+
+
+def test_virtual_keyboard_presses_enter_through_uinput(monkeypatch):
+    """A real keyboard (Linux uinput) with Enter = key code 28, pressed and released, then removed. Nothing here
+    touches this computer's /dev/uinput: the system calls are recorded instead."""
+    import struct
+    from scripts import virtual_keyboard as vk
+    calls = []
+    monkeypatch.setattr(vk.os, "open", lambda path, flags: calls.append(("open", path)) or 99)
+    monkeypatch.setattr(vk.os, "write", lambda fd, data: calls.append(("write", data)) or len(data))
+    monkeypatch.setattr(vk.os, "close", lambda fd: calls.append(("close", fd)))
+    monkeypatch.setattr(vk.fcntl, "ioctl", lambda fd, request, arg=0: calls.append(("ioctl", request, arg)))
+    monkeypatch.setattr(vk.time, "sleep", lambda seconds: None)
+    assert vk.press_enter() == ""
+    assert calls[0] == ("open", "/dev/uinput") and calls[-1] == ("close", 99)
+    ioctls = [c[1:] for c in calls if c[0] == "ioctl"]
+    assert ioctls[0] == (vk.UI_SET_EVBIT, vk.EV_KEY) and (vk.UI_SET_KEYBIT, 28) in ioctls
+    assert ioctls.index((vk.UI_DEV_CREATE, 0)) < len(ioctls) - 1 and ioctls[-1] == (vk.UI_DEV_DESTROY, 0)
+    writes = [c[1] for c in calls if c[0] == "write"]
+    assert len(writes[0]) == struct.calcsize("80s4HI256i") and writes[0].startswith(b"Lesson Gate")
+    keys = [struct.unpack("llHHi", w)[2:] for w in writes[1:]]
+    assert keys == [(1, 28, 1), (0, 0, 0), (1, 28, 0), (0, 0, 0)]  # Enter down, report, Enter up, report
+
+    def denied(path, flags):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(vk.os, "open", denied)
+    assert "allow_virtual_keyboard.sh" in vk.press_enter()
 
 
 def load_guard(name, tmp_path):
@@ -3297,10 +3320,8 @@ def test_guard_presses_start_playing_only_for_its_own_steam_link(tmp_path, monke
     guard = load_guard("guard7b", tmp_path)
     guard.PROC = False  # (no waiting for Steam Link's own program here)
     guard.time = NS(monotonic=time.monotonic, sleep=lambda seconds: None, strftime=time.strftime, ctime=time.ctime)
-    guard.shutil = NS(which=lambda name: "/usr/bin/" + name)
     pressed = []
-    guard.subprocess = NS(run=lambda cmd, **k: pressed.append(cmd) or NS(returncode=0, stderr=""),
-                          SubprocessError=Exception)
+    monkeypatch.setattr(guard.virtual_keyboard, "press_enter", lambda: pressed.append("Enter") or "")
     monkeypatch.setattr(guard, "steamlink_running", lambda procs=None: True)
     session = {"open": True}
     monkeypatch.setattr(guard, "game_session_open", lambda: session["open"])
@@ -3312,7 +3333,7 @@ def test_guard_presses_start_playing_only_for_its_own_steam_link(tmp_path, monke
     assert pressed == [] and "the game session has ended" in (tmp_path / "steamlink.log").read_text()
     session["open"] = True
     guard.press_start_playing(6, None, launch=2)
-    assert pressed == [["wtype", "-k", "Return"]]
+    assert pressed == ["Enter"]
 
 
 def test_guard_asks_lesson_gate_whether_the_game_session_is_open(tmp_path):
@@ -3418,10 +3439,8 @@ def test_guard_presses_start_playing_once_steam_link_is_up(tmp_path, monkeypatch
     guard = load_guard("guard7", tmp_path)
     guard.PROC = True
     guard.time = NS(monotonic=time.monotonic, sleep=lambda seconds: None, strftime=time.strftime, ctime=time.ctime)
-    guard.shutil = NS(which=lambda name: "/usr/bin/" + name)
     pressed = []
-    guard.subprocess = NS(run=lambda cmd, **k: pressed.append(cmd) or NS(returncode=0, stderr=""),
-                          SubprocessError=Exception)
+    monkeypatch.setattr(guard.virtual_keyboard, "press_enter", lambda: pressed.append("Enter") or "")
     up = iter([False, False, True])
     monkeypatch.setattr(guard, "steamlink_app_up", lambda procs=None: next(up))
     monkeypatch.setattr(guard, "steamlink_running", lambda procs=None: True)
@@ -3430,7 +3449,7 @@ def test_guard_presses_start_playing_once_steam_link_is_up(tmp_path, monkeypatch
     client_log.write_text("Fri Dec 05 22:07:57 2025 UTC - an earlier session: Starting Streaming\n")
     monkeypatch.setattr(guard, "CLIENT_LOGS", (client_log, tmp_path / "missing.log"))
     guard.press_start_playing(6, guard.client_log_sizes())
-    assert pressed == [["wtype", "-k", "Return"]]
+    assert pressed == ["Enter"]
     log = (tmp_path / "steamlink.log").read_text()
     assert "Steam Link is up after" in log and "pressed Enter on Start Playing" in log
     sizes = guard.client_log_sizes()
@@ -3519,3 +3538,79 @@ def test_guard_handles_a_steam_link_like_process_tree(tmp_path):
             os.kill(p["pid"], signal.SIGKILL)
         if guard._launcher:
             guard._launcher.wait(5)
+
+
+# ---- game pictures from Steam -----------------------------------------------
+JPEG = b"\xff\xd8\xff\xe0" + b"\0" * 100
+
+
+def fake_steam(monkeypatch, replies):
+    """urlopen that answers from `replies` {url: (bytes, final url)} and records what was asked."""
+    import io
+    asked = []
+
+    class Reply(io.BytesIO):
+        def __init__(self, data, final):
+            super().__init__(data)
+            self.final = final
+
+        def geturl(self):
+            return self.final
+
+    def urlopen(url, timeout):
+        asked.append(url)
+        if url not in replies:
+            raise OSError("no answer")
+        data, final = replies[url]
+        return Reply(data, final)
+
+    monkeypatch.setattr(lesson_app.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(lesson_app, "_art_tries", {})
+    return asked
+
+
+def test_game_pictures_come_from_steam(data_dir, monkeypatch):
+    api = "https://store.steampowered.com/api/appdetails?appids=440"
+    art = "https://shared.steamstatic.com/store_item_assets/steam/apps/440/header.jpg?t=1"
+    asked = fake_steam(monkeypatch, {api: (json.dumps({"440": {"data": {"header_image": art}}}).encode(), api),
+                                     art: (JPEG, art)})
+    assert lesson_app.fetch_game_art("440") is True and asked == [api, art]
+    assert lesson_app.game_art_path("440").read_bytes() == JPEG
+    assert lesson_app.fetch_game_art("440") is False and len(asked) == 2  # not again within the hour
+    # without the store API: the usual address
+    usual = "https://cdn.cloudflare.steamstatic.com/steam/apps/570/header.jpg"
+    asked = fake_steam(monkeypatch, {usual: (JPEG, usual)})
+    assert lesson_app.fetch_game_art("570") is True and asked[-1] == usual
+
+
+def test_game_pictures_are_checked_before_they_are_kept(data_dir, monkeypatch):
+    usual = "https://cdn.cloudflare.steamstatic.com/steam/apps/{}/header.jpg"
+    api = "https://store.steampowered.com/api/appdetails?appids=730"
+    for app_id, replies in (
+            ("1", {usual.format(1): (b"<html>not a picture</html>", usual.format(1))}),
+            ("2", {usual.format(2): (JPEG + b"\0" * lesson_app.GAME_ART_MAX, usual.format(2))}),  # too big
+            ("3", {usual.format(3): (JPEG, "https://evil.example/x.jpg")}),  # redirected off Steam
+            ("730", {api: (json.dumps({"730": {"data": {"header_image": "http://evil.example/a.jpg"}}}).encode(),
+                           api)})):  # the API pointing elsewhere: the usual address is used, which has no answer
+        fake_steam(monkeypatch, replies)
+        assert lesson_app.fetch_game_art(app_id) is False
+        assert not lesson_app.game_art_path(app_id).exists()
+    assert lesson_app.fetch_game_art("1; rm") is False
+
+
+def test_game_buttons_show_the_pictures(parent, monkeypatch):
+    fetched = []
+    monkeypatch.setattr(lesson_app, "fetch_game_art_later", fetched.append)
+    add_game(parent)
+    assert fetched == ["440"]  # fetched in the background when the game is added
+    complete_all(parent)
+    html = parent.get("/?m=games").text
+    assert 'src="/game-art/1"' in html and "440" not in html
+    assert parent.get("/game-art/1").status_code == 404 and fetched == ["440", "440"]  # missing: try again
+    path = lesson_app.game_art_path("440")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(JPEG)
+    r = parent.get("/game-art/1")
+    assert r.status_code == 200 and r.content == JPEG and r.headers["content-type"] == "image/jpeg"
+    assert parent.get("/game-art/99").status_code == 404
+    assert 'src="/game-art/1"' in parent.get("/parent").text

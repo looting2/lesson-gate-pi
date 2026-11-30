@@ -28,6 +28,7 @@ def data_dir(tmp_path, monkeypatch):
     lesson_app._failed_logins.clear()
     monkeypatch.setattr(lesson_app, "close_kiosk_browser", lambda: None)  # never touch real processes
     monkeypatch.setattr(lesson_app, "cancel_launch_on_pc", lambda app_id: None)  # nor a real gaming PC
+    monkeypatch.setattr(lesson_app, "fetch_game_art_later", lambda app_id: None)  # nor Steam's servers
     return tmp_path
 
 

@@ -23,6 +23,11 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+try:
+    import virtual_keyboard  # scripts/virtual_keyboard.py, next to this file
+except ImportError:  # loaded from the repository's folder (the tests)
+    from scripts import virtual_keyboard
+
 APP_DIR = Path(__file__).resolve().parent.parent
 URL = os.environ.get("LESSON_GATE_URL", "http://127.0.0.1:8000/").rstrip("/")
 PROFILE_DIR = os.environ.get("LESSON_GATE_PROFILE", str(Path.home() / ".config/lesson-gate-chromium"))
@@ -64,7 +69,8 @@ _close_lock = threading.Lock()
 _launcher = None  # the Steam Link we started (kept so it is reaped when it exits)
 _launches = 0     # how many times it was started (a Start Playing press belongs to one of them)
 _group = None     # its process group: everything Steam Link starts stays in it
-_last_check = {"at": 0.0, "reply": {}}  # Lesson Gate's latest answer about the game on the PC
+_last_check = {"at": 0.0, "reply": {}}
+_last_beat = {"steam": None}  # what the last check-in reported  # Lesson Gate's latest answer about the game on the PC
 
 
 def note(text: str) -> None:
@@ -398,15 +404,8 @@ def press_start_playing(delay: float, sizes=None, launch=None) -> None:
     if not game_session_open():
         note("the game session has ended, so Start Playing is not pressed")
         return
-    if not shutil.which("wtype"):
-        note("wtype is not installed (sudo apt install -y wtype), so he has to press Start Playing")
-        return
-    try:
-        result = subprocess.run(["wtype", "-k", "Return"], capture_output=True, text=True, timeout=10)
-        problem = "" if result.returncode == 0 else f" (wtype failed: {result.stderr.strip() or result.returncode})"
-    except (OSError, subprocess.SubprocessError) as error:
-        problem = f" (wtype failed: {error})"
-    note("pressed Enter on Start Playing" + problem)
+    problem = virtual_keyboard.press_enter()  # a real Enter key (wtype's reaches Steam Link as Escape)
+    note(f"could not press Start Playing: {problem}" if problem else "pressed Enter on Start Playing")
     if PROC:
         time.sleep(10)
         note(f"Steam Link processes 10 s later: {describe(steamlink_processes())}")
@@ -501,6 +500,10 @@ def beat_once() -> None:
     global STEAMLINK
     procs = processes() if PROC else None
     steam = steamlink_running(procs)
+    if steam != _last_beat["steam"]:  # in the log, so a session that stays open (or closes) can be explained
+        note("Steam Link is running: " + describe(steamlink_processes(procs)) if steam and PROC
+             else "Steam Link is running" if steam else "Steam Link is not running")
+        _last_beat["steam"] = steam
     if PROC and not steam and steamlink_processes(procs):  # Steam Link has closed but left a helper running
         close_steamlink("it had closed, but left a helper running")
     try:

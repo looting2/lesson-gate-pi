@@ -34,6 +34,7 @@ from starlette.middleware.sessions import SessionMiddleware
 import questions as qlib
 import sources
 import visuals
+from scripts import virtual_keyboard
 
 ROOT = Path(__file__).resolve().parent
 load_dotenv(ROOT / ".env")
@@ -1356,17 +1357,12 @@ def open_steam_link() -> bool:
 
 def press_start_playing(delay: float) -> bool:
     """Press Enter in Steam Link (its 'Start Playing' button is highlighted when it opens), so the stream
-    starts without the child pressing it. Only presses while the Steam Link we started is still running."""
+    starts without the child pressing it. Only presses while the Steam Link we started is still running.
+    A real Enter key from a virtual keyboard: wtype's Enter reaches Steam Link as Escape, which closes it."""
     time.sleep(delay)
-    wtype = shutil.which("wtype")
-    if not (wtype and steamlink_running()):
+    if not steamlink_running():
         return False
-    try:
-        subprocess.run([wtype, "-k", "Return"], env=desktop_env(), timeout=10, check=False,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except (subprocess.SubprocessError, OSError):
-        return False
-    return True
+    return virtual_keyboard.press_enter() == ""
 
 
 def schedule_start_playing(delay: float) -> None:
@@ -1741,6 +1737,88 @@ def rewards_control(action: str = Form(...), days: str = Form("")):
     return back("today")
 
 
+# --------------------------------------------------------------------------
+# Game pictures: each game's Steam store picture, saved on the Pi (the kiosk browser only loads Lesson Gate)
+# --------------------------------------------------------------------------
+STEAM_ART_HOSTS = (".steamstatic.com", ".steampowered.com")
+GAME_ART_MAX = 2_000_000       # bytes
+GAME_ART_RETRY = 3600          # seconds before trying a missing picture again
+_art_tries: dict = {}
+_art_lock = threading.Lock()
+
+
+def game_art_path(app_id: str) -> Path:
+    return data_dir() / "game-art" / f"{app_id}.img"
+
+
+def steam_art_url(app_id: str) -> str:
+    """The store picture's address from Steam's store API (newer games use addresses with a code in them);
+    the usual address when the API doesn't answer."""
+    try:
+        with urllib.request.urlopen(f"https://store.steampowered.com/api/appdetails?appids={app_id}",
+                                    timeout=10) as response:
+            url = json.load(response)[app_id]["data"]["header_image"]
+        if isinstance(url, str):
+            return url
+    except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
+        pass
+    return f"https://cdn.cloudflare.steamstatic.com/steam/apps/{app_id}/header.jpg"
+
+
+def steam_art_host(url: str) -> bool:
+    parsed = urlparse(url)
+    return parsed.scheme == "https" and (parsed.hostname or "").endswith(STEAM_ART_HOSTS)
+
+
+def fetch_game_art(app_id: str) -> bool:
+    """Download one game's picture from Steam (at most once an hour per game). Only Steam's own image servers,
+    only a JPEG or PNG under 2 MB; it is kept as data, never opened as anything else."""
+    if not re.fullmatch(r"\d{1,10}", app_id or ""):
+        return False
+    with _art_lock:
+        if time.time() - _art_tries.get(app_id, 0) < GAME_ART_RETRY:
+            return False
+        _art_tries[app_id] = time.time()
+    url = steam_art_url(app_id)
+    if not steam_art_host(url):
+        return False
+    try:
+        with urllib.request.urlopen(url, timeout=15) as response:
+            if not steam_art_host(response.geturl()):  # redirected elsewhere
+                return False
+            data = response.read(GAME_ART_MAX + 1)
+    except (OSError, ValueError, http.client.HTTPException):
+        return False
+    if len(data) > GAME_ART_MAX or not data.startswith((b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n")):
+        return False
+    path = game_art_path(app_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    part = path.with_suffix(".part")
+    part.write_bytes(data)
+    part.replace(path)
+    return True
+
+
+def fetch_game_art_later(app_id: str) -> None:
+    threading.Thread(target=fetch_game_art, args=(app_id,), daemon=True).start()
+
+
+@app.get("/game-art/{game_id}")
+def game_art(game_id: int):
+    """A game's picture for the game buttons (by Lesson Gate's game number, so no App ID is in the page)."""
+    with database() as c:
+        row = c.execute("select app_id from games where id=?", (game_id,)).fetchone()
+    if not row:
+        raise HTTPException(404)
+    path = game_art_path(row["app_id"])
+    if not path.exists():
+        fetch_game_art_later(row["app_id"])  # e.g. a game added before pictures existed, or no internet then
+        raise HTTPException(404)
+    data = path.read_bytes()
+    return Response(data, media_type="image/png" if data.startswith(b"\x89PNG") else "image/jpeg",
+                    headers={"Cache-Control": "max-age=3600", "X-Content-Type-Options": "nosniff"})
+
+
 @app.post("/parent/games", dependencies=[Depends(parent_post)])
 def add_game(name: str = Form(...), app_id: str = Form(...), pause_key: str = Form("")):
     name, parsed = clean(name, 60), steam_app_id(app_id)
@@ -1755,6 +1833,7 @@ def add_game(name: str = Form(...), app_id: str = Form(...), pause_key: str = Fo
         c.execute("insert into games(name, app_id, sort_order, pause_key) values(?,?,?,?)",
                   (name, parsed, order, pause_key))
         log(c, f"Game added: {name}")
+    fetch_game_art_later(parsed)  # its picture from Steam, in the background
     return back("games")
 
 
@@ -2940,7 +3019,7 @@ def gaming_pc_summary() -> dict:
         "exit_return": game_exit_return_setting(),
         "autostart": steamlink_autostart()[0],
         "autostart_delay": steamlink_autostart()[1],
-        "wtype_installed": bool(shutil.which("wtype")),
+        "keyboard_ok": virtual_keyboard.available(),
         "steamlink_installed": bool(shutil.which((shlex.split(os.getenv("STEAMLINK_COMMAND", "steamlink"))
                                                   or ["steamlink"])[0])),
     }

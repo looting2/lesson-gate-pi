@@ -47,7 +47,10 @@
         {% if games %}
           <div class="game-list">
             {% for g in games %}
-              <button type="button" class="game-btn" data-game-id="{{ g.id }}">{{ g.name }}</button>
+              <button type="button" class="game-btn" data-game-id="{{ g.id }}">
+                <img class="game-art" src="/game-art/{{ g.id }}" alt="" onerror="this.remove()">
+                <span>{{ g.name }}</span>
+              </button>
             {% endfor %}
           </div>
         {% else %}
