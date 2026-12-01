@@ -18,12 +18,23 @@
             <label>Ends at <input type="time" name="end" value="{{ night.end }}" required></label>
           </div>
           <label>Videos, one YouTube link per line (a playlist link works too)
-            <textarea name="playlist" rows="5" placeholder="https://www.youtube.com/watch?v=...&#10;https://youtu.be/...&#10;https://www.youtube.com/playlist?list=...">{{ night.playlist }}</textarea></label>
+            <textarea name="playlist" rows="5" placeholder="https://www.youtube.com/watch?v=...&#10;Ocean waves https://youtu.be/...&#10;https://www.youtube.com/playlist?list=...">{{ night.playlist }}</textarea></label>
+          <p class="hintline">To name a card yourself, type the name before the link (<code>Ocean waves https://youtu.be/...</code>). Otherwise it uses YouTube's title.</p>
+          <label><input type="checkbox" name="cards" value="1" {{ 'checked' if night.cards_on }}> Let him pick a video from cards on his night screen</label>
           <button>Save night time</button>
         </form>
+        {% if night.cards %}
+        <div class="night-cards" aria-label="His night video cards">
+          <p class="hintline">{% if night.cards_on %}The cards he sees when he taps <b>Pick a video</b>:{% else %}Picking is off. These are the cards he would see:{% endif %}</p>
+          <ul>{% for card in night.cards %}
+            <li>{% if card.thumb %}<img src="{{ card.thumb }}" alt="" loading="lazy" referrerpolicy="no-referrer" data-hide-on-error>{% else %}<span class="nc-none" aria-hidden="true">&#127925;</span>{% endif %}<span>{{ card.title }}</span></li>
+          {% endfor %}</ul>
+        </div>
+        {% endif %}
         <details class="explain"><summary>How night mode works</summary>
           <p>At bedtime Lesson Gate closes rewards (a game is paused and Steam Link closes, with "It's bedtime"), and his screen plays the playlist above full screen until the morning. The browser can then open only the video player, not the rest of YouTube.</p>
           <p>Each night it picks one at random and plays it with sound; when a video ends, another one from your list plays, in a new random order every night, round and round until the morning. If the night picks a playlist line, that playlist plays. Without links, his screen shows a calm "Good night" screen.</p>
+          <p>With picking on, a tap on his screen shows <b>Pick a video</b>: a card for each video on your list. The one he taps plays straight away, then the rest of the list as usual, and stays his pick until the morning. He can only pick from your list.</p>
         </details>
       </article>
 

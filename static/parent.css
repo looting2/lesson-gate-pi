@@ -1046,3 +1046,55 @@ body.parent .hub-connect input[type=url],body.parent .hub-connect input[type=pas
 body.parent .hub-connect .hintline{margin:4px 0 0}
 body.parent details.hub-change{margin-top:16px;border-top:1px solid var(--border);padding-top:12px}
 body.parent details.hub-change > summary{cursor:pointer;color:var(--primary);font-weight:600}
+/* Night time: a preview of his video cards */
+body.parent .night-cards{margin-top:14px}
+body.parent .night-cards ul{list-style:none;margin:8px 0 0;padding:0;display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:12px}
+body.parent .night-cards li{border:1px solid var(--border);border-radius:10px;overflow:hidden;background:var(--surface-2);font-size:14px;font-weight:600}
+body.parent .night-cards img,body.parent .night-cards .nc-none{display:block;width:100%;aspect-ratio:16/9;object-fit:cover;background:var(--surface-3,var(--border))}
+body.parent .night-cards .nc-none{display:grid;place-items:center;font-size:32px}
+body.parent .night-cards li > span:last-child{display:block;padding:8px 10px}
+
+/* ---- Drop-downs (<details>) ------------------------------------------------------------------------------------
+   No browser triangle. Three looks:
+   - .explain ("How night mode works"): a quiet ⓘ row that opens into a soft panel;
+   - .add-method / .bank-group (ways to add questions, the bank): accordion rows, chevron on the right;
+   - everything else (Edit, Add a picture, Change the address…): a link with a small chevron after it.
+   The chevron points down when closed and up when open. */
+body.parent details > summary{list-style:none;display:flex;align-items:center;gap:8px;cursor:pointer;
+  font-weight:600;color:var(--primary);padding:8px 0;border-radius:8px;text-decoration:none;user-select:none}
+body.parent details > summary::-webkit-details-marker{display:none}
+body.parent details > summary::marker{content:""}
+body.parent details > summary::after{content:"";flex:0 0 auto;width:7px;height:7px;margin:0 4px 3px;
+  border-right:2px solid currentColor;border-bottom:2px solid currentColor;transform:rotate(45deg);
+  transition:transform .15s ease,margin .15s ease;opacity:.8}
+body.parent details[open] > summary::after{transform:rotate(-135deg);margin-bottom:-3px}
+body.parent details > summary:hover{text-decoration:none;color:var(--primary-hover)}
+body.parent details > summary:focus-visible{outline:2px solid var(--primary);outline-offset:2px}
+body.parent details > summary > *{min-width:0}
+@media (prefers-reduced-motion:reduce){body.parent details > summary::after{transition:none}}
+
+/* "How it works" help */
+body.parent details.explain{margin:16px 0 0;border:1px solid transparent;border-radius:12px;padding:0;border-top:0}
+body.parent details.explain > summary{font-size:14px;font-weight:500;color:var(--muted);padding:9px 12px;
+  margin:0 -12px;border-radius:10px}
+body.parent details.explain > summary::before{content:"i";flex:0 0 auto;display:grid;place-items:center;width:18px;height:18px;
+  border-radius:50%;border:1.5px solid currentColor;font:700 11px/1 Georgia,serif;font-style:italic}
+body.parent details.explain > summary::after{margin-left:auto}
+body.parent details.explain > summary:hover{color:var(--text);background:var(--surface-2)}
+body.parent details.explain[open]{background:var(--surface-2);border-color:var(--border);padding:2px 14px 10px;
+  margin-left:-2px;margin-right:-2px}
+body.parent details.explain[open] > summary{color:var(--text);margin:0 -14px;padding:10px 14px}
+body.parent details.explain[open] > summary:hover{background:transparent}
+body.parent details.explain p{font-size:14px;color:var(--muted);margin:4px 0 8px;line-height:1.55}
+body.parent details.explain p:first-of-type{margin-top:0}
+
+/* accordion rows */
+body.parent details.add-method > summary,body.parent details.bank-group > summary{color:var(--text);padding:14px 4px;
+  font-size:15px}
+body.parent details.add-method > summary::after,body.parent details.bank-group > summary::after{margin-left:auto;color:var(--muted)}
+body.parent details.add-method > summary:hover,body.parent details.bank-group > summary:hover{color:var(--primary)}
+body.parent details.add-method[open] > summary,body.parent details.bank-group[open] > summary{color:var(--primary)}
+body.parent details.add-method[open],body.parent details.bank-group[open]{padding-bottom:12px}
+
+/* the passage under a review card keeps its title row, chevron on the right */
+body.parent details.rv-passage > summary::after{margin-left:auto}

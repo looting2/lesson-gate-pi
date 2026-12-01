@@ -50,6 +50,8 @@ def emoji_font_present(monkeypatch):
     """Tests see a machine with an emoji font, whatever this one has; the emoji-font test checks both cases."""
     import app as lesson_app
     monkeypatch.setattr(lesson_app, "emoji_font_missing", lambda: False)
+    # saving the night list asks YouTube for the cards' titles: in tests YouTube "doesn't answer"
+    monkeypatch.setattr(lesson_app, "youtube_oembed", lambda kind, item: {})
 
 
 @pytest.fixture(autouse=True)

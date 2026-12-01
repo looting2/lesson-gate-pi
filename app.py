@@ -1297,14 +1297,99 @@ def night_entries(text: str) -> list:
     return [e for e in (night_entry(line) for line in (text or "").splitlines()) if e]
 
 
-def night_embed_url(text: str) -> str:
+def night_label(line: str) -> str:
+    """A name typed before the link ("Ocean waves https://youtu.be/..."), or ""."""
+    match = re.search(r"https?://|\b(?:www\.)?youtu", line or "")
+    label = (line[:match.start()] if match else "").strip(" \t-:|–—")
+    return re.sub(r"\s+", " ", label)[:60]
+
+
+def night_titles(c) -> dict:
+    """Titles and pictures YouTube gave for the night list's links, saved when the list was saved."""
+    try:
+        saved = json.loads(get_setting(c, "night_titles", "{}") or "{}")
+    except ValueError:
+        return {}
+    return saved if isinstance(saved, dict) else {}
+
+
+def night_thumb(kind: str, item: str, info: dict) -> str:
+    """The card's picture: YouTube's own thumbnail (i.ytimg.com, which the night browser may open)."""
+    if kind == "video":
+        return f"https://i.ytimg.com/vi/{item}/hqdefault.jpg"
+    thumb = str(info.get("thumb") or "")
+    return thumb if re.fullmatch(r"https://i\.ytimg\.com/[A-Za-z0-9_\-/.]{1,200}", thumb) else ""
+
+
+def night_cards(c, text: str = None) -> list:
+    """One card per video or playlist in the night list, in the parent's order: {kind, id, title, thumb}. The
+    title is the name typed before the link, else YouTube's title, else "Video 2"."""
+    text = night_settings(c)["playlist"] if text is None else text
+    titles, cards, seen = night_titles(c), [], set()
+    for line in (text or "").splitlines():
+        entry = night_entry(line)
+        if not entry or entry in seen:
+            continue
+        seen.add(entry)
+        kind, item = entry
+        info = titles.get(item) if isinstance(titles.get(item), dict) else {}
+        title = night_label(line) or str(info.get("title") or "")[:80] or \
+            f"{'Video' if kind == 'video' else 'Playlist'} {len(cards) + 1}"
+        cards.append({"kind": kind, "id": item, "title": title, "thumb": night_thumb(kind, item, info)})
+    return cards
+
+
+def youtube_oembed(kind: str, item: str) -> dict:
+    """YouTube's title (and, for a playlist, its picture) for one night-list link; {} if YouTube doesn't answer."""
+    link = (f"https://www.youtube.com/watch?v={item}" if kind == "video"
+            else f"https://www.youtube.com/playlist?list={item}")
+    try:
+        data, _ = fetch_limited("https://www.youtube.com/oembed?format=json&url=" + urllib.parse.quote(link, safe=""),
+                                50_000, timeout=6)
+        info = json.loads(data.decode("utf-8", "replace"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(info, dict) or not isinstance(info.get("title"), str):
+        return {}
+    title = re.sub(r"\s+", " ", info["title"]).strip()[:80]
+    thumb = info.get("thumbnail_url") if isinstance(info.get("thumbnail_url"), str) else ""
+    return {"title": title, "thumb": thumb[:250]} if title else {}
+
+
+def night_look_up_titles(text: str, known: dict) -> dict:
+    """Titles for the night list's links that have no name typed and aren't known yet (a few at a time, from the
+    Pi, when the list is saved). Links YouTube doesn't answer for just get "Video 2"."""
+    wanted = []
+    for line in (text or "").splitlines():
+        entry = night_entry(line)
+        if entry and not night_label(line) and entry[1] not in known and entry not in wanted:
+            wanted.append(entry)
+    if not wanted:
+        return {}
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        found = list(pool.map(lambda e: youtube_oembed(*e), wanted[:50]))
+    return {item: info for (_kind, item), info in zip(wanted, found) if info}
+
+
+def night_pick(c):
+    """His pick from the cards tonight: ("video" or "playlist", id), while it's still in the list; else None."""
+    parts = get_setting(c, "night_pick", "").split("|")
+    if len(parts) != 3 or parts[0] != night_key(c):
+        return None
+    entry = (parts[1], parts[2])
+    return entry if entry in night_entries(night_settings(c)["playlist"]) else None
+
+
+def night_embed_url(text: str, first=None) -> str:
     """The night player for the parent's list (one YouTube link per line), chosen at random each time his screen
-    switches to night: a playlist line plays that playlist; otherwise every video, shuffled, back to back, in a
-    loop (so when one ends another random one starts). Privacy-enhanced player; "" when the list is empty."""
+    switches to night (or the one he picked from the cards): a playlist line plays that playlist; otherwise that
+    video, then every other one, shuffled, back to back, in a loop. Privacy-enhanced player; "" when the list is
+    empty."""
     entries = night_entries(text)
     if not entries:
         return ""
-    first = random.choice(entries)
+    first = first if first in entries else random.choice(entries)  # his pick from the cards, else a random one
     if first[0] == "playlist":
         return (f"https://www.youtube-nocookie.com/embed/videoseries?list={first[1]}"
                 "&autoplay=1&loop=1&rel=0&playsinline=1&controls=0&disablekb=1&fs=0&iv_load_policy=3&modestbranding=1")
@@ -1608,6 +1693,8 @@ def child(request: Request, m: str = "", practice: str = "", month: str = ""):
         if state["night"]:
             night = night_settings(c)
             video_on = night_video_on(c)
+            pick = night_pick(c)
+            cards = night_cards(c) if get_setting(c, "night_cards", "1") == "1" else []
     if routine:  # his morning or evening checklist comes first (before the night screen)
         response = templates.TemplateResponse(request, "routine.html", {
             "child_name": name, "routine": routine, "state_key": state_key, "school_today": school_today})
@@ -1615,8 +1702,9 @@ def child(request: Request, m: str = "", practice: str = "", month: str = ""):
         return response
     if state["night"]:
         response = templates.TemplateResponse(request, "night.html", {
-            "child_name": name, "embed": night_embed_url(night["playlist"]), "ends": night["end"],
-            "state_key": state_key, "video_on": video_on})
+            "child_name": name, "embed": night_embed_url(night["playlist"], pick), "ends": night["end"],
+            "state_key": state_key, "video_on": video_on, "cards": cards,
+            "picked": f"{pick[0]}:{pick[1]}" if pick else ""})
         response.headers["Cache-Control"] = "no-store"
         return response
     missions = state["missions"]
@@ -2560,7 +2648,8 @@ def parent(request: Request):
             "facts": facts_grid(c),
             "alerts": alert_settings(c), "alert_kinds": ALERT_KINDS, "time_request": time_request(c),
             "night": {**night_settings(c), "on": in_night(c),
-                      "playable": bool(night_embed_url(night_settings(c)["playlist"]))},
+                      "playable": bool(night_embed_url(night_settings(c)["playlist"])),
+                      "cards_on": get_setting(c, "night_cards", "1") == "1", "cards": night_cards(c)},
             "kinds": KINDS,
             "todays_passages": todays_passages(c),
             "type_labels": qlib.TYPE_LABELS,
@@ -2803,7 +2892,7 @@ def mission_round_rules(size_text: str, pass_text: str) -> tuple:
 
 @app.post("/parent/night", dependencies=[Depends(parent_post)])
 def save_night(request: Request, enabled: str = Form(""), start: str = Form(...), end: str = Form(...),
-               playlist: str = Form(""), return_to: str = Form("")):
+               playlist: str = Form(""), cards: str = Form(""), return_to: str = Form("")):
     if not parse_clock_time(start) or not parse_clock_time(end):
         raise HTTPException(400, "Choose a start and an end time, like 20:00 and 07:00")
     if parse_clock_time(start) == parse_clock_time(end):
@@ -2816,8 +2905,14 @@ def save_night(request: Request, enabled: str = Form(""), start: str = Form(...)
             raise HTTPException(400, f"Line {number} isn't a YouTube video or playlist link: {line[:80]}")
     playlist = "\n".join(line[:300] for line in lines)
     with database() as c:
+        known = night_titles(c)
+    found = night_look_up_titles(playlist, known)  # the cards' names, from YouTube (outside the database)
+    with database() as c:
+        keep = {item for _kind, item in night_entries(playlist)}
+        titles = {item: info for item, info in {**known, **found}.items() if item in keep}
         for key, value in (("night_enabled", "1" if enabled else "0"), ("night_start", start.strip()),
-                           ("night_end", end.strip()), ("night_playlist", playlist)):
+                           ("night_end", end.strip()), ("night_playlist", playlist),
+                           ("night_cards", "1" if cards else "0"), ("night_titles", json.dumps(titles))):
             set_setting(c, key, value)
         log(c, f"Night mode {'on' if enabled else 'off'}: {start.strip()} to {end.strip()}")
         override = night_override_mode(c)  # tonight's manual start or skip outlasts a schedule change
@@ -2882,6 +2977,32 @@ def save_routine(request: Request, name: str, enabled: str = Form(""), start: st
         log(c, f"{ROUTINES[name]['title']} saved: {start.strip()} to {end.strip()}, {len(tasks)} tasks")
     return back("bedtime", return_to, request=request,
                 flash=f"{ROUTINES[name]['title']} saved." + ("" if enabled else " It's off for now."))
+
+
+@app.post("/night/pick")
+async def night_pick_video(request: Request):
+    """He tapped a card on the night screen: that video (or playlist) plays now, then the rest of the list as
+    usual. Only the parent's list, only at night, only on the Pi, and only while the cards are switched on."""
+    if not is_local(request):
+        raise HTTPException(403)
+    try:
+        body = await request.json()
+        entry = (str(body.get("kind")), str(body.get("id")))
+    except (ValueError, AttributeError):
+        raise HTTPException(400)
+    with database() as c:
+        if not in_night(c):
+            raise HTTPException(409, "It isn't night time")
+        if get_setting(c, "night_cards", "1") != "1":
+            raise HTTPException(403, "Picking videos is turned off")
+        playlist = night_settings(c)["playlist"]
+        cards = {(card["kind"], card["id"]): card for card in night_cards(c, playlist)}
+        if entry not in cards:
+            raise HTTPException(404, "That video isn't on the list")
+        set_setting(c, "night_pick", f"{night_key(c)}|{entry[0]}|{entry[1]}")
+        set_setting(c, "night_video_off", "")  # picking one turns the video on
+        log(c, f"At night he picked {cards[entry]['title']}")
+    return {"embed": night_embed_url(playlist, entry)}
 
 
 @app.post("/night/video")

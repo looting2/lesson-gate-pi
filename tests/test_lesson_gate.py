@@ -6036,3 +6036,85 @@ def test_a_pi_without_an_emoji_font_is_told_how_to_fix_it(parent, monkeypatch):
     monkeypatch.setattr(lesson_app.shutil, "which", lambda name: None)  # not a Linux desktop: nothing to say
     lesson_app._emoji_font["at"] = 0.0
     assert lesson_app.emoji_font_missing() is False
+
+
+# ---- night video cards: he picks one of the parent's videos ------------------------------------------------------
+def test_he_can_pick_his_favourite_night_video_from_cards(parent, clock, monkeypatch):
+    asked = []
+
+    def youtube(kind, item):
+        asked.append(item)
+        return {"title": f"Sleepy <b>{item[:3]}</b> song", "thumb": "https://i.ytimg.com/vi/x/hq.jpg"} \
+            if kind == "video" else {}
+    monkeypatch.setattr(lesson_app, "youtube_oembed", youtube)
+    night_list = f"Ocean waves https://youtu.be/{V1}\nhttps://www.youtube.com/watch?v={V2}"
+    assert night_form(parent, playlist=night_list, cards="1").status_code == 303
+    assert asked == [V2]  # a card with a name typed needs no title from YouTube
+    night_form(parent, playlist=night_list, cards="1")
+    assert asked == [V2]  # already known: not asked again
+    at(clock, 21)
+    page = parent.get("/").text
+    assert 'id="pick-button"' in page and "Pick a video" in page
+    assert "Ocean waves" in page and "Sleepy &lt;b&gt;" in page  # YouTube's title is text, never markup
+    assert f'src="https://i.ytimg.com/vi/{V1}/hqdefault.jpg"' in page
+    # the autoplay at night time is unchanged: a player starts on its own
+    assert 'data-on="1"' in page and "autoplay=1" in page
+    # he taps the second card: it plays now, then the rest of the list
+    reply = parent.post("/night/pick", json={"kind": "video", "id": V2})
+    assert reply.status_code == 200 and f"/embed/{V2}?autoplay=1" in reply.json()["embed"]
+    for _ in range(5):  # stays his pick when the page reloads tonight
+        assert f"/embed/{V2}?autoplay=1" in parent.get("/").text
+    assert '<span class="now">Playing now</span>' in parent.get("/").text
+    # picking turns the video back on
+    parent.post("/night/video", json={"on": False})
+    parent.post("/night/pick", json={"kind": "video", "id": V1})
+    assert 'data-on="1"' in parent.get("/").text
+    # only the parent's list, only at night
+    assert parent.post("/night/pick", json={"kind": "video", "id": "dQw4w9WgXcQ"}).status_code == 404
+    assert parent.post("/night/pick", json={"kind": "playlist", "id": V1}).status_code == 404
+    assert parent.post("/night/pick", data="nope").status_code == 400
+    at(clock, 21, day=2)  # the next night starts fresh: no pick
+    assert '<span class="now">' not in parent.get("/").text
+    at(clock, 12, day=3)
+    assert parent.post("/night/pick", json={"kind": "video", "id": V1}).status_code == 409
+    # the parent sees the cards; switched off, he gets no picker and can't pick
+    tab = parent.get("/parent").text
+    assert "The cards he sees" in tab and "Ocean waves" in tab
+    night_form(parent, playlist=night_list)  # the box unticked
+    at(clock, 21, day=3)
+    assert 'id="pick-button"' not in parent.get("/").text
+    assert parent.post("/night/pick", json={"kind": "video", "id": V1}).status_code == 403
+    assert "Picking is off" in parent.get("/parent").text
+
+
+REAL_OEMBED = lesson_app.youtube_oembed  # conftest swaps in a stand-in for every test
+
+
+def test_night_card_names_and_youtube_titles(monkeypatch):
+    assert lesson_app.night_label("Ocean waves https://youtu.be/abcdefghijk") == "Ocean waves"
+    assert lesson_app.night_label("Bedtime – https://www.youtube.com/watch?v=abcdefghijk") == "Bedtime"
+    assert lesson_app.night_label("https://youtu.be/abcdefghijk") == ""
+    assert lesson_app.night_label("Song youtu.be/abcdefghijk") == "Song"
+    # YouTube's answer, checked: a title (text), and a picture only from i.ytimg.com
+    answers = {"body": json.dumps({"title": "  Rain   sounds ", "thumbnail_url": "https://i.ytimg.com/vi/a/hq.jpg"})}
+    monkeypatch.setattr(lesson_app, "fetch_limited", lambda url, limit, timeout=15: (answers["body"].encode(), url))
+    oembed = REAL_OEMBED
+    assert oembed("video", "abcdefghijk") == {"title": "Rain sounds", "thumb": "https://i.ytimg.com/vi/a/hq.jpg"}
+    answers["body"] = "not json"
+    assert oembed("video", "abcdefghijk") == {}
+    answers["body"] = json.dumps({"title": 5})
+    assert oembed("video", "abcdefghijk") == {}
+    assert lesson_app.night_thumb("playlist", "PLx", {"thumb": "https://evil.example/x.jpg"}) == ""
+    assert lesson_app.night_thumb("playlist", "PLx", {"thumb": "https://i.ytimg.com/vi/a/hq.jpg"}) == \
+        "https://i.ytimg.com/vi/a/hq.jpg"
+
+
+def test_the_night_screen_works_with_a_mouse(parent, clock):
+    """The pointer used to stay hidden over the video, so with a mouse nothing could be found or clicked. Now moving
+    the mouse shows it and his buttons; it hides only while the mouse is still."""
+    night_form(parent, cards="1")
+    at(clock, 21)
+    page = parent.get("/").text
+    shield = re.search(r"\.shield \{[^}]*\}", page).group(0)
+    assert "cursor: none" not in shield and "body.idle .shield { cursor: none; }" in page
+    assert "addEventListener('pointermove'" in page and "classList.remove('idle')" in page
