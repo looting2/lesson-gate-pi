@@ -357,7 +357,8 @@ def test_sync_reports_his_day_to_the_wall(hub, parent):
     assert report == {"ok": True, "done": ["people", "rules", "events", "status"], "errors": []}
     body = hub.status[("tyler", "lessongate")]
     assert set(body) == {"missions_done", "missions_total", "complete", "grounded", "unlocked", "night",
-                         "reward_minutes_left", "stars", "streak", "updated"}
+                         "rewards_open", "reward_minutes_left", "stars", "streak", "updated"}
+    assert body["rewards_open"] == body["unlocked"]
     assert body["missions_done"] == 1 and body["missions_total"] == 3 and body["complete"] is False
     assert body["grounded"] is False and body["unlocked"] is False and body["night"] is False
     assert body["reward_minutes_left"] == 45 and body["stars"] >= 5 and body["streak"] == 0
@@ -1522,3 +1523,48 @@ def test_a_new_date_with_a_removed_dates_number_is_kept(hub, parent, monday):
     sync()
     assert school_rows()["Book fair"]["hub_state"] == "synced"
     assert "Book fair" in coming_up(school_tab(parent))
+
+
+# ---- the first Family Hub link (merged from main): its checks, on this implementation ---------------------------------
+def test_first_link_off_without_settings(data_dir, monkeypatch):
+    for k in ("HUB_URL", "HUB_KEY", "HUB_PERSON"):
+        monkeypatch.delenv(k, raising=False)
+    calls = []
+    monkeypatch.setattr(hub_link, "transport", lambda *a, **k: calls.append(a) or (200, b"{}"))
+    with lesson_app.database() as c:
+        assert lesson_app.hub_config(c)["configured"] is False
+    sync()
+    assert calls == []
+
+
+def test_first_link_reports_and_blocks_rewards(hub, parent):
+    hub.add_event("Winter concert", date.today().isoformat(), people=["tyler"], no_screens=True)
+    complete_all(parent)
+    sync()
+    method, path, query, headers, body = [c for c in hub.calls if c[0] == "POST"][-1]
+    assert path == "/api/status/tyler" and headers["Authorization"] == f"Bearer {KEY}"
+    assert body["complete"] is True and body["missions_done"] == body["missions_total"]
+    assert body["rewards_open"] is False  # the concert closes them
+    rules = [c for c in hub.calls if c[1] == "/api/screen-rules"][-1]
+    assert rules[2]["person"] == "tyler" and rules[2]["date"] == date.today().isoformat()
+    page = parent.get("/").text
+    assert "Winter concert" in page and parent.get("/youtube-kids").status_code == 403
+    parent.post("/parent/rewards", data={"action": "override", "csrf_token": csrf(parent)})
+    assert parent.get("/youtube-kids").status_code != 403  # a parent's "Unlock for today" wins over the calendar
+
+
+def test_first_link_rule_only_counts_for_its_day(hub, parent):
+    hub.add_event("Old event", (date.today() - timedelta(days=1)).isoformat(), people=["tyler"], no_screens=True)
+    complete_all(parent)
+    sync()
+    with lesson_app.database() as c:
+        assert lesson_app.gate(c)["hub_closed"] is False
+
+
+def test_first_link_hub_down_changes_nothing(hub, parent):
+    hub.down = True
+    complete_all(parent)
+    sync()
+    assert "reach" in setting("hub_last_error")
+    with lesson_app.database() as c:
+        assert lesson_app.gate(c)["hub_closed"] is False and lesson_app.gate(c)["unlocked"] is True

@@ -6148,6 +6148,7 @@ def hub_status_body(c, now: datetime) -> dict:
         # rewards open now: unlocked, and time left to use (all used up, they're closed like any other way)
         "grounded": state["locked"], "unlocked": state["unlocked"] and (remaining is None or remaining > 0),
         "night": state["night"],
+        "rewards_open": state["unlocked"] and (remaining is None or remaining > 0),  # the first hub link's name
         "reward_minutes_left": None if remaining is None else int((remaining + 59) // 60),
         "stars": progress["available"], "streak": progress["streak"], "updated": now.strftime("%H:%M"),
     }
