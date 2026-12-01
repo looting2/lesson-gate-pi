@@ -1,0 +1,110 @@
+    <section class="tab stack setup" id="hub" hidden>
+      {# Family Hub: the family's central scheduler (hub_link.py). Off until HUB_URL and HUB_KEY are in .env. The key is
+         never on this page: only whether it is set. Everything from the hub is escaped like any other text. #}
+      {# the badge for the last sync's first problem: no answer at all, the key turned down, or something else #}
+      {% set trouble_label %}{% if hub.trouble_kind == 'reach' %}Can't reach{% elif hub.trouble_kind == 'key' %}Key not accepted{% else %}Needs attention{% endif %}{% endset %}
+      <p class="status-strip">
+        {% if not hub.configured %}
+        <a class="chip warn" href="#hub-setup">Not set up</a>
+        {% else %}
+        {% if hub.status == 'ok' %}<a class="chip ok" href="#hub-connection">Connected</a>
+        {% elif hub.status == 'error' %}<a class="chip danger" href="#hub-connection">{{ trouble_label }}</a>
+        {% else %}<a class="chip" href="#hub-connection">Not synced yet</a>{% endif %}
+        <a class="chip {{ '' if hub.person and hub.person_known else 'warn' }}" href="#hub-person">{% if hub.person %}He is {{ hub.person_name }}{% else %}Choose who he is{% endif %}</a>
+        {% if hub.last_sync %}<a class="chip" href="#hub-connection">Last synced {{ hub.last_sync }}</a>{% endif %}
+        <a class="chip" href="#hub-connection">{{ hub.events }} event{{ '' if hub.events == 1 else 's' }}</a>
+        {% if hub.waiting %}<a class="chip warn" href="#hub-waiting">{{ hub.waiting }} waiting to send</a>{% endif %}
+        {% if hub.no_screens %}<a class="chip danger" href="#hub-rule">No screen time today</a>{% endif %}
+        {% endif %}
+      </p>
+
+      {% if not hub.configured %}
+      <article class="card" id="hub-setup" data-anchor="hub-setup" data-cmd="Connect Family Hub" data-keywords="family hub set up env hub url key person wall calendar">
+        <div class="s-head"><h2>Connect Family Hub</h2></div>
+        <p>Family Hub is the family's calendar and wall screen. Connected, it shows his day on the wall, and its no-screen days keep his rewards closed.</p>
+        {% if hub.problem %}<p class="s-warn"><svg class="icon"><use href="#i-alert"/></svg><span>{{ hub.problem }}</span></p>
+        {% elif hub.url_set and not hub.key_set %}<p class="s-warn"><svg class="icon"><use href="#i-alert"/></svg><span>HUB_URL is set, but HUB_KEY is missing.</span></p>
+        {% elif hub.key_set and not hub.url_set %}<p class="s-warn"><svg class="icon"><use href="#i-alert"/></svg><span>HUB_KEY is set, but HUB_URL is missing.</span></p>{% endif %}
+        <p>Add these three lines to Lesson Gate's <code>.env</code> file, with your own values, then restart Lesson Gate:</p>
+        <pre class="env-lines"><code>HUB_URL=http://192.168.1.20:8089
+HUB_KEY=your-lessongate-key
+HUB_PERSON=tyler</code></pre>
+        <p class="hintline">The key is in Family Hub's <code>.env</code>, in <code>HUB_API_KEYS</code>: use the <b>lessongate</b> one. HUB_PERSON is his name as the hub's links show it; you can change it here once connected.</p>
+      </article>
+      {% else %}
+      <article class="card" id="hub-connection" data-anchor="hub-connection" data-cmd="Family Hub connection" data-keywords="family hub sync status address key wall last synced error">
+        <div class="s-head"><h2>Connection</h2>
+          {% if hub.status == 'ok' %}<span class="chip ok">Connected</span>{% elif hub.status == 'error' %}<span class="chip danger">{{ trouble_label }}</span>{% else %}<span class="chip">Not synced yet</span>{% endif %}</div>
+        {% if hub.error %}<p class="s-warn"><svg class="icon"><use href="#i-alert"/></svg><span>{{ hub.error }}</span></p>{% endif %}
+        <p class="s-status">Hub: <b>{{ hub.url }}</b> · key set{% if hub.last_sync %} · last synced {{ hub.last_sync }}{% endif %}{% if hub.status == 'error' and hub.last_ok %} · last worked {{ hub.last_ok }}{% endif %}</p>
+        {% if hub.skipped %}<p class="hintline" data-hub-skipped>Skipped {{ hub.skipped }} event{{ '' if hub.skipped == 1 else 's' }} from Family Hub that didn't look right, so they aren't shown here. The rest synced as usual.</p>{% endif %}
+        <p class="hintline">Lesson Gate syncs every 5 minutes, and soon after his missions or rewards change. If the hub is down, he isn't locked out: only today's answer from the hub counts.</p>
+        <form action="/parent/hub/sync" method="post" class="s-actions"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button data-cmd-action="Sync with Family Hub now" data-keywords="family hub refresh">Sync now</button></form>
+      </article>
+
+      <article class="card" id="hub-person" data-anchor="hub-person" data-cmd="Who he is on Family Hub" data-keywords="family hub person name child slug">
+        <div class="s-head"><h2>Who he is on Family Hub</h2></div>
+        {% if hub.people %}
+        {% if hub.person and not hub.person_known %}<p class="s-warn"><svg class="icon"><use href="#i-alert"/></svg><span>Family Hub has no one called &ldquo;{{ hub.person }}&rdquo;. Choose him below.</span></p>{% endif %}
+        <form action="/parent/hub/person" method="post" class="set-row set-row-flush">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          <div class="set-text">
+            <label for="hub-person-pick">He is</label>
+            <p class="hintline">His missions and stars show in this person's column on the wall, and their no-screen days count for him. Changing who he is sends his school dates to the new person.{% if hub.env_person %} (HUB_PERSON in .env: {{ hub.env_person }}){% endif %}</p>
+          </div>
+          <div class="set-ctl">
+            <select id="hub-person-pick" name="person" class="w-auto">
+              {% if not hub.person_known or not hub.person %}<option value="" disabled selected>Choose…</option>{% endif %}
+              {% for p in hub.people %}<option value="{{ p.slug }}" {{ 'selected' if p.slug == hub.person }}>{{ p.name }}{% if p.role == 'adult' %} (adult){% endif %}</option>{% endfor %}
+            </select>
+            <button class="secondary">Save</button>
+          </div>
+        </form>
+        {% else %}
+        <p>{% if hub.person %}He is <b>{{ hub.person_name }}</b> (from HUB_PERSON in .env).{% else %}No one chosen yet.{% endif %} Press <b>Sync now</b> to load the hub's people and choose him from the list.</p>
+        {% endif %}
+      </article>
+
+      <article class="card" id="hub-switches" data-anchor="hub-switches" data-cmd="What Family Hub does" data-keywords="family hub wall status no screen days school dates events calendar switches">
+        <div class="s-head"><h2>What Lesson Gate shares and follows</h2></div>
+        {% for sw in hub.switches %}
+        <div class="set-row">
+          <div class="set-text">
+            <b>{{ sw.label }}</b>
+            <p class="hintline">{{ sw.hint }}</p>
+          </div>
+          <div class="set-ctl">{{ switch('/parent/hub/toggle/' ~ sw.key, sw.on, 'On' if sw.on else 'Off', csrf) }}</div>
+        </div>
+        {% endfor %}
+      </article>
+
+      <article class="card" id="hub-waiting" data-anchor="hub-waiting" data-cmd="Waiting to send to Family Hub" data-keywords="family hub school dates pending retry queue send">
+        <div class="s-head"><h2>Waiting to send</h2>{% if hub.waiting %}<span class="chip warn">{{ hub.waiting }}</span>{% endif %}</div>
+        {% if hub.waiting_items %}
+        <ul class="event-list sc-list">{% for w in hub.waiting_items %}
+          <li><span class="date">{{ w.date_label }}</span>
+            <span class="what">{{ w.emoji }} {{ w.title }} <small>· {{ w.state }}</small></span></li>
+        {% endfor %}</ul>
+        {% if not hub.school_on %}<p class="hintline">&ldquo;Family Hub keeps the school dates&rdquo; is off, so new dates stay here. Removals still go to the hub.</p>{% endif %}
+        <form action="/parent/hub/retry" method="post" class="s-actions"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button data-cmd-action="Retry sending to Family Hub" data-keywords="family hub send again waiting">Retry</button></form>
+        {% else %}
+        <p>Nothing waiting. School dates you save reach Family Hub within a few minutes.</p>
+        {% endif %}
+      </article>
+
+      <article class="card" id="hub-rule" data-anchor="hub-rule" data-cmd="No-screen days" data-keywords="family hub no screen time rewards today tournament rule">
+        <div class="s-head"><h2>Today's no-screen rule</h2>
+          {% if hub.no_screens %}<span class="chip danger">No screen time today</span>{% endif %}</div>
+        {% if not hub.rules_on %}
+          <p>Off: Lesson Gate doesn't follow the hub's no-screen days.</p>
+        {% elif hub.no_screens %}
+          <p>Family Hub: no screen-time rewards today ({{ hub.no_screens }}). Missions and practice still work, and his screen says why.</p>
+          <p class="hintline">To open his rewards anyway, use <b>Unlock for today</b> on <a href="#quick-controls">Today</a>.</p>
+        {% elif hub.rule %}
+          <p>No rule today: rewards follow his missions as usual.</p>
+        {% else %}
+          <p>Not checked yet today. Until the hub answers, rewards follow his missions as usual.</p>
+        {% endif %}
+      </article>
+      {% endif %}
+    </section>

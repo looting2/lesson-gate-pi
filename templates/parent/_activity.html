@@ -1,0 +1,34 @@
+    {# Activity: the whole log (the newest 200 lines), by day, with a search box and filter chips. Every line is drawn
+       here, so it works without JavaScript; parent.js only filters and folds the older ones behind "Show more". #}
+    {% set activity_chips = [('all', 'All'), ('him', 'What he did'), ('parent', 'Parent changes'), ('games', 'Games'),
+                             ('switch', 'Switch'), ('claude', 'Claude'), ('screenshot', 'Screenshots')] %}
+    {% set activity_icons = {'him': 'child', 'parent': 'today', 'games': 'games', 'switch': 'rewards', 'claude': 'claude',
+                             'screenshot': 'kiosk', 'system': 'alert'} %}
+    <section class="tab" id="activity" hidden>
+      <article class="card a-card" data-cmd="Activity history" data-keywords="log history what happened search">
+        <div class="t-head"><h2>Activity history</h2></div>
+        {% if activity_days %}
+        <div class="a-tools">
+          <label class="a-search"><svg class="icon"><use href="#i-search"/></svg><span class="visually-hidden">Search the activity (a game, a mission, Grounded…)</span>
+            <input type="search" id="activity-search" placeholder="Search the activity" autocomplete="off"></label>
+          <div class="subject-pills a-chips" role="group" aria-label="Show">
+            {% for kind, label in activity_chips %}<button type="button" class="pill{{ ' active' if kind == 'all' }}" data-activity-filter="{{ kind }}" aria-pressed="{{ 'true' if kind == 'all' else 'false' }}">{{ label }}</button>{% endfor %}
+          </div>
+        </div>
+        <div class="a-log">
+        {% for d in activity_days %}
+          <div class="a-day">
+            <h3 class="a-day-head">{{ d.label }}</h3>
+            {% for a in d.entries %}
+            <p class="a-row" data-kind="{{ a.kind }}"><span class="a-ic a-{{ a.kind }}" aria-hidden="true"><svg class="icon"><use href="#i-{{ activity_icons[a.kind] }}"/></svg></span><span class="a-msg">{{ a.message }}</span><time datetime="{{ a.created_at }}" title="{{ a.created_at }}">{{ a.time }}</time></p>
+            {% endfor %}
+          </div>
+        {% endfor %}
+        </div>
+        <p class="t-calm a-none" hidden>Nothing matches. Try another word, or <button type="button" class="ghost small a-reset">show everything</button></p>
+        <p class="a-more" hidden><button type="button" class="secondary" id="activity-more">Show more</button></p>
+        {% else %}
+        <div class="empty-state"><svg class="icon"><use href="#i-activity"/></svg><p>No activity yet.</p></div>
+        {% endif %}
+      </article>
+    </section>

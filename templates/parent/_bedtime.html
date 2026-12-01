@@ -1,0 +1,53 @@
+    <section class="tab stack setup" id="bedtime" hidden>
+      <p class="status-strip">
+        {% if night.on %}<a class="chip info" href="#night-time">Night mode on until {{ night.end }}</a>
+        {% elif night.enabled %}<a class="chip" href="#night-time">Night mode starts {{ night.start }}</a>
+        {% else %}<a class="chip" href="#night-time">Night mode off</a>{% endif %}
+        {% for r in routines %}<a class="chip {{ 'ok' if r.enabled }}" href="#routines">{{ r.title }} {% if r.enabled %}{{ r.start }}&ndash;{{ r.end }}{% else %}off{% endif %}</a>{% endfor %}
+      </p>
+
+      <article class="card" id="night-time" data-anchor="night-time" data-cmd="Night time" data-keywords="bedtime sleep playlist good night videos schedule start now skip tonight">
+        <div class="s-head"><h2>Night time</h2>{% if night.on %}<span class="chip info">On now</span>{% elif night.enabled %}<span class="chip ok">On a schedule</span>{% else %}<span class="chip">Off</span>{% endif %}</div>
+        <p class="s-status">{% if night.on %}It's night time now, until {{ night.end }}.{% elif night.enabled %}Tonight it starts at {{ night.start }} and ends at {{ night.end }}.{% else %}Night mode is off.{% endif %}
+          To start it now or skip tonight, use <a href="#quick-controls">Today's quick controls</a>.</p>
+        <form action="/parent/night" method="post">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="return_to" value="bedtime">
+          <label><input type="checkbox" name="enabled" value="1" {{ 'checked' if night.enabled }}> Night mode on a schedule</label>
+          <div class="field-row">
+            <label>Starts at <input type="time" name="start" value="{{ night.start }}" required></label>
+            <label>Ends at <input type="time" name="end" value="{{ night.end }}" required></label>
+          </div>
+          <label>Videos, one YouTube link per line (a playlist link works too)
+            <textarea name="playlist" rows="5" placeholder="https://www.youtube.com/watch?v=...&#10;https://youtu.be/...&#10;https://www.youtube.com/playlist?list=...">{{ night.playlist }}</textarea></label>
+          <button>Save night time</button>
+        </form>
+        <details class="explain"><summary>How night mode works</summary>
+          <p>At bedtime Lesson Gate closes rewards (a game is paused and Steam Link closes, with "It's bedtime"), and his screen plays the playlist above full screen until the morning. The browser can then open only the video player, not the rest of YouTube.</p>
+          <p>Each night it picks one at random and plays it with sound; when a video ends, another one from your list plays, in a new random order every night, round and round until the morning. If the night picks a playlist line, that playlist plays. Without links, his screen shows a calm "Good night" screen.</p>
+        </details>
+      </article>
+
+      <article class="card" id="routines" data-anchor="routines" data-cmd="Morning and evening routines" data-keywords="routine checklist morning evening bonus tasks">
+        <div class="s-head"><h2>Morning and evening routines</h2></div>
+        <div class="routine-grid">
+        {% for r in routines %}
+          <form action="/parent/routine/{{ r.name }}" method="post" class="routine-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="return_to" value="bedtime">
+            <div class="s-head"><h3>{{ r.title }}</h3>
+              <label class="s-on"><input type="checkbox" name="enabled" value="1" {{ 'checked' if r.enabled }}> On</label></div>
+            <div class="field-row">
+              <label>From <input type="time" name="start" value="{{ r.start }}" required></label>
+              <label>To <input type="time" name="end" value="{{ r.end }}" required></label>
+            </div>
+            <label>Tasks, one per line (up to 12) <textarea name="items" rows="5">{{ r["items"]|join('\n') }}</textarea></label>
+            <label>Bonus reward minutes for finishing it <small>(0 = none; {{ 'today' if r.name == 'morning' else 'added to tomorrow' }})</small>
+              <input type="number" name="reward" min="0" max="60" value="{{ r.reward }}" class="w-xs"></label>
+            <button class="secondary">Save {{ r.title|lower }}</button>
+          </form>
+        {% endfor %}
+        </div>
+        <details class="explain"><summary>How routines work</summary>
+          <p>During these times his screen shows a checklist, and he taps each task when it's done. When everything is ticked his usual screen comes back (in the evening, the night screen if it's night time). Ticks reset every day.</p>
+        </details>
+      </article>
+    </section>

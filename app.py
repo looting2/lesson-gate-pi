@@ -18,10 +18,12 @@ import subprocess
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from typing import Optional
 from urllib.parse import urlparse
 
 from dotenv import load_dotenv
@@ -35,6 +37,7 @@ from starlette.middleware.sessions import SessionMiddleware
 import questions as qlib
 import sources
 import facts_bank
+import hub_link
 import school
 import words_bank
 import measurement_bank
@@ -171,6 +174,11 @@ def init_schema(c: sqlite3.Connection) -> None:
             done_at text, reminded_at text, created_at text);
         create table if not exists word_queue(
             day text primary key, word text, meaning text, sentence text, newsletter_id integer);
+        create table if not exists hub_events(
+            id integer primary key, uid text, title text, location text default '', notes text default '',
+            start text, end text, all_day integer default 0, repeat_days text default '', repeat_until text,
+            status text, source text default '', source_ref text default '', people text default '[]',
+            no_screens integer default 0, updated_at text, deleted_at text);
         create table if not exists mission_config(
             kind text primary key, title text, active integer default 1,
             required integer default 1, prompt text, answer text,
@@ -193,6 +201,13 @@ def init_schema(c: sqlite3.Connection) -> None:
     add_column(c, "reward_sessions", "game_seen", "real")    # last time the PC said the game was running
     add_column(c, "reward_sessions", "game_gone", "real")    # first check that found it gone after it had run
     add_column(c, "reward_sessions", "gone_checks", "integer default 0")  # checks in a row that found it gone
+    # Family Hub keeps the school dates (hub_school): each dated item's ref there, and how its copy is doing:
+    # '' (never queued), 'pending', 'synced', 'duplicate' (the hub already had it: hub_dup_id), 'error' (the hub
+    # turned it down: hub_error says why) or 'delete-pending' (removed here, still to come off the hub)
+    add_column(c, "school_items", "hub_ref", "text default ''")
+    add_column(c, "school_items", "hub_state", "text default ''")
+    add_column(c, "school_items", "hub_error", "text default ''")
+    add_column(c, "school_items", "hub_dup_id", "integer")
     # Retire the removed handwriting mission type.
     c.execute("delete from missions where kind='handwriting'")
     legacy = {r["key"]: r["value"] for r in c.execute("select key, value from settings")}
@@ -323,15 +338,23 @@ def today_missions(c) -> list:
     return [dict(r) for r in rows]
 
 
+def grounded(c) -> bool:
+    """Grounded Mode is on now (it may have an end day that has passed)."""
+    until = get_setting(c, "grounded_until", "")
+    return get_setting(c, "rewards_locked") == "1" and (not until or today() <= until)
+
+
 def gate(c) -> dict:
     missions = today_missions(c)
     required = [m for m in missions if m["required"]]
     complete = bool(required) and all(m["status"] == "complete" for m in required)
     until = get_setting(c, "grounded_until", "")
-    locked = get_setting(c, "rewards_locked") == "1" and (not until or today() <= until)
+    locked = grounded(c)
     override = get_setting(c, "override_day") == today()
     night = in_night(c)
-    unlocked = (not locked) and (not night) and (complete or override)
+    no_screens = hub_no_screens(c)  # Family Hub: a no-screen day; today's unlock still opens rewards
+    hub_closed = bool(no_screens) and not override
+    unlocked = (not locked) and (not night) and (not hub_closed) and (complete or override)
     if unlocked:
         note_rewards_open(c)
     return {
@@ -342,6 +365,8 @@ def gate(c) -> dict:
         "grounded_until": until if locked else "",
         "rewards_back": rewards_back(until) if locked else "",
         "override": override,
+        "no_screens": no_screens,  # why, from Family Hub ("Soccer tournament"), even when today's unlock wins
+        "hub_closed": hub_closed,  # ...and it closes his rewards now
         "unlocked": unlocked,
     }
 
@@ -444,6 +469,19 @@ def asset_version() -> str:
 
 
 templates.env.globals["v"] = asset_version()
+
+
+def nice_date(value) -> str:
+    """A date as the dashboard writes it ('Tue Dec 1'; 'Tue Dec 1, 2027' in another year), for dates that come in
+    as 2026-12-01 (what Claude found in a newsletter). Anything that isn't a date is shown as it is."""
+    try:
+        day = date.fromisoformat(str(value or "").strip()[:10])
+    except ValueError:
+        return str(value or "")
+    return f"{day:%a %b} {day.day}" + (f", {day.year}" if day.year != date.fromisoformat(today()).year else "")
+
+
+templates.env.filters["nice_date"] = nice_date
 
 
 from fastapi.exception_handlers import http_exception_handler  # noqa: E402
@@ -622,21 +660,22 @@ def time_bank(c) -> dict:
 
 
 @app.post("/parent/time-bank", dependencies=[Depends(parent_post)])
-def save_time_bank(enabled: str = Form(""), cap: int = Form(60)):
+def save_time_bank(request: Request, enabled: str = Form(""), cap: int = Form(60), return_to: str = Form("")):
     if not 0 <= cap <= 600:
         raise HTTPException(400, "The most he can save is between 0 and 600 minutes")
     with database() as c:
         set_setting(c, "time_bank", "1" if enabled else "0")
         set_setting(c, "time_bank_cap", str(cap))
         log(c, f"Weekend time bank {'on' if enabled else 'off'} (up to {cap} minutes)")
-    return back("settings")
+    return back("rewards", return_to, request=request,
+                flash=f"Weekend time bank on: saves up to {cap} minutes." if enabled else "Weekend time bank off.")
 
 
 @app.post("/parent/word-of-day", dependencies=[Depends(parent_post)])
-def save_word_of_day(enabled: str = Form("")):
+def save_word_of_day(request: Request, enabled: str = Form("")):
     with database() as c:
         set_setting(c, "word_of_day", "1" if enabled else "0")
-    return back("settings")
+    return back("missions", request=request, flash="Word of the day on." if enabled else "Word of the day off.")
 
 
 def earned_minutes(c, day: str) -> int:
@@ -832,7 +871,8 @@ def goal_ask(request: Request):
 
 
 @app.post("/parent/goals", dependencies=[Depends(parent_post)])
-def add_goal(name: str = Form(...), cost: int = Form(...), again: str = Form("")):
+def add_goal(request: Request, name: str = Form(...), cost: int = Form(...), again: str = Form(""),
+             return_to: str = Form("")):
     name = clean(name, 60)
     if not name:
         raise HTTPException(400, "Write what the goal is")
@@ -844,20 +884,22 @@ def add_goal(name: str = Form(...), cost: int = Form(...), again: str = Form("")
         c.execute("insert into star_goals(name, cost, again, created_at) values(?,?,?,?)",
                   (name, cost, int(bool(again)), datetime.now().isoformat(timespec="seconds")))
         log(c, f"Star goal added: {name} ({cost} stars)")
-    return back("today")
+    return back("today", return_to, request=request, flash=f"Star goal added: {name}.")
 
 
 @app.post("/parent/goals/{goal_id}/delete", dependencies=[Depends(parent_post)])
-def delete_goal(goal_id: int):
+def delete_goal(request: Request, goal_id: int, return_to: str = Form("")):
     with database() as c:
+        row = c.execute("select name from star_goals where id=? and status in ('open','asked')", (goal_id,)).fetchone()
         c.execute("update star_goals set status='removed' where id=? and status in ('open','asked')", (goal_id,))
         if get_setting(c, "goal_id") == str(goal_id):
             set_setting(c, "goal_id", "")
-    return back("today")
+    return back("today", return_to, request=request,
+                flash=f"Star goal removed: {row['name']}. His stars stay." if row else "")
 
 
 @app.post("/parent/goals/{goal_id}/answer", dependencies=[Depends(parent_post)])
-def answer_goal(goal_id: int, answer: str = Form(...)):
+def answer_goal(request: Request, goal_id: int, answer: str = Form(...)):
     if answer not in ("give", "later"):
         raise HTTPException(400)
     with database() as c:
@@ -867,7 +909,7 @@ def answer_goal(goal_id: int, answer: str = Form(...)):
         if answer == "later":
             c.execute("update star_goals set status='open', asked_at=null where id=?", (goal_id,))
             log(c, f"Star goal not given yet: {row['name']}")
-            return back("today")
+            return back("today", request=request, flash=f"Not yet: he keeps his stars for {row['name']}.")
         if progress_summary(c)["available"] < row["cost"]:
             raise HTTPException(409, "He doesn't have enough stars for it any more")
         c.execute("update star_goals set status='given', given_at=? where id=?",
@@ -877,7 +919,7 @@ def answer_goal(goal_id: int, answer: str = Form(...)):
             c.execute("insert into star_goals(name, cost, again, created_at) values(?,?,1,?)",
                       (row["name"], row["cost"], datetime.now().isoformat(timespec="seconds")))
         log(c, f"Star goal given: {row['name']} ({row['cost']} stars spent)")
-    return back("today")
+    return back("today", request=request, flash=f"Given: {row['name']} ({row['cost']} stars spent).")
 
 
 def used_seconds(c) -> float:
@@ -1155,19 +1197,26 @@ def next_morning_ts(c, moment: datetime) -> float:
     return stop.timestamp()
 
 
-def in_night(c) -> bool:
-    """Night mode is on now: by the schedule, or because a parent started or skipped it (until the morning).
-    Never during maintenance mode."""
-    if in_maintenance(c):
-        return False
-    moment = datetime.fromtimestamp(now_ts())
+def night_override_mode(c) -> str:
+    """"on" or "off" while a parent's "Start night mode now" / "Turn off until the morning" still applies; "" otherwise."""
     try:
         override = json.loads(get_setting(c, "night_override") or "{}")
     except ValueError:
         override = {}
     if isinstance(override, dict) and float(override.get("until") or 0) > now_ts():
-        return override.get("mode") == "on"
-    return night_scheduled(night_settings(c), moment)
+        return "on" if override.get("mode") == "on" else "off"
+    return ""
+
+
+def in_night(c) -> bool:
+    """Night mode is on now: by the schedule, or because a parent started or skipped it (until the morning).
+    Never during maintenance mode."""
+    if in_maintenance(c):
+        return False
+    override = night_override_mode(c)
+    if override:
+        return override == "on"
+    return night_scheduled(night_settings(c), datetime.fromtimestamp(now_ts()))
 
 
 BEDTIME_WARNING = 10  # minutes before night time starts: "Ten minutes until bedtime."
@@ -1244,6 +1293,7 @@ def night_embed_url(text: str) -> str:
 
 
 STOP_WORDS = {"grounded": "Grounded Mode is on, so rewards are off for now. You can still do your missions.",
+              "no screens": "No screen-time rewards today. You can still do your missions.",
               "bedtime": "It's bedtime. Time to relax. Good night!"}
 
 
@@ -1252,8 +1302,9 @@ def reward_paused_reason(c, session) -> str:
     day's unlock ended), or switched that service off."""
     if in_night(c):
         return "bedtime"
-    if not gate(c)["unlocked"]:
-        return "grounded" if gate(c)["locked"] else "rewards locked"
+    state = gate(c)
+    if not state["unlocked"]:
+        return "grounded" if state["locked"] else "no screens" if state["hub_closed"] else "rewards locked"
     service = {"games": "games", "youtube": "youtube"}.get(session["service"])
     if service and not service_on(c, service):
         return f"{service} turned off"
@@ -1852,6 +1903,7 @@ async def round_answer(kind: str, request: Request, practice: str = ""):
                 sync_url_policy(c)  # rewards may now be open
                 if gate(c)["complete"] and once_today(c, "done"):
                     alert(c, "done", "Missions done", "All of today's missions are done.")
+                hub_kick()  # the wall shows his missions
                 reply.update(complete=True, message=f"Mission complete! You got {right} of {total}.")
             else:
                 c.execute("delete from rounds where mission_id=?", (mission["id"],))
@@ -2257,6 +2309,12 @@ def play(game_id: int):
 # --------------------------------------------------------------------------
 # Parent routes
 # --------------------------------------------------------------------------
+def short_day(day: str) -> str:
+    """'2026-11-24' as 'Tue Nov 24'."""
+    d = date.fromisoformat(day)
+    return f"{d:%a %b} {d.day}"
+
+
 def weekly_report(c) -> dict:
     start = date.fromisoformat(today()) - timedelta(days=6)
     rows = c.execute("select day, status, score from missions where day>=?", (start.isoformat(),)).fetchall()
@@ -2269,6 +2327,7 @@ def weekly_report(c) -> dict:
         scores = [r["score"] for r in day_rows if r["status"] == "complete"]
         days.append({
             "day": day,
+            "label": short_day(day),  # 'Tue Nov 24', for the dashboard's table
             "assigned": len(day_rows),
             "completed": sum(r["status"] == "complete" for r in day_rows),
             "average": round(sum(scores) / len(scores)) if scores else 0,
@@ -2277,6 +2336,8 @@ def weekly_report(c) -> dict:
     scores = [r["score"] for r in rows if r["status"] == "complete" and r["score"] > 0]
     return {
         "period": f"{start.isoformat()} to {today()}",
+        "period_label": f"{short_day(start.isoformat())} – {short_day(today())}",
+        "period_from": short_day(start.isoformat()), "period_to": short_day(today()),
         "assigned": len(rows),
         "completed": sum(r["status"] == "complete" for r in rows),
         "average": round(sum(scores) / len(scores), 1) if scores else 0,
@@ -2304,11 +2365,83 @@ def screen_time_summary(c) -> dict:
     return {
         "used": int(used_seconds(c) // 60),
         "remaining": None if remaining is None else int((remaining + 59) // 60),
-        "session": dict(session) if session else None,
+        # when it started, for the dashboard's "Right now" tile
+        "session": {**dict(session),
+                    "started": datetime.fromtimestamp(session["started_ts"] or now_ts()).strftime("%H:%M")}
+        if session else None,
         "guard_ok": now_ts() - seen < 120,
         "guard_old": now_ts() - seen < 120 and setting_number(c, "guard_version", 1) < GUARD_VERSION,
         "guard_seen": datetime.fromtimestamp(seen).isoformat(timespec="minutes") if seen else "never",
     }
+
+
+def activity_when(created_at: str) -> str:
+    """A log time in few words for Today's 'Latest activity': '15:42', 'Yesterday 15:42' or 'Mon Nov 30, 15:42'."""
+    try:
+        moment = datetime.fromisoformat(created_at)
+    except (TypeError, ValueError):
+        return created_at or ""
+    days = (date.fromisoformat(today()) - moment.date()).days
+    if days == 0:
+        return moment.strftime("%H:%M")
+    if days == 1:
+        return moment.strftime("Yesterday %H:%M")
+    return f"{moment:%a %b} {moment.day}, {moment:%H:%M}"
+
+
+# The Activity page's filter chips, read from how each log message starts (or what it mentions). The first match
+# wins, so a Claude draft about games is "claude"; anything not matched is a parent change.
+ACTIVITY_KINDS = (
+    ("claude", ("Claude", "Applied Claude", "Couldn't draft")),
+    ("screenshot", ("Parent viewed a screenshot",)),
+    ("switch", ("Nintendo", "He moved")),
+    ("games", ("Game ", "Gaming PC", "Steam Link", "The game", "New gaming PC", "Back to Lesson Gate when")),
+    ("him", ("He ", "Website opened", "YouTube opened", "Word quiz", "Reward time used up")),
+    # his reward closed because of something a parent set (Grounded Mode, night time, maintenance): not his doing
+    ("parent", ("Reward closed",)),
+    ("system", ("Piper voice failed",)),
+)
+# What he did, read from the end of a line: a round's result, a routine he finished ("Morning routine done", also
+# with its bonus: "... done (+5 minutes of reward time today!)"), or something he turned off himself.
+HIS_RESULTS = re.compile(r"(completed|practice round|round not passed) \(\d+/\d+\)|^\S.* done(?: \(.+\))?$| by him$")
+
+
+def activity_kind(message: str) -> str:
+    """Which Activity chip a log line belongs to: claude, screenshot, switch, games, him (what he did), parent, or
+    system (the Pi's own notes, shown under All only)."""
+    for kind, starts in ACTIVITY_KINDS:
+        if message.startswith(starts):
+            return kind
+    if "Nintendo Switch" in message:
+        return "switch"
+    return "him" if HIS_RESULTS.search(message) else "parent"
+
+
+def activity_days(rows) -> list:
+    """The activity log grouped by day, newest first: [{'label': 'Today', 'entries': [...]}, ...], each entry with
+    its local time (HH:MM) and its chip kind."""
+    days = []
+    now = date.fromisoformat(today())
+    for row in rows:
+        entry = dict(row)
+        entry["kind"] = activity_kind(entry["message"] or "")
+        try:
+            moment = datetime.fromisoformat(entry["created_at"])
+        except (TypeError, ValueError):
+            moment = None
+        entry["time"] = moment.strftime("%H:%M") if moment else ""
+        if moment is None:
+            label = "Earlier"
+        elif moment.date() == now:
+            label = "Today"
+        elif moment.date() == now - timedelta(days=1):
+            label = "Yesterday"
+        else:
+            label = f"{moment:%a %b} {moment.day}" + (f", {moment.year}" if moment.year != now.year else "")
+        if not days or days[-1]["label"] != label:
+            days.append({"label": label, "entries": []})
+        days[-1]["entries"].append(entry)
+    return days
 
 
 @app.get("/parent", response_class=HTMLResponse)
@@ -2336,9 +2469,10 @@ def parent(request: Request):
         batches = {}
         for q in drafts:
             batches.setdefault(q["batch_id"], []).append(q)
+        batches = dict(sorted(batches.items(), key=lambda kv: kv[0] or 0, reverse=True))  # Review: newest first
         counts = {k: sum(1 for q in bank if q["subject"] == k and q["status"] == "approved") for k in KINDS}
         needs_practice = [dict(r) for r in c.execute(
-            """select q.subject, q.prompt, q.qtype, q.payload, s.misses, s.right_first, s.last_day
+            """select q.id, q.subject, q.prompt, q.qtype, q.payload, s.misses, s.right_first, s.last_day
                from question_stats s join questions q on q.id = s.question_id
                where q.status='approved' and s.box <= 1 and s.misses > 0
                order by s.misses desc, s.last_day desc limit 15""")]
@@ -2359,6 +2493,8 @@ def parent(request: Request):
             "public_domain_domains": " ".join(domain_list(c, "public_domain_domains")),
             "counts": counts,
             "draft_counts": {k: sum(1 for q in drafts if q["subject"] == k) for k in KINDS},
+            "draft_sets": {k: sum(1 for items in batches.values() if any(q["subject"] == k for q in items))
+                           for k in KINDS},
             "day_names": [("0", "Mon"), ("1", "Tue"), ("2", "Wed"), ("3", "Thu"), ("4", "Fri"), ("5", "Sat"),
                           ("6", "Sun")],
             "needs_practice": needs_practice,
@@ -2371,8 +2507,8 @@ def parent(request: Request):
             "suggestions": {k: [{**dict(r), "prompts": [q["prompt"] for q in c.execute(
                 f"select prompt from questions where id in ({','.join('?' * len(json.loads(r['question_ids'])))})",
                 json.loads(r["question_ids"]))]} for r in c.execute(
-                "select * from manager_suggestions where subject=? and status='pending' order by id", (k,))]
-                for k in KINDS},
+                "select * from manager_suggestions where subject=? and status='pending' and coalesce(origin, '') != ? "
+                "order by id", (k, HOME))] for k in KINDS},
             "claude_cap": claude_cap(c),
             "home_chat": [dict(r) for r in c.execute(
                 "select role, display from manager_messages where subject=? and conversation=? and display != '' "
@@ -2408,7 +2544,9 @@ def parent(request: Request):
             "picture_labels": visuals.LABELS,
             "picture_examples": visuals.EXAMPLES,
             "subject_types": qlib.SUBJECT_TYPES,
-            "activity": [dict(r) for r in c.execute("select * from activity order by id desc limit 200")],
+            "activity_days": activity_days(c.execute("select * from activity order by id desc limit 200")),
+            "recent_activity": [{**dict(r), "when": activity_when(r["created_at"])} for r in c.execute(
+                "select * from activity where message != 'Parent signed in' order by id desc limit 5")],
             "report": weekly_report(c),
             "s": {
                 "child_name": get_setting(c, "child_name"),
@@ -2437,8 +2575,20 @@ def parent(request: Request):
             "default_credentials": using_default_credentials(),
             "ai_enabled": bool(anthropic_key()),
             "claude": claude_settings_summary(c),
+            "hub": hub_summary(c),
+            "theme": parent_theme(request),
+            # the one-time "Things moved" note about the new layout, until it is closed (lg_moved, set by parent.js)
+            "show_moved": request.cookies.get("lg_moved") != "1",
+            "today_label": f"{date.today():%A}, {date.today():%b} {date.today().day}",
         }
     return templates.TemplateResponse(request, "parent.html", context)
+
+
+def parent_theme(request: Request) -> str:
+    """The dashboard's colours, from the lg_theme cookie the theme switch sets. Read here so the page is drawn in
+    the right colours from the start (no flash of the wrong theme); anything unexpected means 'follow the device'."""
+    theme = request.cookies.get("lg_theme", "")
+    return theme if theme in ("light", "dark") else "auto"
 
 
 @app.post("/login")
@@ -2476,9 +2626,32 @@ def claude_finished(request: Request, message: str) -> None:
     request.session["scroll_review"] = True
 
 
-def back(tab: str) -> RedirectResponse:
+# Every page a parent form may send the browser back to: the sidebar's pages. The old names (settings, services,
+# skills, reports, history) are only aliases in parent.js, for old links and bookmarks; nothing here sends the parent
+# to one, so a back("settings") left over from before the redesign fails loudly in debug mode.
+TABS = frozenset({
+    "today", "school", "questions", "review", "missions", "progress", "rewards", "games", "websites", "bedtime",
+    "claude", "alerts", "hub", "kiosk", "activity",
+})
+
+
+def debug_checks() -> bool:
+    """LESSON_GATE_DEBUG=1 (the tests set it): mistakes in the code itself fail loudly instead of being smoothed over."""
+    return os.environ.get("LESSON_GATE_DEBUG", "") == "1"
+
+
+def back(tab: str, return_to: str = "", *, request: Optional[Request] = None, flash: str = "") -> RedirectResponse:
+    """Back to the dashboard page a form lives on. A form shown on two pages also posts return_to, so the parent
+    lands where they were; it only counts when it names one of TABS (never a link somewhere else). With request and
+    flash, a short "done" message shows over the page there (a toast), so the parent sees the change worked."""
+    if request is not None and flash:
+        request.session["flash"] = flash
+    if tab not in TABS and debug_checks():  # a typo here would quietly drop the parent on Today
+        raise RuntimeError(f"back({tab!r}): not a dashboard page; add it to TABS or fix the name")
     with database() as c:  # every parent change may change what the browser may open
         sync_url_policy(c)
+    hub_kick()  # ...and what Family Hub shows of his day
+    tab = return_to if return_to in TABS else tab if tab in TABS else "today"
     return RedirectResponse(f"/parent#{tab}", 303)
 
 
@@ -2486,40 +2659,93 @@ def clean(value: str, limit: int) -> str:
     return value.strip()[:limit]
 
 
+# The general settings, each with its default. The dashboard saves them a few at a time from the page each one
+# belongs to (fields="reward_minutes"), so only what the form names changes; the old one-form-for-all post still
+# works (no fields), with these defaults for anything it leaves out.
+GENERAL_SETTINGS = {"child_name": os.getenv("CHILD_NAME", "Buddy"), "typing_accuracy": "90", "round_size": "5", "round_pass": "4", "typing_strict": "",
+                    "reward_minutes": "45", "claude_monthly_cap": "0", "youtube_url": ""}
+
+
 @app.post("/parent/settings", dependencies=[Depends(parent_post)])
 def save_settings(
-    child_name: str = Form(...),
-    typing_accuracy: int = Form(...),
-    round_size: int = Form(5),
-    round_pass: int = Form(4),
+    request: Request,
+    child_name: Optional[str] = Form(None),
+    typing_accuracy: Optional[int] = Form(None),
+    round_size: Optional[int] = Form(None),
+    round_pass: Optional[int] = Form(None),
     typing_strict: str = Form(""),
-    reward_minutes: int = Form(45),
-    claude_monthly_cap: float = Form(0),
-    youtube_url: str = Form(""),
+    reward_minutes: Optional[int] = Form(None),
+    claude_monthly_cap: Optional[float] = Form(None),
+    youtube_url: Optional[str] = Form(None),
+    fields: str = Form(""),
+    return_to: str = Form(""),
 ):
-    child_name, youtube_url = clean(child_name, 40), clean(youtube_url, 500)
-    if not child_name:
-        raise HTTPException(400, "Child name is required")
-    if not 1 <= typing_accuracy <= 100:
-        raise HTTPException(400, "Typing accuracy must be 1 to 100")
-    if not 0 <= claude_monthly_cap <= 1000:
-        raise HTTPException(400, "The monthly Claude cap must be between $0 (no cap) and $1000")
-    if not 0 <= reward_minutes <= 600:
-        raise HTTPException(400, "Daily reward minutes must be 0 to 600 (0 means no limit)")
-    if not (1 <= round_size <= 10 and 1 <= round_pass <= round_size):
-        raise HTTPException(400, "Questions per mission must be 1 to 10, and the pass mark cannot exceed it")
-    if youtube_url and not valid_url(youtube_url):
-        raise HTTPException(400, "The YouTube address must start with http:// or https://")
+    posted = {"child_name": child_name, "typing_accuracy": typing_accuracy, "round_size": round_size,
+              "round_pass": round_pass, "reward_minutes": reward_minutes, "claude_monthly_cap": claude_monthly_cap,
+              "youtube_url": youtube_url}
+    names = [name.strip() for name in fields.split(",") if name.strip()]
+    for name in names:
+        if name not in GENERAL_SETTINGS:
+            raise HTTPException(400, f"Unknown setting: {name[:40]}")
+        if name != "typing_strict" and posted[name] is None and name != "youtube_url":
+            raise HTTPException(400, "Fill in every box before saving")
     with database() as c:
-        for key, value in {
-            "child_name": child_name, "typing_accuracy": typing_accuracy, "round_size": round_size,
-            "round_pass": round_pass, "typing_strict": "1" if typing_strict else "0", "reward_minutes": reward_minutes,
-            "claude_monthly_cap": f"{claude_monthly_cap:.2f}",
-            "youtube_url": youtube_url,
-        }.items():
-            set_setting(c, key, str(value))
+        if names:  # only these change: everything else keeps what is saved now
+            values = {key: get_setting(c, key, default) for key, default in GENERAL_SETTINGS.items()}
+            values["typing_strict"] = "1" if values["typing_strict"] == "1" else ""
+            for name in names:
+                values[name] = typing_strict if name == "typing_strict" else posted[name]
+                if name == "youtube_url" and values[name] is None:
+                    values[name] = ""
+        else:  # the whole form: name and typing accuracy must be there, the rest falls back to the defaults
+            if child_name is None or typing_accuracy is None:
+                raise HTTPException(400, "Fill in his name and the typing accuracy")
+            values = {**{key: default for key, default in GENERAL_SETTINGS.items()},
+                      **{key: value for key, value in posted.items() if value is not None}, "typing_strict": typing_strict}
+        # A partial save checks only what it posts (and the round pair together, since one limits the other):
+        # a stored value it doesn't touch can't become wrong here, and mustn't block another card's Save.
+        checked = set(names) if names else set(GENERAL_SETTINGS)
+        if checked & {"round_size", "round_pass"}:
+            checked |= {"round_size", "round_pass"}
+        clean_values = {}
+        try:
+            if "round_size" in checked:
+                clean_values["round_size"], clean_values["round_pass"] = int(values["round_size"]), int(values["round_pass"])
+            if "typing_accuracy" in checked:
+                clean_values["typing_accuracy"] = int(values["typing_accuracy"])
+            if "reward_minutes" in checked:
+                clean_values["reward_minutes"] = int(values["reward_minutes"])
+            if "claude_monthly_cap" in checked:
+                clean_values["claude_monthly_cap"] = float(values["claude_monthly_cap"] or 0)
+        except (TypeError, ValueError):
+            raise HTTPException(400, "Those settings must be numbers")
+        if "child_name" in checked:
+            clean_values["child_name"] = clean(str(values["child_name"]), 40)
+            if not clean_values["child_name"]:
+                raise HTTPException(400, "Child name is required")
+        if "typing_strict" in checked:
+            clean_values["typing_strict"] = "1" if values["typing_strict"] else "0"
+        if "typing_accuracy" in checked and not 1 <= clean_values["typing_accuracy"] <= 100:
+            raise HTTPException(400, "Typing accuracy must be 1 to 100")
+        if "claude_monthly_cap" in checked:
+            if not 0 <= clean_values["claude_monthly_cap"] <= 1000:
+                raise HTTPException(400, "The monthly Claude cap must be between $0 (no cap) and $1000")
+            clean_values["claude_monthly_cap"] = f"{clean_values['claude_monthly_cap']:.2f}"
+        if "reward_minutes" in checked and not 0 <= clean_values["reward_minutes"] <= 600:
+            raise HTTPException(400, "Daily reward minutes must be 0 to 600 (0 means no limit)")
+        if "round_size" in checked:
+            size, needed = clean_values["round_size"], clean_values["round_pass"]
+            if not (1 <= size <= 10 and 1 <= needed <= size):
+                raise HTTPException(400, "Questions per mission must be 1 to 10, and the pass mark cannot exceed it")
+        if "youtube_url" in checked:
+            clean_values["youtube_url"] = clean(str(values["youtube_url"] or ""), 500)
+            if clean_values["youtube_url"] and not valid_url(clean_values["youtube_url"]):
+                raise HTTPException(400, "The YouTube address must start with http:// or https://")
+        for key, value in clean_values.items():
+            if not names or key in names:
+                set_setting(c, key, str(value))
         log(c, "Settings saved")
-    return back("settings")
+    return back("kiosk", return_to, request=request, flash="Saved.")
 
 
 def mission_round_rules(size_text: str, pass_text: str) -> tuple:
@@ -2551,7 +2777,8 @@ def mission_round_rules(size_text: str, pass_text: str) -> tuple:
 
 
 @app.post("/parent/night", dependencies=[Depends(parent_post)])
-def save_night(enabled: str = Form(""), start: str = Form(...), end: str = Form(...), playlist: str = Form("")):
+def save_night(request: Request, enabled: str = Form(""), start: str = Form(...), end: str = Form(...),
+               playlist: str = Form(""), return_to: str = Form("")):
     if not parse_clock_time(start) or not parse_clock_time(end):
         raise HTTPException(400, "Choose a start and an end time, like 20:00 and 07:00")
     if parse_clock_time(start) == parse_clock_time(end):
@@ -2568,7 +2795,12 @@ def save_night(enabled: str = Form(""), start: str = Form(...), end: str = Form(
                            ("night_end", end.strip()), ("night_playlist", playlist)):
             set_setting(c, key, value)
         log(c, f"Night mode {'on' if enabled else 'off'}: {start.strip()} to {end.strip()}")
-    return back("settings")
+        override = night_override_mode(c)  # tonight's manual start or skip outlasts a schedule change
+    flash = f"Night time saved: {start.strip()} to {end.strip()}." if enabled else "Night time is off."
+    if override:
+        flash += (" Night mode you started stays on until the morning" if override == "on"
+                  else " Tonight stays off until the morning") + "; use Follow the schedule on Today to drop it."
+    return back("bedtime", return_to, request=request, flash=flash)
 
 
 @app.post("/routine/{name}/check")
@@ -2604,8 +2836,8 @@ async def routine_check(name: str, request: Request):
 
 
 @app.post("/parent/routine/{name}", dependencies=[Depends(parent_post)])
-def save_routine(name: str, enabled: str = Form(""), start: str = Form(...), end: str = Form(...),
-                 items: str = Form(""), reward: int = Form(ROUTINE_REWARD)):
+def save_routine(request: Request, name: str, enabled: str = Form(""), start: str = Form(...), end: str = Form(...),
+                 items: str = Form(""), reward: int = Form(ROUTINE_REWARD), return_to: str = Form("")):
     if name not in ROUTINES:
         raise HTTPException(404)
     begin, finish = parse_clock_time(start), parse_clock_time(end)
@@ -2623,7 +2855,8 @@ def save_routine(name: str, enabled: str = Form(""), start: str = Form(...), end
                            ("items", "\n".join(tasks)), ("reward", str(reward))):
             set_setting(c, f"routine_{name}_{key}", value)
         log(c, f"{ROUTINES[name]['title']} saved: {start.strip()} to {end.strip()}, {len(tasks)} tasks")
-    return back("settings")
+    return back("bedtime", return_to, request=request,
+                flash=f"{ROUTINES[name]['title']} saved." + ("" if enabled else " It's off for now."))
 
 
 @app.post("/night/video")
@@ -2655,7 +2888,7 @@ def switch_login_start(request: Request):
         set_setting(c, "switch_login_url", url)
         set_setting(c, "switch_login_at", str(now_ts()))
     request.session["flash"] = "Open the Nintendo sign-in link below, then paste back the link it gives you."
-    return back("settings")
+    return back("rewards")
 
 
 @app.post("/parent/switch/login/finish", dependencies=[Depends(parent_post)])
@@ -2685,7 +2918,7 @@ def switch_login_finish(request: Request, link: str = Form(...)):
         log(c, f"Nintendo account connected ({len(consoles)} console{'' if len(consoles) == 1 else 's'})")
     request.session["flash"] = (f"Connected. Found {len(consoles)} console{'' if len(consoles) == 1 else 's'}. "
                                 "Choose his Switch and switch it on below.")
-    return back("settings")
+    return back("rewards")
 
 
 @app.post("/parent/switch/settings", dependencies=[Depends(parent_post)])
@@ -2702,7 +2935,7 @@ def switch_save(enabled: str = Form(""), device: str = Form(""), timezone: str =
             set_setting(c, "switch_device", device)
         set_setting(c, "switch_timezone", timezone)
         log(c, f"Nintendo Switch reward {'on' if enabled else 'off'}")
-    return back("settings")
+    return back("rewards")
 
 
 @app.post("/parent/switch/check", dependencies=[Depends(parent_post)])
@@ -2725,8 +2958,9 @@ def switch_check(request: Request):
         status, message = {"error": str(error)}, str(error)
     with database() as c:
         save_switch_status(c, status)
-    request.session["flash"] = "Nintendo Switch: " + message
-    return back("settings")
+    # a problem goes in the red message, which stays on screen until it's closed
+    request.session["flash_error" if status["error"] else "flash"] = "Nintendo Switch: " + message
+    return back("rewards")
 
 
 @app.post("/switch/grant")
@@ -2779,7 +3013,7 @@ def switch_disconnect():
         for key in ("switch_token", "switch_device", "switch_devices", "switch_status", "switch_enabled"):
             set_setting(c, key, "")
         log(c, "Nintendo account disconnected")
-    return back("settings")
+    return back("rewards")
 
 
 # --------------------------------------------------------------------------
@@ -2898,10 +3132,12 @@ def request_update(action: str) -> None:
 @app.post("/parent/update/check", dependencies=[Depends(parent_post)])
 def update_check_now(request: Request):
     result = check_for_updates()
-    request.session["flash"] = (f"Couldn't reach GitHub: {result['error']}" if result["error"] else
-                                f"{len(result['new'])} new change{'' if len(result['new']) == 1 else 's'} on GitHub."
-                                if result["new"] else "You're up to date.")
-    return back("settings")
+    if result["error"]:
+        request.session["flash_error"] = f"Couldn't reach GitHub: {result['error']}"
+    else:
+        request.session["flash"] = (f"{len(result['new'])} new change{'' if len(result['new']) == 1 else 's'} on GitHub."
+                                    if result["new"] else "You're up to date.")
+    return back("kiosk")
 
 
 @app.post("/parent/update/start", dependencies=[Depends(parent_post)])
@@ -2917,7 +3153,7 @@ def update_start(request: Request, action: str = Form("update")):
         log(c, "Parent started an update from GitHub" if action == "update" else "Parent restarted the Pi")
     request.session["flash"] = ("Updating. His screen may blink for a moment; this page shows the result."
                                 if action == "update" else "Restarting the Pi. It's back in about a minute.")
-    return back("settings")
+    return back("kiosk")
 
 
 @app.get("/parent/update/status")
@@ -2941,17 +3177,18 @@ def update_log(request: Request):
 
 
 @app.post("/parent/screen-sleep", dependencies=[Depends(parent_post)])
-def save_screen_sleep(minutes: int = Form(30)):
+def save_screen_sleep(request: Request, minutes: int = Form(30)):
     if not 0 <= minutes <= 240:
         raise HTTPException(400, "Choose 0 (never) to 240 minutes")
     with database() as c:
         set_setting(c, "screen_sleep_minutes", str(minutes))
         log(c, f"Screen sleep: {'never' if not minutes else f'after {minutes} minutes'}")
-    return back("settings")
+    return back("kiosk", request=request,
+                flash="Saved: his screen never sleeps." if not minutes else f"Saved: his screen sleeps after {minutes} minutes.")
 
 
 @app.post("/parent/night/now", dependencies=[Depends(parent_post)])
-def night_now(action: str = Form(...)):
+def night_now(request: Request, action: str = Form(...), return_to: str = Form("")):
     """Start night mode now, or skip it, until the next morning; or go back to the schedule."""
     if action not in ("start", "skip", "schedule"):
         raise HTTPException(400)
@@ -2961,7 +3198,9 @@ def night_now(action: str = Form(...)):
         set_setting(c, "night_override", json.dumps(override) if override else "")
         log(c, {"start": "Night mode started by a parent", "skip": "Night mode turned off until the morning",
                 "schedule": "Night mode back on its schedule"}[action])
-    return back("today")
+    return back("today", return_to, request=request, flash={
+        "start": "Night mode is on until the morning.", "skip": "Night mode is off until the morning.",
+        "schedule": "Night mode follows its schedule again."}[action])
 
 
 @app.post("/parent/mission/{kind}", dependencies=[Depends(parent_post)])
@@ -3012,7 +3251,7 @@ def reset_mission(kind: str):
 
 
 @app.post("/parent/rewards", dependencies=[Depends(parent_post)])
-def rewards_control(action: str = Form(...), days: str = Form("")):
+def rewards_control(request: Request, action: str = Form(...), days: str = Form(""), return_to: str = Form("")):
     with database() as c:
         if action in ("ground", "lock"):
             if days not in GROUNDED_DAYS:
@@ -3021,18 +3260,26 @@ def rewards_control(action: str = Form(...), days: str = Form("")):
             set_setting(c, "rewards_locked", "1")
             set_setting(c, "grounded_until", until)
             action = f"Grounded Mode on ({GROUNDED_DAYS[days].lower()})"
+            done = "Grounded Mode is on. " + (f"Rewards come back {rewards_back(until)}." if until
+                                               else "Rewards stay closed until you end it.")
         elif action in ("unground", "unlock"):
             set_setting(c, "rewards_locked", "0")
             set_setting(c, "grounded_until", "")
             action = "Grounded Mode off"
+            done = "Grounded Mode ended."
         elif action == "override":
+            if grounded(c):  # the button is greyed out then too: Grounded Mode wins over an unlock
+                raise HTTPException(409, "Grounded Mode keeps rewards closed, so unlocking waits until it ends.")
             set_setting(c, "override_day", today())
+            done = ("Unlocked for today, but night mode keeps rewards closed until the morning." if in_night(c)
+                    else "Rewards unlocked for today.")
         elif action == "clear_override":
             set_setting(c, "override_day", "")
+            done = "Today's unlock is cancelled."
         else:
             raise HTTPException(400, "Unknown action")
         log(c, action if action.startswith("Grounded") else f"Rewards control: {action}")
-    return back("today")
+    return back("today", return_to, request=request, flash=done)
 
 
 # --------------------------------------------------------------------------
@@ -3144,20 +3391,34 @@ def set_pause_key(game_id: int, pause_key: str = Form("")):
     return back("games")
 
 
-def add_bonus_minutes(c, minutes: int) -> None:
+BONUS_MAX = 600  # extra minutes a day, at most
+BONUS_FULL = f"His extra time today is already at the {BONUS_MAX}-minute maximum."
+
+
+def add_bonus_minutes(c, minutes: int) -> int:
+    """Adds extra reward time for today, up to BONUS_MAX; returns the minutes really added (0 at the maximum),
+    so the toast and the log say what happened."""
     current = int(get_setting(c, "bonus_minutes", "0") or 0) if get_setting(c, "bonus_day") == today() else 0
+    total = min(current + minutes, BONUS_MAX)
     set_setting(c, "bonus_day", today())
-    set_setting(c, "bonus_minutes", str(min(current + minutes, 600)))
+    set_setting(c, "bonus_minutes", str(total))
+    return max(total - current, 0)
 
 
 @app.post("/parent/time/add", dependencies=[Depends(parent_post)])
-def add_time(minutes: int = Form(15)):
+def add_time(request: Request, minutes: int = Form(15), return_to: str = Form("")):
     if not 1 <= minutes <= 120:
         raise HTTPException(400, "Add between 1 and 120 minutes")
     with database() as c:
-        add_bonus_minutes(c, minutes)
-        log(c, f"Parent added {minutes} minutes of reward time")
-    return back("today")
+        added = add_bonus_minutes(c, minutes)
+        if not added:
+            log(c, f"Parent tried to add {minutes} minutes of reward time, but today's extra time is at the maximum")
+            return back("today", return_to, request=request, flash=BONUS_FULL)
+        log(c, f"Parent added {added} minutes of reward time"
+               + ("" if added == minutes else f" (of {minutes}: today's extra time reached the maximum)"))
+        left = screen_time_summary(c)["remaining"]
+    return back("today", return_to, request=request,
+                flash=f"Added {added} minutes" + (": no daily limit today." if left is None else f": {left} left today."))
 
 
 # --------------------------------------------------------------------------
@@ -3319,24 +3580,33 @@ def request_time(request: Request):
 
 
 @app.post("/parent/time-request", dependencies=[Depends(parent_post)])
-def answer_time_request(answer: str = Form(...)):
+def answer_time_request(request: Request, answer: str = Form(...)):
     if answer not in ("yes", "no"):
         raise HTTPException(400)
     with database() as c:
         current = time_request(c)
         if current.get("status") != "pending":
             raise HTTPException(409, "There is no request waiting")
-        if answer == "yes":
-            add_bonus_minutes(c, MORE_TIME)
+        added = add_bonus_minutes(c, MORE_TIME) if answer == "yes" else 0
         set_setting(c, "time_request", json.dumps({**current, "status": "approved" if answer == "yes" else "denied"}))
-        log(c, f"Parent {'approved' if answer == 'yes' else 'said no to'} his request for {MORE_TIME} more minutes")
-    return back("today")
+        if answer == "no":
+            log(c, f"Parent said no to his request for {MORE_TIME} more minutes")
+            flash = "No sent. His screen tells him."
+        elif added:
+            log(c, f"Parent approved his request for {MORE_TIME} more minutes"
+                   + ("" if added == MORE_TIME else f" ({added} added: today's extra time reached the maximum)"))
+            flash = f"Yes sent: he has {added} more minutes."
+        else:
+            log(c, f"Parent approved his request for {MORE_TIME} more minutes, but today's extra time is at the maximum")
+            flash = "Yes sent. " + BONUS_FULL
+    return back("today", request=request, flash=flash)
 
 
 @app.post("/parent/alerts", dependencies=[Depends(parent_post)])
 def save_alerts(request: Request, enabled: str = Form(""), server: str = Form("https://ntfy.sh"),
                 kinds: list[str] = Form(default=[]), new_topic: str = Form(""), method: str = Form("ntfy"),
-                bird_from: str = Form(""), bird_key: str = Form(""), phones: str = Form("")):
+                bird_from: str = Form(""), bird_key: str = Form(""), phones: str = Form(""),
+                return_to: str = Form("")):
     server = server.strip().rstrip("/") or "https://ntfy.sh"
     if not valid_url(server):
         raise HTTPException(400, "The ntfy server must be a web address like https://ntfy.sh")
@@ -3368,11 +3638,12 @@ def save_alerts(request: Request, enabled: str = Form(""), server: str = Form("h
         set_setting(c, "alert_kinds", ",".join(k for k in kinds if k in ALERT_KINDS))
         set_setting(c, "dashboard_url", str(request.base_url))  # the address this phone or computer used
         log(c, f"Phone alerts {'on' if enabled else 'off'}")
-    return back("settings")
+    return back("alerts", return_to, request=request,
+                flash="Phone alerts saved." + ("" if enabled else " They're off for now."))
 
 
 @app.post("/parent/alerts/test", dependencies=[Depends(parent_post)])
-def test_alert(request: Request):
+def test_alert(request: Request, return_to: str = Form("")):
     with database() as c:
         settings = alert_settings(c)
     if not alerts_ready(settings):
@@ -3385,10 +3656,12 @@ def test_alert(request: Request):
         ok = send_phone_alert(settings["server"], settings["topic"], "Lesson Gate test",
                               "Phone alerts work. You'll get these when something needs you.",
                               (settings["dashboard"] + "parent#today") if settings["dashboard"] else "")
-    request.session["flash"] = ("Test alert sent. It should be on your phone now." if ok else
-                                "The test alert could not be sent" + (f": {detail}" if detail else
-                                                                      ". Check the Pi's internet connection."))
-    return back("settings")
+    if ok:
+        request.session["flash"] = "Test alert sent. It should be on your phone now."
+    else:
+        request.session["flash_error"] = ("The test alert could not be sent" + (f": {detail}" if detail else
+                                                                                ". Check the Pi's internet connection."))
+    return back("alerts", return_to)
 
 
 @app.post("/parent/games/{game_id}/toggle", dependencies=[Depends(parent_post)])
@@ -3420,11 +3693,11 @@ def toggle_service(service: str):
         now = not service_on(c, service)
         set_setting(c, "service_" + service, "1" if now else "0")
         log(c, f"Service {service} turned {'on' if now else 'off'}")
-    return back("services")
+    return back("games" if service == "games" else "websites")
 
 
 @app.post("/parent/websites", dependencies=[Depends(parent_post)])
-def add_website(name: str = Form(...), url: str = Form(...), scope: str = Form("domain")):
+def add_website(request: Request, name: str = Form(...), url: str = Form(...), scope: str = Form("domain")):
     if scope not in ("domain", "host"):
         raise HTTPException(400, "Unknown scope")
     name, url = clean(name, 30), clean(url, 500)
@@ -3440,11 +3713,12 @@ def add_website(name: str = Form(...), url: str = Form(...), scope: str = Form("
         order = c.execute("select coalesce(max(sort_order), 0) + 1 from websites").fetchone()[0]
         c.execute("insert into websites(name, url, sort_order, scope) values(?,?,?,?)", (name, url, order, scope))
         log(c, f"Website added: {name}")
-    return back("services")
+    return back("websites", request=request, flash=f"Website added: {name}.")
 
 
 @app.post("/parent/browser-lock", dependencies=[Depends(parent_post)])
-def browser_lock_settings(enforce: str = Form(""), google_signin: str = Form(""), extra_hosts: str = Form("")):
+def browser_lock_settings(request: Request, enforce: str = Form(""), google_signin: str = Form(""),
+                          extra_hosts: str = Form("")):
     hosts = []
     for item in extra_hosts.replace(",", " ").split():
         item = item.strip().lower()
@@ -3460,28 +3734,29 @@ def browser_lock_settings(enforce: str = Form(""), google_signin: str = Form("")
         set_setting(c, "allow_google_signin", "1" if google_signin else "0")
         set_setting(c, "extra_hosts", " ".join(hosts))
         log(c, "Browser lock settings saved")
-    return back("services")
+    return back("websites", request=request, flash="Browser lock saved.")
 
 
 @app.post("/parent/websites/{site_id}/toggle", dependencies=[Depends(parent_post)])
-def toggle_website(site_id: int):
+def toggle_website(request: Request, site_id: int):
     with database() as c:
         row = c.execute("select name, enabled from websites where id=?", (site_id,)).fetchone()
         if not row:
             raise HTTPException(404)
         c.execute("update websites set enabled=? where id=?", (0 if row["enabled"] else 1, site_id))
         log(c, f"Website {'disabled' if row['enabled'] else 'enabled'}: {row['name']}")
-    return back("services")
+    return back("websites", request=request,
+                flash=f"{row['name']} is {'off' if row['enabled'] else 'on'} on his screen.")
 
 
 @app.post("/parent/websites/{site_id}/delete", dependencies=[Depends(parent_post)])
-def delete_website(site_id: int):
+def delete_website(request: Request, site_id: int):
     with database() as c:
         row = c.execute("select name from websites where id=?", (site_id,)).fetchone()
         if row:
             c.execute("delete from websites where id=?", (site_id,))
             log(c, f"Website removed: {row['name']}")
-    return back("services")
+    return back("websites", request=request, flash=f"Website removed: {row['name']}." if row else "")
 
 
 # --------------------------------------------------------------------------
@@ -3581,11 +3856,11 @@ def cap_reached(c) -> bool:
 def require_claude(feature: str = "") -> None:
     """Route guard for every Claude feature: a key must be set and the monthly cap not reached."""
     if not anthropic_key():
-        raise HTTPException(400, "Add your Claude API key in Settings > Claude")
+        raise HTTPException(400, "Add your Claude API key under Claude key & spending")
     with database() as c:
         if cap_reached(c):
             raise HTTPException(403, f"This month's Claude cap (${claude_cap(c):.2f}) has been reached. "
-                                     "Raise it in Settings, or wait until next month.")
+                                     "Raise it under Claude key & spending, or wait until next month.")
 
 
 def estimate_cost(model: str, usage) -> float:
@@ -3728,7 +4003,7 @@ async def ai_homework(
         log(c, f"Claude drafted {saved} {subject} questions for review")
     claude_finished(request, f"Claude finished: {saved} new {subject} question{'' if saved == 1 else 's'} "
                              "ready for review below.")
-    return back("questions")
+    return back("review")
 
 
 # --------------------------------------------------------------------------
@@ -3799,7 +4074,7 @@ def school_week(request: Request, text: str = Form(...), count: int = Form(5)):
     if not made:
         raise HTTPException(502, "Claude's questions did not pass the checks. Try again.")
     claude_finished(request, "Claude finished this week's questions: " + ", ".join(made) + ". Review them below.")
-    return back("questions")
+    return back("review")
 
 
 # --------------------------------------------------------------------------
@@ -3862,7 +4137,7 @@ def image_response(name: str) -> Response:
 
 
 @app.post("/parent/questions/{question_id}/image", dependencies=[Depends(parent_post)])
-def upload_question_image(question_id: int, image: UploadFile = File(None)):
+def upload_question_image(question_id: int, image: UploadFile = File(None), return_to: str = Form("")):
     data = read_image_upload(image)
     if not data:
         raise HTTPException(400, "Choose a picture first")
@@ -3870,16 +4145,16 @@ def upload_question_image(question_id: int, image: UploadFile = File(None)):
         question_row(c, question_id)
         set_question_image(c, question_id, data)
         log(c, "Picture added to a question")
-    return back("questions")
+    return back("questions", return_to)  # a draft's picture tools are on Review
 
 
 @app.post("/parent/questions/{question_id}/image/remove", dependencies=[Depends(parent_post)])
-def remove_question_image(question_id: int):
+def remove_question_image(question_id: int, return_to: str = Form("")):
     with database() as c:
         question_row(c, question_id)
         set_question_image(c, question_id, b"")
         log(c, "Picture removed from a question")
-    return back("questions")
+    return back("questions", return_to)
 
 
 @app.get("/parent/questions/{question_id}/image")
@@ -3907,7 +4182,7 @@ def round_image(kind: str, practice: str = ""):
 
 
 @app.post("/parent/passages/{passage_id}/image", dependencies=[Depends(parent_post)])
-def upload_passage_image(passage_id: int, image: UploadFile = File(None)):
+def upload_passage_image(passage_id: int, image: UploadFile = File(None), return_to: str = Form("")):
     data = read_image_upload(image)
     if not data:
         raise HTTPException(400, "Choose a picture first")
@@ -3916,17 +4191,17 @@ def upload_passage_image(passage_id: int, image: UploadFile = File(None)):
             raise HTTPException(404)
         set_question_image(c, passage_id, data, "passages")
         log(c, "Picture added to a story")
-    return back("questions")
+    return back("questions", return_to)
 
 
 @app.post("/parent/passages/{passage_id}/image/remove", dependencies=[Depends(parent_post)])
-def remove_passage_image(passage_id: int):
+def remove_passage_image(passage_id: int, return_to: str = Form("")):
     with database() as c:
         if not c.execute("select 1 from passages where id=?", (passage_id,)).fetchone():
             raise HTTPException(404)
         set_question_image(c, passage_id, b"", "passages")
         log(c, "Picture removed from a story")
-    return back("questions")
+    return back("questions", return_to)
 
 
 @app.get("/parent/passages/{passage_id}/image")
@@ -3992,7 +4267,7 @@ def question_row(c, question_id: int):
 
 
 @app.post("/parent/questions/{question_id}/approve", dependencies=[Depends(parent_post)])
-def approve_question(question_id: int):
+def approve_question(question_id: int, return_to: str = Form("")):
     with database() as c:
         row = question_row(c, question_id)
         c.execute("update questions set status='approved' where id=?", (question_id,))
@@ -4000,7 +4275,7 @@ def approve_question(question_id: int):
             c.execute("update passages set status='approved' where id=? and status='draft'", (row["passage_id"],))
         reopen_mission(c, row["subject"])
         log(c, f"{row['subject']} question approved and published")
-    return back("questions")
+    return back("questions", return_to)  # a draft on Review, or Bring back in the question bank
 
 
 @app.post("/parent/questions/{question_id}/retire", dependencies=[Depends(parent_post)])
@@ -4013,13 +4288,13 @@ def retire_question(question_id: int):
 
 
 @app.post("/parent/questions/{question_id}/delete", dependencies=[Depends(parent_post)])
-def delete_question(question_id: int):
+def delete_question(question_id: int, return_to: str = Form("")):
     with database() as c:
         question_row(c, question_id)
         set_question_image(c, question_id, b"")
         c.execute("delete from questions where id=?", (question_id,))
         log(c, "Question deleted")
-    return back("questions")
+    return back("questions", return_to)
 
 
 @app.post("/parent/batches/{batch_id}/approve", dependencies=[Depends(parent_post)])
@@ -4036,7 +4311,7 @@ def approve_batch(batch_id: int):
         for subject in subjects:
             reopen_mission(c, subject)
         log(c, f"Question set approved and published ({', '.join(sorted(subjects)) or 'nothing to approve'})")
-    return back("questions")
+    return back("review")
 
 
 @app.post("/parent/batches/{batch_id}/discard", dependencies=[Depends(parent_post)])
@@ -4045,7 +4320,7 @@ def discard_batch(batch_id: int):
         c.execute("delete from questions where batch_id=? and status='draft'", (batch_id,))
         c.execute("delete from passages where batch_id=? and status='draft'", (batch_id,))
         log(c, "Draft question set discarded")
-    return back("questions")
+    return back("review")
 
 
 # --------------------------------------------------------------------------
@@ -4167,7 +4442,7 @@ def import_spelling_list(request: Request, words: str = Form(...), use_claude: s
             set_setting(c, f"batch_{batch_id}_retire_lists", "1")
         log(c, f"Claude drafted spelling practice for {len(entries)} words")
     claude_finished(request, f"Claude finished: spelling practice for {len(entries)} words is ready for review below.")
-    return back("questions")
+    return back("review")
 
 
 # --------------------------------------------------------------------------
@@ -4311,7 +4586,7 @@ def passage_story(request: Request, topic: str = Form(""), count: int = Form(5))
         raise HTTPException(502, f"Claude's questions did not pass the checks ({error}). Try again.")
     claude_finished(request, f"Claude finished: the story '{title}' and {saved} questions are ready for review below"
                              + (f" ({dropped} dropped by the checks)." if dropped else "."))
-    return back("questions")
+    return back("review")
 
 
 @app.post("/parent/passages/own-text", dependencies=[Depends(parent_post)])
@@ -4337,7 +4612,7 @@ def passage_from_own_text(request: Request, subject: str = Form(...), title: str
         raise HTTPException(502, f"Claude's questions did not pass the checks ({error}). Try again.")
     claude_finished(request, f"Claude finished: {saved} questions for your passage are ready for review below"
                              + (f" ({dropped} dropped by the checks)." if dropped else "."))
-    return back("questions")
+    return back("review")
 
 
 @app.post("/parent/passages/{passage_id}/{action}", dependencies=[Depends(parent_post)])
@@ -4562,7 +4837,7 @@ def passage_from_sources(request: Request, subject: str = Form(...), mode: str =
     except ValueError as error:
         raise HTTPException(502, str(error))
     claude_finished(request, "Claude finished. " + summary + " It's ready for review below.")
-    return back("questions")
+    return back("review")
 
 
 @app.post("/parent/passages/domains", dependencies=[Depends(parent_post)])
@@ -4598,7 +4873,7 @@ MANAGER_SYSTEM = """You manage the {subject} questions in Lesson Gate, a learnin
 (about 8 years old). You are talking with the student's parent.
 
 You can look at the question bank and the student's answer history with your tools, create new questions as a \
-DRAFT set (the parent reviews and approves drafts on the Questions page before the student ever sees them), and \
+DRAFT set (the parent reviews and approves drafts on the Review page before the student ever sees them), and \
 suggest questions to retire (the parent clicks Apply to accept a suggestion). You cannot publish questions or \
 change what the student sees yourself, so never say that you did.
 
@@ -4740,7 +5015,7 @@ def run_manager_tool(subject: str, name: str, args: dict, activity: list, origin
                 log(c, f"Claude manager drafted {saved} {subject} questions")
         activity.append(f"Drafted {saved} questions for your review")
         return json.dumps({"drafted": saved, "rejected": problems,
-                           "note": "Saved as a draft set; the parent reviews it on the Questions page."})
+                           "note": "Saved as a draft set; the parent reviews it on the Review page."})
     if name == "suggest_retire":
         reason = clean(str(args.get("reason", "")), 300)
         with database() as c:
@@ -4805,7 +5080,7 @@ def run_manager(subject: str, text: str) -> dict:
                                      tools=tools, messages=messages,
                                      cache_control={"type": "ephemeral"})
         except ClaudeCapReached:
-            reply = "This month's Claude cap has been reached, so I stopped. You can raise it in Settings."
+            reply = "This month's Claude cap has been reached, so I stopped. You can raise it under Claude key & spending."
             break
         content = [block_dict(b) for b in response.content]
         reply = "\n\n".join(b.get("text", "") for b in content if b.get("type") == "text").strip()
@@ -4867,7 +5142,8 @@ async def manager_message(subject: str, request: Request):
             result["drafts"] = c.execute("select count(*) from questions where subject=? and status='draft'",
                                          (subject,)).fetchone()[0]
             result["suggestions"] = c.execute("select count(*) from manager_suggestions where subject=? and "
-                                              "status='pending'", (subject,)).fetchone()[0]
+                                              "status='pending' and coalesce(origin, '') != ?",
+                                              (subject, HOME)).fetchone()[0]
     return result
 
 
@@ -4901,7 +5177,7 @@ def suggestion_action(suggestion_id: int, action: str):
             log(c, f"Applied Claude's suggestion: {describe_change(c, change)}")
         c.execute("update manager_suggestions set status=? where id=?",
                   ("applied" if action == "apply" else "dismissed", suggestion_id))
-    return back("today" if row["origin"] == HOME else "questions")
+    return back("today" if row["origin"] == HOME else "review")
 
 
 # --------------------------------------------------------------------------
@@ -4917,7 +5193,7 @@ years old). His daily missions (short rounds of questions in math, typing, spell
 measurement and times tables) unlock his reward time. You are talking with the student's parent.
 
 With your tools you can look at every subject, his results and the mission schedule; draft new questions for any \
-subject (saved as a DRAFT set the parent approves on that subject's Questions page); suggest retiring questions; \
+subject (saved as a DRAFT set the parent approves on the Review page); suggest retiring questions; \
 and PROPOSE changes to a mission (on/off, required, days, questions per round, right answers needed), the daily \
 reward minutes, and the night-time schedule. A proposal is only a card the parent applies or dismisses: you \
 cannot change anything yourself, so never say that you did; say you've put it up for them to approve.
@@ -5359,7 +5635,7 @@ def import_newsletter(url: str) -> int:
             found = call_claude_newsletter(page["text"], [])
         found = clean_newsletter(found)
     except ClaudeCapReached:
-        raise ValueError("This month's Claude cap has been reached. You can raise it in Settings > Claude.")
+        raise ValueError("This month's Claude cap has been reached. You can raise it under Claude key & spending.")
     except ValueError as error:
         raise ValueError(str(error) if "too long" in str(error) or "declined" in str(error)
                          else "Claude's answer came back incomplete. Try again.") from error
@@ -5415,8 +5691,10 @@ def draft_topic_questions(topics: list, count: int) -> None:
 
 
 def already_saved(c, kind: str, day: str, end_day: str, title: str) -> bool:
+    # a date the parent removed (kept only until it comes off Family Hub) doesn't count: a newsletter may bring it back
     return bool(c.execute("select 1 from school_items where kind=? and coalesce(day,'')=? and coalesce(end_day,'')=? "
-                          "and lower(title)=lower(?)", (kind, day or "", end_day or "", title)).fetchone())
+                          "and lower(title)=lower(?) and coalesce(hub_state, '') != 'delete-pending'",
+                          (kind, day or "", end_day or "", title)).fetchone())
 
 
 def next_school_days(start: date, count: int) -> list:
@@ -5446,11 +5724,14 @@ async def save_newsletter(request: Request, newsletter_id: int):
                 added["repeats"] += 1  # the same date from an earlier newsletter
                 continue
             child_text = clean(str(form.get(f"event{i}_text", e["child_text"])), 160) or e["title"]
-            c.execute("insert into school_items(newsletter_id, kind, day, end_day, time_text, title, details, for_child, "
-                      "for_parent, child_text, emoji, remind, created_at) values(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                      (newsletter_id, e["kind"], e["date"], e.get("end_date", ""), e.get("time", ""), e["title"],
-                       e.get("details", ""), int(use == "both"), 1, child_text if use == "both" else "",
-                       e.get("emoji", ""), int(bool(form.get(f"event{i}_remind"))), now))
+            cur = c.execute("insert into school_items(newsletter_id, kind, day, end_day, time_text, title, details, "
+                            "for_child, for_parent, child_text, emoji, remind, created_at) "
+                            "values(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (newsletter_id, e["kind"], e["date"], e.get("end_date", ""), e.get("time", ""),
+                             e["title"], e.get("details", ""), int(use == "both"), 1,
+                             child_text if use == "both" else "", e.get("emoji", ""),
+                             int(bool(form.get(f"event{i}_remind"))), now))
+            hub_queue_item(c, cur.lastrowid)  # Family Hub keeps the school dates: it goes there at the next sync
             added["his" if use == "both" else "mine"] += 1
         for i, todo in enumerate(found.get("todos") or []):
             if form.get(f"todo{i}"):
@@ -5495,20 +5776,21 @@ async def save_newsletter(request: Request, newsletter_id: int):
              f"{added['mine'] + added['his']} on yours", f"{added['todos']} to-do{'s' if added['todos'] != 1 else ''}"]
     if added["repeats"]:
         parts.append(f"{added['repeats']} already saved from an earlier newsletter (skipped)")
-    if topics and not claude_ok:
-        parts.append("practice questions weren't drafted: add your Claude key or raise this month's cap in Settings > Claude")
+    if topics and not claude_ok:  # a problem: its own red message, which stays until it's closed
+        request.session["flash_error"] = ("Practice questions weren't drafted: add your Claude key or raise this "
+                                          "month's cap under Claude key & spending.")
     elif topics:
         parts.append("Claude is drafting questions for " + ", ".join(x["subject"] for x in topics)
-                     + " (they appear on those Questions pages in a minute or two)")
+                     + " (they appear in Review in a minute or two)")
     request.session["flash"] = "Saved: " + "; ".join(parts) + "."
     return back("school")
 
 
 @app.post("/parent/school/newsletter/{newsletter_id}/dismiss", dependencies=[Depends(parent_post)])
-def dismiss_newsletter(newsletter_id: int):
+def dismiss_newsletter(request: Request, newsletter_id: int):
     with database() as c:
         c.execute("update newsletters set status='dismissed' where id=? and status='review'", (newsletter_id,))
-    return back("school")
+    return back("school", request=request, flash="Newsletter dismissed. Nothing from it was saved.")
 
 
 @app.post("/parent/school/items", dependencies=[Depends(parent_post)])
@@ -5524,21 +5806,25 @@ def add_school_item(day: str = Form(...), title: str = Form(...), kind: str = Fo
     if not title:
         raise HTTPException(400, "Write what it is")
     with database() as c:
-        c.execute("insert into school_items(kind, day, title, for_child, for_parent, child_text, emoji, remind, "
-                  "created_at) values(?,?,?,?,1,?,?,?,?)",
-                  ("todo" if kind == "todo" else "event", when, title, int(bool(for_child) and kind != "todo"),
-                   clean(child_text, 160) if for_child else "", clean(emoji, 8), int(bool(remind) and bool(when)),
-                   datetime.now().isoformat(timespec="seconds")))
+        cur = c.execute("insert into school_items(kind, day, title, for_child, for_parent, child_text, emoji, remind, "
+                        "created_at) values(?,?,?,?,1,?,?,?,?)",
+                        ("todo" if kind == "todo" else "event", when, title, int(bool(for_child) and kind != "todo"),
+                         clean(child_text, 160) if for_child else "", clean(emoji, 8),
+                         int(bool(remind) and bool(when)), datetime.now().isoformat(timespec="seconds")))
+        hub_queue_item(c, cur.lastrowid)  # a date (not a to-do) goes to Family Hub when it keeps the school dates
     return back("school")
 
 
 @app.post("/parent/school/items/{item_id}/{action}", dependencies=[Depends(parent_post)])
-def school_item_action(item_id: int, action: str):
+def school_item_action(request: Request, item_id: int, action: str):
     if action not in ("done", "undo", "delete"):
         raise HTTPException(404)
     with database() as c:
         if action == "delete":
-            c.execute("delete from school_items where id=?", (item_id,))
+            row = c.execute("select * from school_items where id=?", (item_id,)).fetchone()
+            problem = hub_remove_item(c, row) if row else ""
+            if problem:
+                request.session["flash_error"] = problem
         else:
             c.execute("update school_items set done_at=? where id=?",
                       (datetime.now().isoformat(timespec="seconds") if action == "done" else None, item_id))
@@ -5559,36 +5845,72 @@ def item_view(row, now: date) -> dict:
 
 
 def school_view(c) -> dict:
-    """The parent's School tab: newsletters to review, what's coming up, to-dos and this week in class."""
+    """The parent's School tab: newsletters to review, what's coming up, to-dos and this week in class. With Family
+    Hub keeping the school dates, "Coming up" is the hub's calendar for him and the family, plus our own dates."""
     now = date.fromisoformat(today())
+    mode = hub_calendar_mode(c)
+    adults = hub_adults(c) if mode["school"] else []
     reviews = []
     for r in c.execute("select * from newsletters where status='review' order by id"):
         found = json.loads(r["extracted"] or "{}")
         for e in found.get("events") or []:
             e["saved"] = already_saved(c, e["kind"], e["date"], e.get("end_date", ""), e["title"])
+            # on the hub already (from the hub's own newsletter reading, or ours sent earlier): say so, saved or not
+            e["on_hub"] = bool(mode["school"]) and \
+                bool(hub_already_has(c, e["title"], e["date"], [mode["person"], *adults]))
             e["date_label"] = item_view({"day": e["date"], "end_day": e.get("end_date", ""), "kind": e["kind"],
                                          "done_at": None}, now).get("date_label", e["date"])
         for todo in found.get("todos") or []:
             todo["saved"] = already_saved(c, "todo", todo.get("due_date", ""), "", todo["title"])
         reviews.append({**dict(r), "found": found})
-    upcoming = [item_view(r, now) for r in c.execute(
-        "select * from school_items where kind != 'todo' and (day >= ? or end_day >= ?) order by day, id limit 60",
-        (now.isoformat(), now.isoformat()))]
+    if mode["school"]:
+        upcoming = [item_view(e, now) for e in
+                    school_dates(c, now, now + timedelta(days=366), child=False, each_repeat=False)[:60]]
+    else:
+        upcoming = [item_view(r, now) for r in c.execute(
+            "select * from school_items where kind != 'todo' and (day >= ? or end_day >= ?) "
+            "and coalesce(hub_state, '') != 'delete-pending' order by day, id limit 60",  # removed, still to come off
+            (now.isoformat(), now.isoformat()))]
     todos = [item_view(r, now) for r in c.execute(
         "select * from school_items where kind='todo' and (done_at is null or done_at >= ?) "
         "order by done_at is not null, day = '', day, id", ((now - timedelta(days=3)).isoformat(),))]
     latest = c.execute("select * from newsletters where status='saved' order by id desc limit 1").fetchone()
-    return {"reviews": reviews, "upcoming": upcoming, "todos": todos, "subjects": KINDS,
-            "reminders_on": reminders_ready(c),
+    last_read = c.execute("select max(created_at) from newsletters").fetchone()[0]
+    # the week the newest newsletter read is for (not a dismissed one), for the School page's top bar
+    week = c.execute("select week_of from newsletters where status != 'dismissed' and coalesce(week_of, '') != '' "
+                     "order by created_at desc, id desc limit 1").fetchone()
+    try:
+        last_read = f"{datetime.fromisoformat(last_read):%a %b} {datetime.fromisoformat(last_read).day}"
+    except (TypeError, ValueError):
+        last_read = ""
+    # Today's "Coming up at school": dates and open to-dos in one list by day (a range under way counts as today)
+    soon = sorted([{**e, "is_todo": False} for e in upcoming] +
+                  [{**t, "is_todo": True} for t in todos if t["day"] and not t["done_at"]],
+                  key=lambda item: (max(item["day"], now.isoformat()) if not item["is_todo"] else item["day"],
+                                    item["is_todo"]))[:5]
+    return {"reviews": reviews, "upcoming": upcoming, "todos": todos, "subjects": KINDS, "soon": soon,
+            "upcoming_count": len(upcoming),  # the chip counts the list as shown: his, the family's and ours
+            "reminders_on": reminders_ready(c), "last_read": last_read,
+            "week_of": nice_date(week["week_of"]) if week else "",
+            "his_preview": child_coming_up(c),  # the School page's "His calendar": what his screen shows
+            "hub_on": mode["school"],  # Family Hub keeps the school dates
+            # "only you" dates go to the hub's adults; with none listed there, to the whole family
+            "hub_no_adults": mode["school"] and hub_people_loaded(c) and not adults,
             "latest": {**dict(latest), "found": json.loads(latest["extracted"] or "{}")} if latest else None}
 
 
 def child_coming_up(c, days: int = 14, limit: int = 5) -> list:
     """The dates on his calendar in the next two weeks, for the 'Coming up' card on his screen."""
     now = date.fromisoformat(today())
-    rows = c.execute("""select * from school_items where for_child=1 and kind != 'todo'
+    mode = hub_calendar_mode(c)
+    if mode["school"] or mode["events"]:  # from Family Hub's calendar (title, time and place only)
+        # a weekly event once, at its next day, so one practice can't fill the card
+        rows = school_dates(c, now, now + timedelta(days=days), child=True, each_repeat=False)[:limit]
+    else:
+        rows = c.execute("""select * from school_items where for_child=1 and kind != 'todo'
+                        and coalesce(hub_state, '') != 'delete-pending'
                         and (day >= ? or end_day >= ?) and day <= ? order by day, id limit ?""",
-                     (now.isoformat(), now.isoformat(), (now + timedelta(days=days)).isoformat(), limit))
+                         (now.isoformat(), now.isoformat(), (now + timedelta(days=days)).isoformat(), limit))
     out = []
     for r in rows:
         item = item_view(r, now)
@@ -5612,14 +5934,23 @@ def child_calendar(c, month: str = "") -> dict:
     last = following - timedelta(days=1)
     grid_end = last + timedelta(days=6 - last.weekday())
     items = {}
-    for r in c.execute("""select * from school_items where for_child=1 and kind != 'todo'
-                          and day <= ? and (day >= ? or end_day >= ?) order by day, id""",
-                       (grid_end.isoformat(), grid_start.isoformat(), grid_start.isoformat())):
+    mode = hub_calendar_mode(c)
+    if mode["school"] or mode["events"]:  # from Family Hub's calendar (title, time and place only)
+        rows = school_dates(c, grid_start, grid_end, child=True)
+    else:
+        rows = c.execute("""select * from school_items where for_child=1 and kind != 'todo'
+                            and coalesce(hub_state, '') != 'delete-pending'
+                            and day <= ? and (day >= ? or end_day >= ?) order by day, id""",
+                         (grid_end.isoformat(), grid_start.isoformat(), grid_start.isoformat()))
+    for r in rows:
         start = date.fromisoformat(r["day"])
         end = date.fromisoformat(r["end_day"]) if r["end_day"] else start
         day = max(start, grid_start)
         while day <= min(end, grid_end):
-            items.setdefault(day.isoformat(), []).append({"emoji": r["emoji"], "text": r["child_text"] or r["title"]})
+            item = {"emoji": r["emoji"], "text": r["child_text"] or r["title"]}
+            if isinstance(r, dict) and r.get("at"):
+                item["at"] = r["at"]
+            items.setdefault(day.isoformat(), []).append(item)
             day += timedelta(days=1)
     weeks, day = [], first - timedelta(days=first.weekday())
     while day < following or day.weekday() != 0:
@@ -5636,8 +5967,13 @@ def child_calendar(c, month: str = "") -> dict:
 def todays_school(c) -> list:
     """His calendar's items for today (shown on his morning checklist)."""
     now = today()
+    mode = hub_calendar_mode(c)
+    if mode["school"] or mode["events"]:  # from Family Hub's calendar (title, time and place only)
+        return [{"emoji": e["emoji"], "child_text": e["child_text"], "title": e["title"], "at": e["at"]}
+                for e in school_dates(c, date.fromisoformat(now), date.fromisoformat(now), child=True)]
     return [dict(r) for r in c.execute(
         "select emoji, child_text, title from school_items where for_child=1 and kind != 'todo' "
+        "and coalesce(hub_state, '') != 'delete-pending' "
         "and (day = ? or (day <= ? and end_day >= ?)) order by id", (now, now, now))]
 
 
@@ -5661,7 +5997,7 @@ def school_reminders(c, moment: datetime = None) -> int:
     if not reminders_ready(c):
         return 0  # left unmarked, so turning reminders on still covers them
     rows = c.execute("select * from school_items where remind=1 and reminded_at is null and done_at is null "
-                     "and day=?", (day,)).fetchall()
+                     "and day=? and coalesce(hub_state, '') != 'delete-pending'", (day,)).fetchall()  # removed
     if not rows:
         return 0
     lines = [("To do: " if r["kind"] == "todo" else "") + r["title"] + (f" ({r['time_text']})" if r["time_text"] else "")
@@ -5685,6 +6021,775 @@ def school_reminder_loop() -> None:
 @app.on_event("startup")
 def start_school_reminders() -> None:
     threading.Thread(target=school_reminder_loop, daemon=True, name="school-reminders").start()
+
+
+# --------------------------------------------------------------------------
+# Family Hub (hub_link.py): the family's central scheduler. Off unless HUB_URL and HUB_KEY are in .env; then Lesson
+# Gate reports his day to the hub (the wall shows it), follows its no-screen days and keeps a copy of its events.
+# Without them, or with a switch off here, Lesson Gate works exactly as it does on its own. The key is only ever
+# sent to the hub in a header: never shown, logged or put in a link.
+# --------------------------------------------------------------------------
+HUB_EVERY = 300       # seconds between syncs
+HUB_MAX_PAGES = 20    # pages of the changes feed in one sync (500 events each); the rest come next time
+HUB_REF = "lg-school-"  # our school dates on the hub: lg-school-<school_items id>
+HUB_TURNED_DOWN = (400, 404, 409, 413, 422)  # the hub answered "no" to a date: it waits, with why, for Retry
+HUB_WAIT_PEOPLE = "waiting for Family Hub's people list"  # an "only you" date, until the hub says who the adults are
+HUB_BUSY = "A sync is already running; try again in a minute."
+HUB_KICK_DELAY = 5    # after a change, wait this long, so a burst of changes makes one sync
+HUB_SWITCHES = {      # setting: (label, what it does); all start on
+    "hub_report": ("Show his Family Hub status on the wall",
+                   "Every few minutes, and soon after a change, the hub gets his missions done, reward time left, "
+                   "stars and streak."),
+    "hub_screen_rules": ("Follow no-screen days",
+                         "On a day the hub marks “No screen-time rewards”, his rewards stay closed. Missions "
+                         "and practice still work, and Unlock for today on Today still opens them."),
+    "hub_school": ("Family Hub keeps the school dates",
+                   "School dates you save here go to the hub, and his calendars show the hub's dates."),
+    "hub_show_events": ("Show his hub events on his screen",
+                        "His Coming up card and calendar show his events and the family's from the hub (never their "
+                        "notes)."),
+}
+_hub_kick = threading.Event()
+_hub_lock = threading.Lock()
+
+
+def hub_config(c) -> dict:
+    """Family Hub settings: the address and key from .env, and who he is there (chosen on the Family Hub page,
+    else HUB_PERSON). 'configured' needs a usable address and a key; 'problem' says what is wrong in .env."""
+    raw, key = os.getenv("HUB_URL", "").strip(), os.getenv("HUB_KEY", "").strip()
+    url = problem = ""
+    if raw:
+        try:
+            url = hub_link.base_url(raw)
+        except hub_link.HubError as exc:
+            problem = str(exc)
+    env_person = os.getenv("HUB_PERSON", "").strip().lower()
+    if env_person and not hub_link.valid_person(env_person):
+        problem = problem or "HUB_PERSON should be his name on the hub as it appears in links, like tyler."
+        env_person = ""
+    chosen = get_setting(c, "hub_person", "")
+    person = chosen if hub_link.valid_person(chosen) else env_person
+    return {"url": url, "key": key, "person": person, "env_person": env_person, "problem": problem,
+            "url_set": bool(raw), "key_set": bool(key), "configured": bool(url and key)}
+
+
+def hub_switch(c, name: str) -> bool:
+    """A Family Hub switch is on, and the hub is set up (with it not set up, nothing changes)."""
+    return get_setting(c, name, "1") == "1" and hub_config(c)["configured"]
+
+
+def hub_no_screens(c) -> str:
+    """Today's no-screen rule from Family Hub, as the reasons to show ("Soccer tournament"), or "" for none.
+    Only the hub's last answer about today, for him, counts: one from yesterday, or no answer (the hub is down),
+    never closes his rewards."""
+    if not hub_switch(c, "hub_screen_rules"):
+        return ""
+    rule, cfg = hub_cached_rule(c), hub_config(c)
+    if not rule or (rule["date"], rule["person"], rule.get("hub")) != (today(), cfg["person"], cfg["url"]) \
+            or not rule["no_rewards"]:
+        return ""
+    return ", ".join(rule["reasons"]) or "a family event"
+
+
+def hub_cached_rule(c):
+    try:
+        rule = json.loads(get_setting(c, "hub_rules", "") or "null")
+    except ValueError:
+        return None
+    if not isinstance(rule, dict) or not all(k in rule for k in ("date", "person", "no_rewards", "reasons")):
+        return None
+    return rule
+
+
+def hub_people_loaded(c) -> bool:
+    """This hub's list of people has come in at least once (it may be empty). Until then, nobody knows who its
+    adults are."""
+    return get_setting(c, "hub_people_hub", "") == hub_config(c)["url"] != ""
+
+
+def hub_people(c) -> list:
+    """The hub's people, as the last sync saw them ([{slug, name, role}]); [] before this hub's list came in."""
+    if not hub_people_loaded(c):
+        return []
+    try:
+        people = json.loads(get_setting(c, "hub_people", "") or "[]")
+    except ValueError:
+        return []
+    return [p for p in people if isinstance(p, dict) and hub_link.valid_person(p.get("slug"))] \
+        if isinstance(people, list) else []
+
+
+def hub_reset(c) -> None:
+    """He is someone else on the hub now, or it's another hub: forget what the old one said."""
+    for key in ("hub_rules", "hub_cursor", "hub_skipped"):
+        c.execute("delete from settings where key=?", (key,))
+    c.execute("delete from hub_events")
+
+
+def hub_call(c, cfg: dict, method: str, path: str, **kwargs):
+    c.commit()  # never hold the database while waiting for the network (his screen writes to it)
+    return hub_link.call(cfg["url"], cfg["key"], method, path, **kwargs)
+
+
+def hub_need_person(cfg: dict) -> str:
+    if not cfg["person"]:
+        raise hub_link.HubError("Choose who he is on Family Hub (on the Family Hub page).")
+    return cfg["person"]
+
+
+def hub_status_body(c, now: datetime) -> dict:
+    """What the wall shows for him: scalars only (the hub keeps up to 20 of them)."""
+    state = gate(c)
+    remaining = remaining_seconds(c)
+    progress = progress_summary(c)
+    return {
+        "missions_done": sum(1 for m in state["missions"] if m["status"] == "complete"),
+        "missions_total": len(state["missions"]), "complete": state["complete"],
+        # rewards open now: unlocked, and time left to use (all used up, they're closed like any other way)
+        "grounded": state["locked"], "unlocked": state["unlocked"] and (remaining is None or remaining > 0),
+        "night": state["night"],
+        "reward_minutes_left": None if remaining is None else int((remaining + 59) // 60),
+        "stars": progress["available"], "streak": progress["streak"], "updated": now.strftime("%H:%M"),
+    }
+
+
+def hub_step_people(c, cfg: dict, now: datetime) -> str:
+    set_setting(c, "hub_people", json.dumps(hub_link.clean_people(hub_call(c, cfg, "GET", "/api/people"))))
+    set_setting(c, "hub_people_hub", cfg["url"])  # which hub the list is from (another hub's people aren't these)
+    return "people"
+
+
+def hub_step_rules(c, cfg: dict, now: datetime) -> str:
+    if get_setting(c, "hub_screen_rules", "1") != "1":
+        return ""
+    person, day = hub_need_person(cfg), today()
+    rule = hub_link.clean_screen_rules(
+        hub_call(c, cfg, "GET", "/api/screen-rules", query={"person": person, "date": day}), day)
+    set_setting(c, "hub_rules", json.dumps({**rule, "person": person, "hub": cfg["url"]}))
+    return "rules"
+
+
+def hub_status_cleared(now: datetime) -> dict:
+    """What the wall shows for someone he no longer is: nothing (no missions, no badge)."""
+    return {"missions_done": 0, "missions_total": 0, "complete": False, "grounded": False, "unlocked": False,
+            "night": False, "reward_minutes_left": None, "stars": 0, "streak": 0, "updated": now.strftime("%H:%M")}
+
+
+def hub_step_old_status(c, cfg: dict, now: datetime) -> str:
+    """He was someone else on this hub before (hub_status_clear: "<hub> <slug>"): blank that person's status, so
+    their wall column doesn't keep his missions for the rest of the day. The hub has no delete, so this is it."""
+    old = get_setting(c, "hub_status_clear", "")
+    url, _, slug = old.partition(" ")
+    if not old:
+        return ""
+    if url == cfg["url"] and slug != cfg["person"] and hub_link.valid_person(slug):
+        try:
+            hub_call(c, cfg, "POST", "/api/status/" + slug, body=hub_status_cleared(now))
+        except hub_link.HubError as exc:
+            if exc.status < 400 or exc.status >= 500 or exc.status in (401, 403):
+                raise  # try again next time; a 4xx for that person means there's nothing to blank
+    c.execute("delete from settings where key='hub_status_clear'")
+    return ""  # housekeeping: not one of the steps the parent sees
+
+
+def hub_step_status(c, cfg: dict, now: datetime) -> str:
+    if get_setting(c, "hub_report", "1") != "1":
+        return ""
+    person = hub_need_person(cfg)
+    hub_call(c, cfg, "POST", "/api/status/" + person, body=hub_status_body(c, now))
+    return "status"
+
+
+def hub_step_events(c, cfg: dict, now: datetime) -> str:
+    """Bring the copy of the hub's calendar (hub_events) up to date from its changes feed, a page at a time from the
+    saved cursor. Deleted and unconfirmed events are kept, but never shown. Skipped while nothing here shows them."""
+    if get_setting(c, "hub_school", "1") != "1" and get_setting(c, "hub_show_events", "1") != "1":
+        return ""
+    cursor = get_setting(c, "hub_cursor", "")
+    skipped = 0
+    for _page in range(HUB_MAX_PAGES):
+        cursor, more, events, bad = hub_link.clean_changes_counted(
+            hub_call(c, cfg, "GET", "/api/changes", query={"since": cursor} if cursor else None), cursor)
+        skipped += bad
+        for event in events:
+            try:
+                hub_cache_event(c, event)
+            except (OverflowError, ValueError, TypeError, sqlite3.Error):  # never let one event hold the cursor
+                skipped += 1
+                continue
+            hub_removed_there(c, event)
+        if skipped:  # said on the Family Hub page, so a parent knows something from the hub isn't showing. Saved with
+            # each page's cursor: once the cursor is past them, a later page failing mustn't lose the count
+            set_setting(c, "hub_skipped", str(int(get_setting(c, "hub_skipped", "0") or 0) + skipped))
+            skipped = 0
+        set_setting(c, "hub_cursor", cursor)
+        if not more:
+            break
+    return "events"
+
+
+def hub_removed_there(c, e: dict) -> None:
+    """One of our school dates was removed on Family Hub: the hub decides, so it goes here too. Otherwise sending
+    the dates again (another person, the switch back on) would put back a date the parent took off the hub."""
+    source = get_setting(c, "hub_source", "")
+    if not e["deleted_at"] or not source or e["source"] != source or not e["source_ref"].startswith(HUB_REF):
+        return
+    # only a date that is on the hub as that event: a 'pending' one may be a new date that got a removed date's
+    # number again, about to be sent (which puts the event back)
+    row = c.execute("select * from school_items where hub_ref=? and kind != 'todo' "
+                    "and hub_state in ('synced', 'delete-pending')", (e["source_ref"],)).fetchone()
+    if row:
+        c.execute("delete from school_items where id=?", (row["id"],))
+        if row["hub_state"] != "delete-pending":  # removed here first: the parent knows already
+            log(c, f"Family Hub: {row['title']} was removed there, so it's gone here too")
+
+
+def hub_step_school(c, cfg: dict, now: datetime) -> str:
+    """School dates waiting to reach the hub go now (PUT by their ref), and removed ones come off it. A date the hub
+    turns down waits on the Family Hub page with the reason (Retry sends it again); not reaching the hub stops here,
+    and everything waiting is tried again next time."""
+    school_on = get_setting(c, "hub_school", "1") == "1"
+    if school_on:
+        hub_queue_existing(c, cfg)
+    rows = c.execute("select * from school_items where hub_state in ('pending', 'delete-pending') "
+                     "and kind != 'todo' order by id").fetchall()
+    rows = [r for r in rows if r["hub_state"] == "delete-pending" or school_on]
+    if not rows:
+        return ""
+    first_problem = None
+    for row in rows:
+        try:
+            if row["hub_state"] == "delete-pending":
+                hub_call(c, cfg, "DELETE", hub_ref_path(row))
+                hub_forget(c, row)
+            else:
+                hub_push(c, cfg, row)
+        except hub_link.HubError as exc:
+            if exc.unreachable:
+                raise  # no hub to talk to: everything waiting is tried again next time
+            # this one stays waiting, with why (tried again next time); the others still go
+            c.execute("update school_items set hub_error=? where id=? and hub_state in ('pending', 'delete-pending')",
+                      (str(exc), row["id"]))
+            first_problem = first_problem or exc
+    if first_problem:
+        raise first_problem
+    return "school"
+
+
+# One sync, in this order: the people (for the dropdown and the adults), today's screen rule, the hub's calendar,
+# then school dates waiting to go (after the calendar, so a date the hub already has is seen and skipped), and last
+# his status (which says whether his rewards are open, so it goes after the rule). Each step is on its own: one
+# failing doesn't stop the others.
+HUB_STEPS = [("people", hub_step_people), ("rules", hub_step_rules), ("events", hub_step_events),
+             ("school", hub_step_school), ("status", hub_step_status), ("old status", hub_step_old_status)]
+
+
+# --------------------------------------------------------------------------
+# Family Hub keeps the school dates (hub_school). Each dated school item goes to the hub as its own ref,
+# lg-school-<id>, so sending it again updates it rather than adding a second one. The local row stays as Lesson
+# Gate's record of what it sent (and keeps "remind me" working). To-dos stay here: the hub has no to-dos.
+# --------------------------------------------------------------------------
+def hub_cache_event(c, e: dict) -> None:
+    c.execute("insert or replace into hub_events(id, uid, title, location, notes, start, end, all_day, repeat_days, "
+              "repeat_until, status, source, source_ref, people, no_screens, updated_at, deleted_at) "
+              "values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+              (e["id"], e["uid"], e["title"], e["location"], e["notes"], e["start"], e["end"], int(e["all_day"]),
+               e["repeat_days"], e["repeat_until"], e["status"], e["source"], e["source_ref"],
+               json.dumps(e["people"]), int(e["no_screens"]), e["updated_at"], e["deleted_at"]))
+
+
+def hub_cached_events(c) -> list:
+    """The hub's confirmed, not deleted events, from the copy the last sync kept."""
+    out = []
+    for r in c.execute("select * from hub_events where deleted_at is null and status='confirmed' order by start, id"):
+        e = dict(r)
+        try:
+            people = json.loads(e["people"] or "[]")
+        except ValueError:
+            people = []
+        e["people"] = [p for p in people if hub_link.valid_person(p)] if isinstance(people, list) else []
+        e["source_ref"], e["source"] = e["source_ref"] or "", e["source"] or ""
+        out.append(e)
+    return out
+
+
+def hub_ref_path(row) -> str:
+    return "/api/events/ref/" + urllib.parse.quote(row["hub_ref"] or f"{HUB_REF}{row['id']}", safe="")
+
+
+def hub_adults(c) -> list:
+    return [p["slug"] for p in hub_people(c) if p.get("role") == "adult"]
+
+
+def hub_targets(c, cfg: dict, row) -> list:
+    """Who a school date is for on the hub: him ("his calendar"), or the adults ("only you"; with none listed on
+    the hub, the whole family, which is [])."""
+    return [hub_need_person(cfg)] if row["for_child"] else hub_adults(c)
+
+
+def hub_already_has(c, title: str, day: str, people: list, skip_ref: str = ""):
+    """The hub's event that is the same as this date (same day, same title as the hub compares them) for one of
+    these people or the whole family, or None. Stops a second Pajama Day when the hub read the newsletter too."""
+    try:
+        when = date.fromisoformat(day)
+    except (TypeError, ValueError):
+        return None
+    key = hub_link.same_event(title, day)
+    for e in hub_cached_events(c):
+        if skip_ref and e["source_ref"] == skip_ref or (e["people"] and not set(e["people"]) & set(people)):
+            continue
+        if any(hub_link.same_event(e["title"], start) == key for start, _end in hub_link.expand(e, when, when)):
+            return e
+    return None
+
+
+def hub_push(c, cfg: dict, row) -> None:
+    row = c.execute("select * from school_items where id=? and hub_state='pending'", (row["id"],)).fetchone()
+    if not row:
+        return  # removed (or sent) since this sync started
+    ref = row["hub_ref"] or f"{HUB_REF}{row['id']}"
+    if not row["for_child"] and not hub_people_loaded(c):  # who the adults are isn't known yet: never guess
+        c.execute("update school_items set hub_ref=?, hub_error=? where id=? and hub_state='pending'",
+                  (ref, HUB_WAIT_PEOPLE, row["id"]))
+        return
+    people = hub_targets(c, cfg, row)
+    twin = hub_already_has(c, row["title"], row["day"], people, skip_ref=ref)
+    if twin:  # already on the hub: link to it instead of adding it again
+        c.execute("update school_items set hub_ref=?, hub_state='duplicate', hub_dup_id=?, hub_error='' "
+                  "where id=? and hub_state='pending'", (ref, twin["id"], row["id"]))
+        return
+    body = {"title": f"{row['emoji'] or ''} {row['title']}".strip()[:120], "date": row["day"], "people": people,
+            "notes": " · ".join(x for x in (row["time_text"], row["details"]) if x)[:4000]}
+    if row["end_day"] and row["end_day"] > row["day"]:
+        body["end_date"] = row["end_day"]
+    try:
+        answer = hub_call(c, cfg, "PUT", hub_ref_path(row), body=body)
+    except hub_link.HubError as exc:
+        if exc.status not in HUB_TURNED_DOWN:
+            raise  # not reached, or the key: try again next time
+        c.execute("update school_items set hub_ref=?, hub_state='error', hub_error=? "
+                  "where id=? and hub_state='pending'", (ref, str(exc), row["id"]))
+        return
+    event = hub_link.clean_event(answer)
+    if event:  # shows straight away, before the next changes feed
+        hub_cache_event(c, event)
+        if event["source"]:
+            set_setting(c, "hub_source", event["source"])  # the key's name on the hub: how it marks our events
+    # only if it's still waiting: removed meanwhile, it stays 'delete-pending' and comes off at the next sync
+    c.execute("update school_items set hub_ref=?, hub_state='synced', hub_dup_id=null, hub_error='' "
+              "where id=? and hub_state='pending'", (ref, row["id"]))
+
+
+def hub_forget(c, row) -> None:
+    """One of our dates is off the hub: remove it here, and from the copy of the hub's calendar."""
+    c.execute("delete from school_items where id=?", (row["id"],))
+    c.execute("update hub_events set deleted_at=? where source_ref=? and deleted_at is null",
+              (datetime.now().isoformat(timespec="seconds"), row["hub_ref"] or f"{HUB_REF}{row['id']}"))
+
+
+def hub_queue_existing(c, cfg: dict) -> None:
+    """Once per hub and person: the dates already here (from today on) join the queue, so a newly connected hub
+    has them too. Sending one again only updates it there."""
+    identity = f"{cfg['url']} {cfg['person']}"
+    before = get_setting(c, "hub_school_for", "")
+    day = today()
+    if before == identity:  # same hub: only dates saved while it wasn't set up (never sent) still need to go
+        c.execute("update school_items set hub_ref='" + HUB_REF + "' || id, hub_state='pending', hub_error='', "
+                  "hub_dup_id=null where kind != 'todo' and coalesce(day, '') != '' and coalesce(hub_state, '') = '' "
+                  "and (day >= ? or end_day >= ?)", (day, day))
+        return
+    if before and before.split(" ")[0] != cfg["url"]:  # removals still waiting were for the old hub
+        c.execute("delete from school_items where hub_state='delete-pending'")
+    day = today()
+    c.execute("update school_items set hub_ref='" + HUB_REF + "' || id, hub_state='pending', hub_error='', "
+              "hub_dup_id=null where kind != 'todo' and coalesce(day, '') != '' and hub_state != 'delete-pending' "
+              "and (day >= ? or end_day >= ?)", (day, day))
+    set_setting(c, "hub_school_for", identity)
+
+
+def hub_queue_item(c, item_id: int) -> None:
+    """A new school date: it goes to the hub at the next sync (soon), when the hub keeps the school dates."""
+    if hub_switch(c, "hub_school"):
+        c.execute("update school_items set hub_ref=?, hub_state='pending', hub_error='' "
+                  "where id=? and kind != 'todo' and coalesce(day, '') != ''", (f"{HUB_REF}{item_id}", item_id))
+
+
+def hub_remove_item(c, row) -> str:
+    """Remove one of our dates: off the hub first, then here. Returns a problem to show, or "". With the hub not
+    reached it waits as 'delete-pending' (hidden everywhere) and goes at the next sync."""
+    cfg = hub_config(c)
+    if not row["hub_ref"] or row["hub_state"] in ("", "duplicate"):
+        c.execute("delete from school_items where id=?", (row["id"],))  # never on the hub as ours
+        return ""
+    c.execute("update school_items set hub_state='delete-pending', hub_error='' where id=?", (row["id"],))
+    if not cfg["configured"]:  # it was sent to the hub: it comes off there once the hub is set up again
+        return ""
+    if not _hub_lock.acquire(blocking=False):
+        return ""  # a sync is running: it goes in a moment, with the next one (back() asks for it)
+    try:
+        hub_call(c, cfg, "DELETE", hub_ref_path(row))
+        hub_forget(c, row)
+    except hub_link.HubError as exc:
+        c.execute("update school_items set hub_error=? where id=?", (str(exc), row["id"]))
+        return "Removed here. Family Hub couldn't be reached, so it comes off there at the next sync."
+    finally:
+        _hub_lock.release()
+    return ""
+
+
+def hub_calendar_mode(c) -> dict:
+    """Where the calendars read from: 'school' when the hub keeps the school dates, 'events' when his screen shows
+    his hub events too. Both False when the hub isn't set up: then everything is local, exactly as before."""
+    cfg = hub_config(c)
+    on = cfg["configured"]
+    return {"school": on and get_setting(c, "hub_school", "1") == "1",
+            "events": on and get_setting(c, "hub_show_events", "1") == "1", "person": cfg["person"]}
+
+
+def hub_time_words(start: str, end: str) -> str:
+    """'3:30 pm', or '3:30 pm–5 pm' for a timed event; '' for an all-day one."""
+    def words(hhmm: str) -> str:
+        hour, minute = int(hhmm[:2]), hhmm[3:5]
+        return f"{hour % 12 or 12}{'' if minute == '00' else ':' + minute} {'am' if hour < 12 else 'pm'}"
+    if "T" not in start:
+        return ""
+    if "T" in (end or "") and end[:10] == start[:10] and end[11:16] > start[11:16]:
+        return f"{words(start[11:16])}–{words(end[11:16])}"
+    return words(start[11:16])
+
+
+def hub_repeat_words(e: dict) -> str:
+    if not e.get("repeat_days"):
+        return ""
+    names = {"MO": "Mon", "TU": "Tue", "WE": "Wed", "TH": "Thu", "FR": "Fri", "SA": "Sat", "SU": "Sun"}
+    days = [names[d] for d in e["repeat_days"].split(",") if d in names]
+    words = "every " + (", ".join(days[:-1]) + " and " + days[-1] if len(days) > 1 else days[0])
+    return words + (f" until {date.fromisoformat(e['repeat_until']):%b} {date.fromisoformat(e['repeat_until']).day}"
+                    if e.get("repeat_until") else "")
+
+
+def school_dates(c, first: date, last: date, *, child: bool, each_repeat: bool = True) -> list:
+    """The dates between first and last when Family Hub is set up, one per day they happen (each_repeat=False: a
+    weekly event once, at its next day). Read from the copy of the hub's calendar, with our dates still waiting to
+    reach it merged in (so nothing disappears between saving and the next sync).
+
+    child=True is what his screen shows: his events and the family's, school dates only when they're on his
+    calendar, and only the title, time and place (never notes). Otherwise it's the parent's School page: everything
+    for him and the family, plus our own dates, with notes and where each came from."""
+    mode = hub_calendar_mode(c)
+    rows = [dict(r) for r in c.execute("select * from school_items where kind != 'todo' and coalesce(day, '') != '' "
+                                       "order by day, id")]
+    source = get_setting(c, "hub_source", "")
+    by_ref = {r["hub_ref"]: r for r in rows if r["hub_ref"]}
+    by_twin = {r["hub_dup_id"]: r for r in rows if r["hub_state"] == "duplicate" and r["hub_dup_id"]}
+    if mode["school"]:  # a date still to send that the hub already has shows as the hub's, as it will after the sync
+        adults = hub_adults(c)
+        for r in rows:
+            if r["hub_state"] in ("", "pending"):
+                twin = hub_already_has(c, r["title"], r["day"], [mode["person"]] if r["for_child"] else adults,
+                                       skip_ref=r["hub_ref"] or f"{HUB_REF}{r['id']}")
+                if twin and twin["id"] not in by_twin:
+                    by_twin[twin["id"]] = r
+    covered, out = set(), []
+    for e in hub_cached_events(c) if mode["school"] or mode["events"] else []:
+        ours = by_ref.get(e["source_ref"]) if e["source_ref"].startswith(HUB_REF) and \
+            (not source or e["source"] == source) else None
+        twin = None if ours else by_twin.get(e["id"])
+        row = ours or twin
+        for_him = not e["people"] or mode["person"] in e["people"]
+        if row:
+            if not mode["school"] or row["hub_state"] == "delete-pending":
+                continue  # the local row shows it as before (or it's being removed)
+            covered.add(row["id"])
+            if child and not (row["for_child"] or (twin and mode["events"] and for_him)):
+                continue
+        elif not for_him or not (mode["events"] if child else mode["school"]):
+            continue
+        times = list(hub_link.expand(e, first, last))
+        for start, end in times if each_repeat else times[:1]:
+            out.append(hub_date(e, start, end, row if ours else None, twin, child, for_him and mode["events"]))
+    for r in rows:
+        if r["id"] in covered or r["hub_state"] == "delete-pending" or (child and not r["for_child"]):
+            continue
+        if mode["school"] and r["hub_state"] in ("synced", "duplicate"):
+            continue  # the hub has it (or had it, and it was removed there: the hub decides)
+        end = r["end_day"] or r["day"]
+        if r["day"] > last.isoformat() or end < first.isoformat():
+            continue
+        out.append(local_date(r, child, waiting=mode["school"] and r["hub_state"] in ("", "pending", "error")))
+    out.sort(key=lambda x: (x["day"], x["sort"]))
+    return out
+
+
+def hub_date(e: dict, start: str, end: str, ours, twin, child: bool, his_screen: bool) -> dict:
+    """One time an event from the hub happens. his_screen: a hub event his screen shows (his or the family's)."""
+    row = ours or twin
+    item = {"day": start[:10], "end_day": end[:10] if end[:10] > start[:10] else "", "sort": start,
+            "kind": "event", "done_at": None, "at": hub_time_words(start, end), "where": e["location"],
+            "emoji": row["emoji"] if row and child and row["for_child"] else "",
+            "child_text": (row["child_text"] or row["title"]) if row and child and row["for_child"] else e["title"]}
+    if child:  # his screen: the title, time and place, never the notes
+        item["title"] = item["child_text"]
+        return item
+    item.update({
+        "id": ours["id"] if ours else None, "title": e["title"], "details": e["notes"], "time_text": item["at"],
+        # ours: on his screen only when we marked it so. A twin (our date the hub already had) or the hub's own
+        # event: on his screen when the hub event is his or the family's, even if our copy said "only you".
+        "for_child": bool(ours["for_child"]) if ours else bool(twin and twin["for_child"]) or his_screen,
+        "remind": row["remind"] if row else 0,
+        "hub": True, "family": not e["people"], "repeat": hub_repeat_words(e), "can_remove": bool(ours),
+        "from": "the newsletter" if row and row["newsletter_id"] else "you" if ours else "Family Hub",
+        "twin": bool(twin), "waiting": False,
+        "child_text": (row["child_text"] or row["title"]) if row and row["for_child"] else e["title"]})
+    return item
+
+
+def local_date(r: dict, child: bool, waiting: bool = False) -> dict:
+    item = {"day": r["day"], "end_day": r["end_day"] or "", "sort": r["day"], "kind": "event", "done_at": None,
+            "emoji": r["emoji"], "child_text": r["child_text"] or r["title"], "at": "", "where": ""}
+    if child:
+        item["title"] = item["child_text"]
+        return item
+    item.update({"id": r["id"], "title": r["title"], "details": r["details"], "time_text": r["time_text"],
+                 "for_child": bool(r["for_child"]), "child_text": r["child_text"], "remind": r["remind"],
+                 "hub": False, "family": False, "repeat": "", "can_remove": True, "twin": False,
+                 "from": "the newsletter" if r["newsletter_id"] else "you", "waiting": waiting,
+                 "hub_error": r["hub_error"] if r["hub_state"] == "error" else "",
+                 # why it hasn't reached the hub, in words on the page (a tooltip alone is easy to miss)
+                 "hub_why": hub_why(r) if waiting and (r["hub_state"] == "error" or r["hub_error"]) else ""})
+    return item
+
+
+def hub_why(r) -> str:
+    """Where a school date stands with the hub, in words: 'Family Hub didn't take it: Title is too long.'"""
+    why = (r["hub_error"] or "").removeprefix("Family Hub said: ")
+    if r["hub_state"] == "error":
+        return "Family Hub didn't take it" + (f": {why}" if why else "")
+    if r["hub_state"] == "delete-pending":
+        return "Waiting to come off Family Hub" + (f": {why}" if why else "")
+    if why.startswith("waiting for"):
+        return why[0].upper() + why[1:]
+    return "Waiting to send" + (f": {why}" if why else "")
+
+
+def hub_waiting(c) -> list:
+    """School dates still to reach the hub (or come off it), for the Family Hub page."""
+    now = date.fromisoformat(today())
+    out = []
+    for r in c.execute("select * from school_items where hub_state in ('pending', 'error', 'delete-pending') "
+                       "order by day, id"):
+        item = item_view(r, now)
+        item["state"] = hub_why(r)
+        out.append(item)
+    return out
+
+
+def hub_sync(c, now: datetime = None, wait: float = None) -> dict:
+    """Sync with Family Hub once. Returns {"ok", "done": [steps that worked], "errors": [messages]} and saves when it
+    ran (hub_last_sync_at), when it last fully worked (hub_last_ok_at) and the first problem (hub_last_error: a
+    message for the parent, never the key; hub_last_trouble: what kind, for the badge, see hub_trouble).
+    wait: give up after this many seconds when another sync is running (then "busy" is True and nothing ran)."""
+    now = now or datetime.fromtimestamp(now_ts())
+    cfg = hub_config(c)
+    if not cfg["configured"]:
+        return {"ok": False, "done": [], "errors": [cfg["problem"] or "Family Hub isn't set up."]}
+    if not _hub_lock.acquire(timeout=-1 if wait is None else wait):
+        return {"ok": False, "done": [], "errors": [HUB_BUSY], "busy": True}
+    try:
+        return hub_sync_locked(c, cfg, now)
+    finally:
+        _hub_lock.release()
+
+
+def hub_sync_locked(c, cfg: dict, now: datetime) -> dict:
+    """hub_sync's work, with the sync lock held."""
+    identity = f"{cfg['url']} {cfg['person']}"
+    if get_setting(c, "hub_identity") != identity:
+        hub_reset(c)
+        set_setting(c, "hub_identity", identity)
+    old = hub_cached_rule(c)
+    if old and old["date"] != today():  # yesterday's answer means nothing today, hub reached or not
+        c.execute("delete from settings where key='hub_rules'")
+    done, errors, troubles = [], [], []
+    for _name, step in HUB_STEPS:
+        try:
+            result = step(c, cfg, now)
+            if result:
+                done.append(result)
+        except hub_link.HubError as exc:
+            if str(exc) not in errors:  # the same problem from two steps: say it once
+                errors.append(str(exc))
+                troubles.append(hub_trouble(exc))
+            if exc.unreachable:
+                break  # no answer at all: don't wait for it again, step after step (the next sync tries)
+        except Exception:  # noqa: BLE001 - a bug in one step mustn't stop the others (the tests see it)
+            if debug_checks():
+                raise
+            errors.append("Something went wrong while syncing with Family Hub.")
+            troubles.append("other")
+    stamp = now.isoformat(timespec="seconds")
+    set_setting(c, "hub_last_sync_at", stamp)
+    set_setting(c, "hub_last_error", errors[0] if errors else "")
+    set_setting(c, "hub_last_trouble", troubles[0] if troubles else "")
+    if not errors:
+        set_setting(c, "hub_last_ok_at", stamp)
+    sync_url_policy(c)  # a no-screen day (or its end) reaches his browser now, not at the next page he opens
+    c.commit()
+    return {"ok": not errors, "done": done, "errors": errors}
+
+
+def hub_trouble(exc: "hub_link.HubError") -> str:
+    """What kind of problem, for the badge: 'reach' (no answer: down or a wrong address), 'key' (the hub answered,
+    but turned the key down) or 'other' (it answered, but something else needs a look)."""
+    if exc.status in (401, 403):
+        return "key"
+    return "reach" if exc.unreachable else "other"
+
+
+HUB_TROUBLE_WORDS = {"reach": "Can't reach", "key": "Key not accepted", "other": "Needs attention"}
+
+
+def hub_kick() -> None:
+    """Something changed that the hub shows (his missions, his rewards, a parent's change): sync soon."""
+    if os.getenv("HUB_URL", "").strip() and os.getenv("HUB_KEY", "").strip():
+        _hub_kick.set()
+
+
+def hub_sync_loop() -> None:
+    _hub_kick.set()  # the first sync soon after starting
+    while True:
+        if _hub_kick.wait(HUB_EVERY):
+            time.sleep(HUB_KICK_DELAY)  # let a burst of changes settle into one sync
+        _hub_kick.clear()
+        try:
+            with database() as c:
+                if hub_config(c)["configured"]:
+                    hub_sync(c)
+        except Exception:  # noqa: BLE001 - try again next time
+            pass
+
+
+@app.on_event("startup")
+def start_hub_sync() -> None:
+    threading.Thread(target=hub_sync_loop, daemon=True, name="family-hub").start()
+
+
+def hub_counts(c) -> dict:
+    """For the status strip: events in the copy of the hub's calendar, and school dates waiting to reach the hub."""
+    events = c.execute("select count(*) from hub_events where deleted_at is null and status='confirmed'").fetchone()[0]
+    waiting = c.execute("select count(*) from school_items "
+                        "where hub_state in ('pending', 'error', 'delete-pending')").fetchone()[0]
+    return {"events": events, "waiting": waiting}
+
+
+def hub_summary(c) -> dict:
+    """The Family Hub page. Never the key: only whether one is set."""
+    cfg = hub_config(c)
+    people = hub_people(c)
+    names = {p["slug"]: p["name"] for p in people}
+    error = get_setting(c, "hub_last_error", "")
+    ok_at, sync_at = get_setting(c, "hub_last_ok_at", ""), get_setting(c, "hub_last_sync_at", "")
+    if not cfg["configured"]:
+        status = "off"
+    elif error:
+        status = "error"
+    elif ok_at:
+        status = "ok"
+    else:
+        status = "waiting"
+    rule = hub_cached_rule(c)
+    return {
+        "configured": cfg["configured"], "status": status, "problem": cfg["problem"], "url": cfg["url"],
+        "url_set": cfg["url_set"], "key_set": cfg["key_set"], "person": cfg["person"],
+        "person_name": names.get(cfg["person"], cfg["person"]), "env_person": cfg["env_person"],
+        "people": people, "person_known": not people or cfg["person"] in names,
+        "error": error, "last_sync": hub_clock(sync_at), "last_ok": hub_clock(ok_at),
+        "trouble": HUB_TROUBLE_WORDS.get(get_setting(c, "hub_last_trouble", ""), "Needs attention") if error else "",
+        "trouble_kind": get_setting(c, "hub_last_trouble", "") or "other" if error else "",
+        "rule": rule if rule and (rule["date"], rule["person"], rule.get("hub")) == (today(), cfg["person"], cfg["url"])
+        else None,
+        "no_screens": hub_no_screens(c), "rules_on": get_setting(c, "hub_screen_rules", "1") == "1",
+        "switches": [{"key": key, "label": label, "hint": hint, "on": get_setting(c, key, "1") == "1"}
+                     for key, (label, hint) in HUB_SWITCHES.items()],
+        "school_on": get_setting(c, "hub_school", "1") == "1", "waiting_items": hub_waiting(c),
+        "skipped": int(get_setting(c, "hub_skipped", "0") or 0),  # events from the hub that didn't check out
+        **hub_counts(c),
+    }
+
+
+def hub_clock(stamp: str) -> str:
+    """'14:05' today, 'Mon 14:05' on another day, '' for never."""
+    try:
+        moment = datetime.fromisoformat(stamp)
+    except ValueError:
+        return ""
+    return f"{moment:%H:%M}" if moment.date().isoformat() == today() else f"{moment:%a %H:%M}"
+
+
+@app.post("/parent/hub/sync", dependencies=[Depends(parent_post)])
+def hub_sync_now(request: Request):
+    with database() as c:
+        if not hub_config(c)["configured"]:
+            request.session["flash_error"] = "Family Hub isn't set up yet: add HUB_URL and HUB_KEY to .env."
+            return back("hub")
+        report = hub_sync(c, wait=1)  # never keep the page waiting behind a sync that's stuck on a slow hub
+    if report.get("busy"):
+        return back("hub", request=request, flash=HUB_BUSY)
+    if report["ok"]:
+        return back("hub", request=request, flash="Synced with Family Hub.")
+    request.session["flash_error"] = "Couldn't finish syncing: " + report["errors"][0]
+    return back("hub")
+
+
+@app.post("/parent/hub/retry", dependencies=[Depends(parent_post)])
+def hub_retry(request: Request):
+    """Send the waiting school dates again now, the ones the hub turned down too."""
+    with database() as c:
+        if not hub_config(c)["configured"]:
+            request.session["flash_error"] = "Family Hub isn't set up yet: add HUB_URL and HUB_KEY to .env."
+            return back("hub")
+        c.execute("update school_items set hub_state='pending', hub_error='' where hub_state='error'")
+        report = hub_sync(c, wait=1)
+        left = hub_counts(c)["waiting"]
+    if report.get("busy"):  # they're waiting again: the running sync or the next one sends them
+        return back("hub", request=request, flash=HUB_BUSY)
+    if report["ok"] and not left:
+        return back("hub", request=request, flash="Sent. Nothing is waiting for Family Hub now.")
+    request.session["flash_error"] = (report["errors"][0] if report["errors"] else
+                                      f"{left} date{'' if left == 1 else 's'} still waiting: see why below.")
+    return back("hub")
+
+
+@app.post("/parent/hub/person", dependencies=[Depends(parent_post)])
+def hub_choose_person(request: Request, person: str = Form("")):
+    person = person.strip().lower()
+    with database() as c:
+        people = {p["slug"]: p["name"] for p in hub_people(c)}
+        if not hub_link.valid_person(person) or (people and person not in people):
+            raise HTTPException(400, "Choose him from the list")
+        cfg = hub_config(c)
+        if person != cfg["person"]:
+            hub_reset(c)  # the old person's no-screen rule and events aren't his
+            if cfg["person"] and cfg["url"]:  # and his status comes off the old person's column on the wall
+                set_setting(c, "hub_status_clear", f"{cfg['url']} {cfg['person']}")
+        set_setting(c, "hub_person", person)
+        log(c, f"Family Hub: he is {people.get(person, person)} there")
+        name = people.get(person, person)
+    return back("hub", request=request, flash=f"Saved. He is {name} on Family Hub.")
+
+
+@app.post("/parent/hub/toggle/{name}", dependencies=[Depends(parent_post)])
+def hub_toggle(request: Request, name: str):
+    if name not in HUB_SWITCHES:
+        raise HTTPException(404)
+    label = HUB_SWITCHES[name][0]
+    with database() as c:
+        now = get_setting(c, name, "1") != "1"
+        set_setting(c, name, "1" if now else "0")
+        if name == "hub_school" and now:
+            set_setting(c, "hub_school_for", "")  # dates saved while it was off go to the hub at the next sync
+        log(c, f"Family Hub: {label.lower()} turned {'on' if now else 'off'}")
+    return back("hub", request=request, flash=f"{label}: {'on' if now else 'off'}.")
 
 
 # --------------------------------------------------------------------------
@@ -5843,7 +6948,7 @@ def parent_screenshot(request: Request):
 
 
 # --------------------------------------------------------------------------
-# Claude API key and model (Settings > Claude). The key is kept in data/anthropic_api_key (mode 600),
+# Claude API key and model (Claude key & spending). The key is kept in data/anthropic_api_key (mode 600),
 # outside the database so it is not copied into database backups, and is never shown back in full.
 # --------------------------------------------------------------------------
 MODEL_LABELS = {
@@ -5865,7 +6970,8 @@ def claude_settings_summary(c) -> dict:
 
 
 @app.post("/parent/claude", dependencies=[Depends(parent_post)])
-def save_claude_settings(request: Request, api_key: str = Form(""), model: str = Form("claude-sonnet-5-5")):
+def save_claude_settings(request: Request, api_key: str = Form(""), model: str = Form("claude-sonnet-5-5"),
+                         return_to: str = Form("")):
     api_key = api_key.strip()
     if model not in MODEL_LABELS:
         raise HTTPException(400, "Choose one of the listed models")
@@ -5879,21 +6985,21 @@ def save_claude_settings(request: Request, api_key: str = Form(""), model: str =
         set_setting(c, "claude_model", model)
         log(c, "Claude settings saved" + (" (new API key)" if api_key else ""))
     request.session["flash"] = "Claude settings saved." + (" Use Test key to check it." if api_key else "")
-    return back("settings")
+    return back("claude", return_to)
 
 
 @app.post("/parent/claude/remove-key", dependencies=[Depends(parent_post)])
-def remove_claude_key(request: Request):
+def remove_claude_key(request: Request, return_to: str = Form("")):
     key_file().unlink(missing_ok=True)
     with database() as c:
         log(c, "Claude API key removed from Settings")
     request.session["flash"] = ("API key removed." + (" The .env key is still used." if anthropic_key() else
                                                      " Claude features are off until a key is added."))
-    return back("settings")
+    return back("claude", return_to)
 
 
 @app.post("/parent/claude/test", dependencies=[Depends(parent_post)])
-def test_claude_key(request: Request):
+def test_claude_key(request: Request, return_to: str = Form("")):
     """Checks the key and model with a free model lookup (no tokens are used)."""
     import anthropic
     if not anthropic_key():
@@ -5913,8 +7019,9 @@ def test_claude_key(request: Request):
             message = "Could not reach Anthropic. Check the Pi's internet connection."
         except anthropic.APIError as error:
             message = f"Anthropic returned an error: {getattr(error, 'message', 'unknown')}"
-    request.session["flash"] = message
-    return back("settings")
+    works = message.startswith("The key works, and")  # anything else is a problem: the red message, kept on screen
+    request.session["flash" if works else "flash_error"] = message
+    return back("claude", return_to)
 
 
 # --------------------------------------------------------------------------
@@ -5958,7 +7065,7 @@ def kiosk_resume(request: Request):
 
 
 @app.post("/parent/maintenance", dependencies=[Depends(parent_post)])
-def start_maintenance(request: Request, minutes: int = Form(60)):
+def start_maintenance(request: Request, minutes: int = Form(60), return_to: str = Form("")):
     if not 5 <= minutes <= 480:
         raise HTTPException(400, "Choose 5 to 480 minutes")
     with database() as c:
@@ -5970,15 +7077,15 @@ def start_maintenance(request: Request, minutes: int = Form(60)):
     cancel_launch_later(ended)  # a game he picked must not start on the PC now
     request.session["flash"] = (f"Maintenance mode is on until {until}. The kiosk closes within about 15 seconds. "
                                 "Double-click 'Start Lesson Gate' on the Pi's desktop when you're done.")
-    return back("today")
+    return back("today", return_to)
 
 
 @app.post("/parent/maintenance/end", dependencies=[Depends(parent_post)])
-def stop_maintenance(request: Request):
+def stop_maintenance(request: Request, return_to: str = Form("")):
     with database() as c:
         end_maintenance(c, "dashboard")
     request.session["flash"] = "Maintenance mode ended. The kiosk will reopen within a few seconds."
-    return back("today")
+    return back("today", return_to)
 
 
 # --------------------------------------------------------------------------
@@ -6120,7 +7227,7 @@ def save_voice(request: Request, voice: str = Form(...), speed: str = Form("1.0"
         log(c, f"Voice set to {voice} ({VOICE_SPEEDS[speed].lower()})")
     note = "" if voice in installed_voices() else " That voice isn't downloaded yet, so the old voice is used for now."
     request.session["flash"] = "Voice saved." + note
-    return back("settings")
+    return back("kiosk")
 
 
 @app.get("/parent/voice/sample.wav")
@@ -6153,7 +7260,7 @@ def child_state_key(c) -> str:
     state = gate(c)
     remaining = remaining_seconds(c)
     routine = active_routine(c)
-    parts = [state["unlocked"], state["locked"], state["night"], routine and routine["name"],
+    parts = [state["unlocked"], state["locked"], state["night"], routine and routine["name"], state["hub_closed"],
              time_request(c).get("status", ""),
              remaining is not None and remaining <= 0,
              service_on(c, "games"), service_on(c, "youtube"), in_maintenance(c),

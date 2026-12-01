@@ -1,0 +1,1041 @@
+/* Parent dashboard: the design system and the page shell (sidebar, top bar, toasts, dialogs, phone layout).
+   Loaded after app.css, on the parent page only, and every rule is under body.parent, so the child's screens
+   (which share app.css) never change. Colours are tokens: light by default, dark from the device ("Auto") or
+   the theme switch (html[data-theme], drawn by the server from the lg_theme cookie). */
+
+body.parent{
+  color-scheme:light;
+  --bg:#f4f6fa;--surface:#fff;--surface-2:#f8fafc;--sidebar:#fbfcfe;
+  --border:#e3e8ef;--border-strong:#cfd7e2;--text:#0f172a;--muted:#5b6576;
+  --primary:#2563eb;--primary-hover:#1d4ed8;--on-primary:#fff;--primary-soft:#e8efff;
+  --ok:#15803d;--ok-soft:#e7f6ec;--warn:#b45309;--warn-soft:#fff4e0;
+  --danger:#dc2626;--on-danger:#fff;--danger-soft:#fdecec;--info-soft:#e8f1fd;
+  --std:#6d28d9;--std-soft:#f1ebff;--focus:#f59e0b;
+  /* text on the *-soft backgrounds: a shade darker in light mode, so it stays at 4.5:1 or more */
+  --primary-strong:#1d4ed8;--ok-strong:#166534;--danger-strong:#b91c1c;
+  --shadow-1:0 1px 2px rgba(15,23,42,.06),0 4px 16px rgba(15,23,42,.06);
+  --shadow-pop:0 12px 40px rgba(15,23,42,.18);
+  --fact-known:#16a34a;--fact-learning:#facc15;--fact-missed:#f97316;--fact-new:#e2e8f0;
+}
+@media (prefers-color-scheme:dark){
+  html[data-theme=auto] body.parent{
+    color-scheme:dark;
+    --bg:#0e1117;--surface:#161b22;--surface-2:#1c2230;--sidebar:#11151c;
+    --border:#2a3140;--border-strong:#364055;--text:#e6e9ef;--muted:#9aa4b2;
+    --primary:#5b8cff;--primary-hover:#7aa2ff;--on-primary:#0b1020;--primary-soft:#1a2747;
+    --ok:#4ade80;--ok-soft:#12301d;--warn:#fbbf24;--warn-soft:#33270f;
+    --danger:#f87171;--on-danger:#1a0b0b;--danger-soft:#3a1616;--info-soft:#13233d;
+    --std:#c4b5fd;--std-soft:#261b45;
+    --primary-strong:#5b8cff;--ok-strong:#4ade80;--danger-strong:#f87171;
+    --shadow-1:none;--shadow-pop:0 12px 40px rgba(0,0,0,.6);
+    --fact-known:#22c55e;--fact-learning:#eab308;--fact-missed:#fb923c;--fact-new:#2a3550;
+  }
+}
+html[data-theme=dark] body.parent{
+  color-scheme:dark;
+  --bg:#0e1117;--surface:#161b22;--surface-2:#1c2230;--sidebar:#11151c;
+  --border:#2a3140;--border-strong:#364055;--text:#e6e9ef;--muted:#9aa4b2;
+  --primary:#5b8cff;--primary-hover:#7aa2ff;--on-primary:#0b1020;--primary-soft:#1a2747;
+  --ok:#4ade80;--ok-soft:#12301d;--warn:#fbbf24;--warn-soft:#33270f;
+  --danger:#f87171;--on-danger:#1a0b0b;--danger-soft:#3a1616;--info-soft:#13233d;
+  --std:#c4b5fd;--std-soft:#261b45;
+  --primary-strong:#5b8cff;--ok-strong:#4ade80;--danger-strong:#f87171;
+  --shadow-1:none;--shadow-pop:0 12px 40px rgba(0,0,0,.6);
+  --fact-known:#22c55e;--fact-learning:#eab308;--fact-missed:#fb923c;--fact-new:#2a3550;
+}
+html[data-theme=dark]:has(> body.parent){color-scheme:dark}
+html[data-theme=auto]:has(> body.parent){color-scheme:light dark}
+
+/* ---- Base ------------------------------------------------------------------------------------------- */
+body.parent{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased}
+body.parent h1,body.parent h2,body.parent h3{line-height:1.2}
+body.parent h2{font-size:20px;margin:0 0 10px}
+body.parent h3{font-size:17px;margin:0 0 8px}
+body.parent a{color:var(--primary)}
+body.parent small{color:var(--muted)}
+body.parent code{font:13px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:var(--surface-2);border:1px solid var(--border);border-radius:6px;padding:1px 5px;word-break:break-word}
+body.parent hr{border:0;border-top:1px solid var(--border);margin:16px 0}
+body.parent .hintline{font-size:13px;color:var(--muted);margin:6px 0 10px}
+body.parent .error{color:var(--danger);font-weight:600}
+body.parent :focus-visible{outline:3px solid var(--focus);outline-offset:2px}
+body.parent [id],body.parent [data-anchor]{scroll-margin-top:88px}
+/* a page's own address (#today) means the top of the page, banner included, never a jump past it */
+body.parent section.tab{scroll-margin-top:100vh}
+body.parent .icon{width:20px;height:20px;flex:none;fill:none;stroke:currentColor;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}
+body.parent .icon-sprite{position:absolute;width:0;height:0;overflow:hidden}
+body.parent .tabular,body.parent table,body.parent .badge{font-variant-numeric:tabular-nums}
+
+/* ---- Shell: sidebar + main column ------------------------------------------------------------------- */
+body.parent .shell{display:grid;grid-template-columns:248px minmax(0,1fr);min-height:100vh;
+  background:linear-gradient(to right,var(--sidebar) 247px,var(--border) 247px,var(--border) 248px,transparent 248px)}
+body.parent .sidebar{position:sticky;top:0;height:100vh;overflow-y:auto;display:flex;flex-direction:column;gap:4px;
+  background:var(--sidebar);border-right:1px solid var(--border);padding:18px 14px 14px;z-index:40}
+body.parent .brand{display:flex;align-items:center;gap:10px;padding:2px 8px 10px}
+body.parent .brand-mark{width:30px;height:30px;border-radius:9px;background:var(--primary);color:var(--on-primary);display:grid;place-items:center;font-weight:700;flex:none}
+body.parent .brand-text{display:flex;flex-direction:column;line-height:1.2;min-width:0}
+body.parent .brand-text b{font-size:16px}
+body.parent .brand-text small{font-size:12px}
+body.parent nav.tabs{display:block;padding:0;overflow:visible}
+body.parent .nav-group{margin:0;padding:14px 10px 6px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
+body.parent .nav-item{position:relative;display:flex;align-items:center;gap:10px;height:36px;padding:0 10px;margin:1px 0;border-radius:9px;
+  color:var(--text);text-decoration:none;font-size:14px;font-weight:500;transition:background .15s ease,color .15s ease}
+body.parent .nav-item:hover{background:var(--surface-2)}
+body.parent .nav-item .icon{width:18px;height:18px}
+body.parent .nav-item.active{background:var(--primary-soft);color:var(--primary-strong);font-weight:600}
+body.parent .nav-item.active::before{content:"";position:absolute;left:-14px;top:8px;bottom:8px;width:3px;border-radius:3px;background:var(--primary)}
+body.parent .nav-label{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+body.parent .count{min-width:20px;height:20px;padding:0 6px;border-radius:999px;font-size:12px;font-weight:700;display:inline-grid;place-items:center;
+  background:var(--surface-2);color:var(--muted)}
+body.parent .count.danger{background:var(--danger);color:var(--on-danger)}
+body.parent .count.warn{background:var(--warn-soft);color:var(--warn)}
+body.parent .side-foot{margin-top:auto;padding-top:16px;display:grid;gap:4px}
+body.parent .side-foot form{margin:0}
+body.parent .theme-switch{display:flex;gap:2px;background:var(--surface-2);border:1px solid var(--border);border-radius:10px;padding:3px;margin-bottom:6px}
+body.parent .theme-switch button{flex:1;min-height:30px;padding:0 6px;gap:5px;border-radius:7px;background:transparent;color:var(--muted);font-size:12px;font-weight:600;justify-content:center}
+body.parent .theme-switch button .icon{width:14px;height:14px}
+body.parent .theme-switch button[aria-pressed=true]{background:var(--surface);color:var(--primary);box-shadow:var(--shadow-1)}
+html[data-theme=dark] body.parent .theme-switch button[aria-pressed=true]{box-shadow:0 0 0 1px var(--border-strong)}
+body.parent button.side-btn{width:100%;justify-content:flex-start;min-height:36px;padding:0 10px;background:transparent;color:var(--muted);font-weight:500;font-size:14px}
+body.parent button.side-btn:hover{background:var(--surface-2);color:var(--text)}
+body.parent .side-btn .icon{width:18px;height:18px}
+
+body.parent .main-col{min-width:0;display:flex;flex-direction:column}
+body.parent .topbar{position:sticky;top:0;z-index:30;display:flex;align-items:center;gap:16px;height:72px;padding:0 32px;
+  background:var(--bg);box-shadow:0 1px 0 var(--border)}
+body.parent .page-head{display:flex;flex-direction:column;justify-content:center;gap:1px;min-width:0}
+body.parent .page-title-row{display:flex;align-items:baseline;gap:14px;min-width:0}
+body.parent .page-head h1{margin:0;font-size:26px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+body.parent .page-head h1:focus{outline:0}
+body.parent .page-date{color:var(--muted);font-size:15px;white-space:nowrap}
+/* Breadcrumb over the title: "Setup › Games" */
+body.parent .crumbs ol{display:flex;margin:0;padding:0;list-style:none;font-size:12px;font-weight:600;line-height:1.4;color:var(--muted);white-space:nowrap;overflow:hidden}
+body.parent .crumbs li{margin:0;min-width:0;overflow:hidden;text-overflow:ellipsis}
+body.parent .crumbs li + li::before{content:"\203A";margin:0 6px;color:var(--muted)}
+body.parent .crumbs a{color:var(--muted);text-decoration:none}
+body.parent .crumbs a:hover{color:var(--primary);text-decoration:underline}
+body.parent .crumbs [aria-current]{color:var(--text)}
+body.parent .topbar:has(.crumbs:not([hidden])) h1{font-size:24px}
+/* Ask Claude: opens the Claude dock (Ctrl/Cmd+J) */
+body.parent button.dock-btn{margin-left:auto;min-height:40px;padding:0 14px;gap:8px;background:var(--primary-soft);color:var(--primary-strong);
+  border:1px solid transparent;font-size:14px;white-space:nowrap}
+body.parent button.dock-btn:hover{background:var(--primary-soft);border-color:var(--primary)}
+body.parent button.dock-btn[aria-expanded=true]{background:var(--primary);color:var(--on-primary)}
+body.parent .dock-btn .icon{width:18px;height:18px}
+body.parent .dock-btn + button.search-btn{margin-left:0}
+body.parent kbd{font:600 11px/1.4 system-ui,sans-serif;border:1px solid var(--border-strong);border-bottom-width:2px;border-radius:5px;padding:0 5px;
+  background:var(--surface);color:var(--muted);white-space:nowrap}
+body.parent button.search-btn{margin-left:auto;width:340px;max-width:40vw;min-height:40px;justify-content:flex-start;gap:10px;padding:0 10px 0 12px;
+  background:var(--surface);border:1px solid var(--border-strong);color:var(--muted);font-weight:400;font-size:14px}
+body.parent button.search-btn:hover{background:var(--surface);border-color:var(--primary);color:var(--text)}
+body.parent .search-btn .icon{width:16px;height:16px}
+body.parent .search-btn kbd{margin-left:auto;font:600 11px system-ui;border:1px solid var(--border);border-radius:6px;padding:2px 6px;color:var(--muted)}
+body.parent button.icon-btn{width:40px;height:40px;min-height:40px;padding:0;justify-content:center;background:transparent;color:var(--text);border-radius:10px}
+body.parent button.icon-btn:hover{background:var(--surface-2)}
+body.parent .menu-btn,body.parent .drawer-close{display:none!important}
+body.parent .scrim{position:fixed;inset:0;background:rgba(0,0,0,.4);z-index:39}
+@media (min-width:760px){body.parent .scrim{display:none}}  /* only the phone drawer dims the page */
+body.parent .bottombar{display:none}
+
+body.parent .parent-main{padding:20px 32px 48px}
+body.parent .tab{max-width:1360px}
+body.parent #missions,body.parent #games,body.parent #activity{max-width:960px}
+body.parent .tab.setup{max-width:880px}
+body.parent .visually-hidden{position:absolute;width:1px;height:1px;margin:-1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+body.parent .stack > * + *{margin-top:20px}
+
+/* ---- Toasts and banners ----------------------------------------------------------------------------- */
+body.parent .notice{margin:0;font-weight:500}
+body.parent .notice.banner{display:flex;gap:10px;align-items:flex-start;margin:16px 32px 0;padding:12px 16px;border-radius:12px;
+  background:var(--warn-soft);color:var(--warn);font-weight:600;border:1px solid color-mix(in srgb,var(--warn) 30%,transparent)}
+/* toasts float over the page, under the top bar, so they're seen wherever the page comes back scrolled to */
+/* "Things moved": one note about the new layout, until it's closed */
+body.parent .moved{display:flex;align-items:flex-start;gap:14px;max-width:1296px;margin:20px 32px 0;padding:16px 16px 16px 18px;border-radius:14px;
+  background:var(--info-soft);border:1px solid color-mix(in srgb,var(--primary) 28%,transparent);color:var(--text)}
+body.parent .moved .moved-ic{width:24px;height:24px;color:var(--primary);margin-top:1px}
+body.parent .moved-text{flex:1;min-width:0}
+body.parent .moved-title{margin:0 0 4px;font-size:16px;font-weight:700}
+body.parent .moved ul{margin:0;padding-left:18px;font-size:14px}
+body.parent .moved li{margin:3px 0}
+body.parent .moved-tip{margin:8px 0 0;font-size:13px;color:var(--muted)}
+body.parent .moved > button{flex:none}
+body.parent .toasts{position:fixed;top:84px;right:24px;z-index:38;display:grid;gap:8px;width:min(440px,calc(100vw - 32px));margin:0;pointer-events:none}
+body.parent .toasts .notice{pointer-events:auto}
+body.parent .toasts .notice{display:flex;align-items:flex-start;gap:10px;padding:12px 8px 12px 16px;border-radius:12px;
+  background:var(--surface);color:var(--text);border:1px solid var(--border-strong);border-left:4px solid var(--ok);box-shadow:var(--shadow-pop);
+  transition:opacity .2s ease,transform .2s ease}
+body.parent .toasts .notice span{flex:1;padding-top:6px}
+body.parent .toasts .flash-error{border-left-color:var(--danger)}
+body.parent .toasts .notice.leaving{opacity:0;transform:translateY(-6px)}
+body.parent button.toast-close{min-height:32px;width:32px;padding:0;justify-content:center;background:transparent;color:var(--muted)}
+body.parent button.toast-close:hover{background:var(--surface-2);color:var(--text)}
+body.parent .toast-close .icon{width:16px;height:16px}
+
+/* ---- Cards ------------------------------------------------------------------------------------------ */
+body.parent .card{background:var(--surface);border:1px solid var(--border);border-radius:14px;box-shadow:var(--shadow-1);padding:20px}
+body.parent #screen-image{border-color:var(--border-strong)}
+body.parent .card > :first-child{margin-top:0}
+body.parent .card > :last-child{margin-bottom:0}
+body.parent .card h2{font-size:18px}
+body.parent .card p{margin:8px 0}
+body.parent .tab > h2{font-size:20px;margin:0}
+body.parent .switch-row{display:flex;align-items:center;justify-content:space-between;gap:12px 16px;flex-wrap:wrap;margin:12px 0}
+body.parent .card > .switch-row:first-child{margin-top:0}
+body.parent .switch-row h2{margin:0}
+body.parent .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:16px;margin-bottom:0}
+body.parent .grid .card h3{margin:2px 0 4px}
+body.parent details summary{cursor:pointer;font-weight:600;color:var(--primary);padding:8px 0}
+body.parent details summary:hover{text-decoration:underline}
+body.parent .picture-tools summary{font-size:13px;padding:4px 0}
+body.parent fieldset{border:1px solid var(--border);border-radius:12px;padding:10px 16px 14px;margin:12px 0}
+body.parent legend{font-weight:700;font-size:14px;padding:0 6px}
+body.parent ul,body.parent ol{padding-left:22px}
+body.parent :is(.goal-rows,.event-list,.check-list,.search-list){padding-left:0;list-style:none}
+body.parent li + li{margin-top:4px}
+
+/* ---- Buttons ---------------------------------------------------------------------------------------- */
+body.parent :is(button,.button){display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:40px;padding:0 16px;
+  border:0;border-radius:10px;background:var(--primary);color:var(--on-primary);font:600 14px/1.2 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  cursor:pointer;text-decoration:none;text-align:center;transition:background .15s ease,color .15s ease,box-shadow .15s ease}
+body.parent :is(button,.button):hover{background:var(--primary-hover)}
+body.parent :is(button,.button).secondary{background:var(--primary-soft);color:var(--primary-strong)}
+body.parent :is(button,.button).secondary:hover{background:color-mix(in srgb,var(--primary) 18%,var(--surface))}
+body.parent :is(button,.button).ghost{background:transparent;color:var(--primary)}
+body.parent :is(button,.button).ghost:hover{background:var(--primary-soft);color:var(--primary-strong)}
+body.parent :is(button,.button).danger{background:var(--danger);color:var(--on-danger)}
+body.parent :is(button,.button).danger:hover{background:color-mix(in srgb,var(--danger) 85%,var(--text))}
+body.parent :is(button,.button).danger-tonal{background:var(--danger-soft);color:var(--danger-strong)}
+body.parent :is(button,.button).danger-tonal:hover{background:var(--danger);color:var(--on-danger)}
+body.parent :is(button,.button).danger-ghost{background:transparent;color:var(--danger-strong);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--danger) 40%,transparent)}
+body.parent :is(button,.button).danger-ghost:hover{background:var(--danger-soft)}
+body.parent :is(button,.button).small{min-height:30px;padding:0 10px;font-size:13px;border-radius:8px}
+body.parent :is(button,.button).danger.small{background:var(--danger-soft);color:var(--danger-strong)}
+body.parent :is(button,.button).danger.small:hover{background:var(--danger);color:var(--on-danger)}
+body.parent button:disabled{opacity:.5;cursor:not-allowed}
+body.parent button.pill{min-height:32px;padding:0 12px;border-radius:999px;background:var(--surface);color:var(--text);border:1px solid var(--border-strong);font-size:13px}
+body.parent button.pill:hover{border-color:var(--primary);color:var(--primary);background:var(--surface)}
+body.parent button.pill.active{background:var(--primary);border-color:var(--primary);color:var(--on-primary)}
+body.parent .row{display:flex;flex-wrap:wrap;gap:10px 12px;align-items:flex-end;margin:10px 0}
+body.parent form.row{margin:10px 0}
+body.parent .row > form,body.parent .row > label{margin:0}
+/* "Save at most [ 90 ] minutes" stays on one line; a full-width field drops under its label */
+body.parent .row > label:not(:has(> input[type=checkbox])){display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px}
+body.parent .row > label > :is(input:not([type=checkbox]):not([type=radio]),select,textarea),body.parent .row > :is(input,select,textarea){margin:0}
+body.parent .row > input:not([type=checkbox]):not([type=radio]):not([class]){flex:1 1 200px;width:auto}
+body.parent .row > label:has(> input[type=checkbox]){min-height:40px;display:flex;align-items:center}
+body.parent .inline{display:inline}
+
+/* On/off switch: the same markup (a submit button), redrawn as a 40×24 toggle. */
+body.parent button.switch{min-height:32px;padding:0;gap:10px;background:none;color:var(--text);font-weight:600}
+body.parent button.switch:hover{background:none}
+body.parent .switch .track{width:40px;height:24px;background:var(--border-strong)}
+body.parent .switch .track::after{top:2px;left:2px;width:20px;height:20px;box-shadow:0 1px 2px rgba(0,0,0,.25)}
+body.parent .switch[aria-checked=true] .track{background:var(--primary)}
+body.parent .switch[aria-checked=true] .track::after{transform:translateX(16px)}
+html[data-theme=dark] body.parent .switch .track::after{background:#e6e9ef}
+
+/* ---- Forms ------------------------------------------------------------------------------------------ */
+body.parent label{display:block;font-size:14px;font-weight:600;color:var(--text)}
+body.parent :is(input,select,textarea){width:100%;min-height:40px;margin:4px 0 14px;padding:8px 12px;border:1px solid var(--border-strong);border-radius:8px;
+  background:var(--surface);color:var(--text);font:15px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;transition:border-color .15s ease,box-shadow .15s ease}
+body.parent textarea{line-height:1.5;resize:vertical}
+body.parent select{max-width:100%;text-overflow:ellipsis}
+body.parent .row > label{max-width:100%;min-width:0}
+body.parent :is(input,select,textarea)::placeholder{color:var(--muted);opacity:.8}
+body.parent :is(input,select,textarea):focus{outline:none;border-color:var(--primary);box-shadow:0 0 0 3px var(--primary-soft)}
+body.parent :is(input,select,textarea):focus-visible{outline:none}
+body.parent input[type=checkbox],body.parent input[type=radio]{width:18px;height:18px;min-height:0;margin:0 8px 0 0;padding:0;accent-color:var(--primary);vertical-align:-3px}
+body.parent input[type=checkbox]:focus,body.parent input[type=radio]:focus{box-shadow:none}
+body.parent input[type=checkbox]:focus-visible,body.parent input[type=radio]:focus-visible{outline:3px solid var(--focus);outline-offset:2px}
+body.parent label:has(> input[type=checkbox]),body.parent label:has(> input[type=radio]){font-weight:500;font-size:15px;margin:8px 0}
+body.parent input[type=file]{padding:7px 10px;max-width:100%;min-width:0}
+body.parent .w-xs{width:90px}
+body.parent .w-s{width:140px}
+body.parent .w-m{width:220px;max-width:100%}
+body.parent .w-auto{width:auto}
+body.parent .grow{flex:1;min-width:240px}
+body.parent .inline-field{display:inline-block;margin:4px 6px 0 0}
+
+/* ---- Badges, tables, lists ---------------------------------------------------------------------------- */
+body.parent .badge{display:inline-block;padding:2px 9px;border-radius:999px;background:var(--surface-2);color:var(--muted);
+  border:1px solid var(--border);font-size:12px;font-weight:600;line-height:18px;vertical-align:1px}
+body.parent .badge.ok{background:var(--ok-soft);color:var(--ok-strong);border-color:transparent}
+body.parent .badge.warn{background:var(--warn-soft);color:var(--warn);border-color:transparent}
+body.parent .badge.danger{background:var(--danger-soft);color:var(--danger-strong);border-color:transparent}
+body.parent .badge.info{background:var(--info-soft);color:var(--primary-strong);border-color:transparent}
+body.parent .badge.std{background:var(--std-soft);color:var(--std);border-color:transparent;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+body.parent table{width:100%;border-collapse:collapse;font-size:14px}
+body.parent th{background:var(--surface-2);color:var(--muted);font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.04em}
+body.parent th,body.parent td{text-align:left;padding:10px 12px;border-bottom:1px solid var(--border);vertical-align:top}
+body.parent .table-wrap{overflow-x:auto;border:1px solid var(--border);border-radius:10px}
+body.parent .table-wrap table tr:last-child td{border-bottom:0}
+body.parent .card > table{border:1px solid var(--border);border-radius:10px;border-collapse:separate;border-spacing:0;overflow:hidden}
+body.parent .card > table tr:last-child td{border-bottom:0}
+body.parent .passage-preview{background:var(--surface-2);border:1px solid var(--border);border-radius:10px;color:var(--text)}
+body.parent .q-thumb{background:#fff;border:1px solid var(--border)}
+body.parent .test-result.ok{background:var(--ok-soft);color:var(--ok-strong)}
+body.parent .test-result.bad{background:var(--danger-soft);color:var(--danger-strong)}
+body.parent .game-art{display:block;border-radius:8px;object-fit:cover;margin-bottom:10px;background:var(--surface-2)}
+
+/* ---- Claude chats ------------------------------------------------------------------------------------- */
+body.parent .manager-head{align-items:center}
+body.parent .manager-head small b.spend{color:var(--text)}
+body.parent .chat-log{max-height:440px;gap:10px;padding:2px}
+body.parent .msg{font-size:14px;border-radius:14px}
+body.parent .msg.user{background:var(--primary-soft);color:var(--text)}
+body.parent .msg.assistant{background:var(--surface-2);color:var(--text);border:1px solid var(--border)}
+body.parent .msg.pending{color:var(--muted)}
+body.parent .msg.error{background:var(--danger-soft);color:var(--danger-strong);border-color:transparent}
+body.parent .msg.activity{background:none;border:0;color:var(--muted);font-size:12px}
+body.parent .msg.done{background:var(--ok-soft);color:var(--ok-strong);border:0}
+body.parent .quick{margin:12px 0 4px}
+body.parent .suggestion{background:var(--info-soft);border-left:3px solid var(--primary);border-radius:10px;padding:12px 14px;margin:12px 0;color:var(--text)}
+body.parent .suggestion p{margin:4px 0}
+body.parent .suggestion .row{margin:8px 0 0}
+body.parent .new-chat{margin-top:4px}
+body.parent .chat-form textarea{margin:4px 0 0}
+body.parent .chat-form .row{margin:8px 0}
+body.parent .routine-form + .routine-form{border-top:1px solid var(--border);margin-top:20px;padding-top:16px}
+body.parent .routine-form h3{margin-top:12px}
+body.parent code.token{display:inline-block;font-size:15px;background:var(--surface);padding:6px 10px;user-select:all}
+body.parent .review-card.fresh{outline:2px solid var(--ok);outline-offset:2px;animation:lg-fresh 4s ease forwards}
+@keyframes lg-fresh{0%,60%{outline-color:var(--ok)}100%{outline-color:transparent}}
+
+/* ---- Missions and questions --------------------------------------------------------------------------- */
+body.parent .mission-row h3 small{color:var(--muted)}
+body.parent .mission-edit summary,body.parent .add-method summary,body.parent .bank-group summary{color:var(--primary)}
+body.parent .day-pill span{border:1px solid var(--border-strong);background:var(--surface);font-size:14px;font-weight:600;padding:7px 12px}
+body.parent .day-pill input:checked + span{background:var(--primary);border-color:var(--primary);color:var(--on-primary)}
+body.parent .day-pill input:focus-visible + span{outline:3px solid var(--focus)}
+body.parent .questions-bar{gap:12px 16px}
+body.parent .add-method,body.parent .bank-group{border-top:1px solid var(--border)}
+body.parent .bank-item{border-bottom:1px dashed var(--border);padding:8px 0 10px}
+body.parent .picture-fields{border:1px solid var(--border)}
+
+/* Subject pills (Questions) and chips (Review): a dot or a count when something waits in Review */
+body.parent .subject-pills{gap:8px;margin:0}
+body.parent .pill-dot{display:inline-block;width:7px;height:7px;margin-left:6px;border-radius:50%;background:var(--warn)}
+body.parent button.pill.active .pill-dot{background:var(--on-primary)}
+body.parent .pill-n{display:inline-block;min-width:18px;margin-left:6px;padding:0 5px;border-radius:999px;background:var(--warn-soft);color:var(--warn);
+  font-size:11px;font-weight:700;line-height:18px;text-align:center}
+body.parent button.pill.active .pill-n{background:color-mix(in srgb,var(--on-primary) 22%,transparent);color:var(--on-primary)}
+
+/* Questions page */
+body.parent #questions .questions-bar{gap:8px 12px;align-items:center}
+body.parent #questions .questions-bar h2{font-size:20px;line-height:1.2;margin:0}
+body.parent #questions .questions-bar .button{margin-left:-10px}
+body.parent #questions > .subject-pills{margin-top:12px}
+body.parent .q-banner{display:flex;align-items:center;gap:10px 12px;flex-wrap:wrap;margin:0;padding:10px 12px 10px 16px;border-radius:12px;
+  background:var(--warn-soft);color:var(--text);border:1px solid color-mix(in srgb,var(--warn) 30%,transparent);font-size:14px}
+body.parent .q-banner > .icon{flex:none;color:var(--warn)}
+body.parent .q-banner > span{flex:1;min-width:200px}
+body.parent .q-overview{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:16px}
+body.parent .q-subject{display:flex;flex-direction:column;padding:16px 18px}
+body.parent .q-subject .t-head{margin-bottom:6px}
+body.parent .q-subject h3{margin:0;font-size:16px}
+body.parent .q-stats{display:flex;flex-wrap:wrap;gap:4px 14px;margin:0 0 12px!important;font-size:13px;color:var(--muted)}
+body.parent .q-stats b{color:var(--text);font-size:15px;font-variant-numeric:tabular-nums}
+body.parent .q-subject-foot{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:auto 0 0!important}
+body.parent .q-subject-foot .button{margin-left:auto}
+/* a subject's page: Add questions on the left, its Claude manager on the right; All: Add questions alone */
+body.parent .q-layout{display:grid;grid-template-columns:minmax(0,1fr);gap:20px;align-items:start}
+body.parent .q-layout:has(> .q-managers > .manager:not([hidden])){grid-template-columns:minmax(0,7fr) minmax(0,5fr)}
+body.parent .q-managers:not(:has(> .manager:not([hidden]))){display:none}
+body.parent .q-managers .manager .t-head{margin-bottom:4px}
+body.parent .q-managers .manager h2{font-size:17px;margin:0}
+body.parent .q-managers .chat-log{max-height:min(440px,45vh)}
+body.parent .q-managers .chat-log:empty{display:none}
+body.parent .q-managers .chat-form .row{align-items:center}
+body.parent .m-waiting{margin:8px 0!important}
+body.parent .q-add .add-method:first-of-type{margin-top:8px}
+@media (min-width:1024px) and (min-height:820px){
+  body.parent .q-managers{position:sticky;top:92px}
+}
+@media (max-width:1023px){
+  body.parent .q-layout:has(> .q-managers > .manager:not([hidden])){grid-template-columns:minmax(0,1fr)}
+  body.parent .q-managers{order:-1}  /* on a phone, the subject's Claude comes first */
+}
+@media (max-width:759px){
+  /* the subject pills scroll sideways in one line instead of taking three */
+  body.parent .subject-pills{flex-wrap:nowrap;overflow-x:auto;margin-left:-16px!important;margin-right:-16px!important;padding:2px 16px;scrollbar-width:none}
+  body.parent .subject-pills::-webkit-scrollbar{display:none}
+  body.parent .subject-pills .pill{flex:none}
+  body.parent .rv-head .subject-pills{width:calc(100% + 32px)}
+}
+
+/* Review: one inbox of draft sets and Claude's suggestions */
+body.parent #review{max-width:1360px}
+body.parent .rv-head{display:flex;flex-wrap:wrap;align-items:center;gap:10px 16px}
+body.parent .rv-count{margin:0;flex:1 1 220px;color:var(--muted);font-size:14px}
+body.parent .rv-count b{color:var(--text)}
+body.parent .empty-state{display:flex;flex-direction:column;align-items:center;gap:8px;padding:40px 20px;text-align:center;color:var(--muted)}
+body.parent .empty-state .icon{width:28px;height:28px}
+body.parent .empty-state p{margin:0 0 4px!important}
+body.parent .rv-none{margin:0!important}
+body.parent .review-card{padding:0;overflow:clip}
+body.parent .rv-card-head{position:sticky;top:72px;z-index:5;display:flex;flex-wrap:wrap;align-items:center;gap:12px 16px;padding:16px 20px;
+  background:var(--surface);border-bottom:1px solid var(--border);border-radius:14px 14px 0 0}
+body.parent .rv-title{flex:1 1 260px;min-width:0}
+body.parent .rv-title h3{margin:0;font-size:17px}
+body.parent .rv-meta{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:6px 0 0!important;font-size:13px;color:var(--muted)}
+body.parent .rv-actions{display:flex;flex-wrap:wrap;gap:8px}
+body.parent .rv-actions form{margin:0}
+body.parent .review-card > .hintline{margin:12px 20px 0}
+body.parent .rv-passage{margin:12px 20px 0;padding:4px 14px 10px;border:1px solid var(--border);border-radius:12px}
+body.parent .rv-passage .passage-preview{max-height:300px}
+body.parent .rv-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(360px,100%),1fr));gap:12px;padding:16px 20px 20px}
+body.parent .rv-q{display:flex;flex-direction:column;min-width:0;padding:14px 16px;border:1px solid var(--border);border-radius:12px;background:var(--surface-2)}
+body.parent .rv-q .q-thumb{max-width:100%;margin:0 0 10px}
+body.parent .rv-badges{display:flex;flex-wrap:wrap;gap:4px;margin:0 0 6px!important}
+body.parent .rv-prompt{margin:0 0 8px!important;font-size:16px;font-weight:600;line-height:1.35;overflow-wrap:anywhere}
+body.parent .rv-facts{margin:0 0 4px!important;font-size:14px;line-height:1.55;overflow-wrap:anywhere}
+body.parent .rv-facts b{color:var(--muted);font-weight:600}
+body.parent .rv-facts q{font-style:italic}
+body.parent .rv-q-actions{margin:auto 0 0;padding-top:8px}
+body.parent .rv-q .picture-tools{margin-top:2px}
+body.parent .rv-sugs .suggestion ul{margin:6px 0;font-size:14px}
+body.parent a.badge.warn{text-decoration:none}
+body.parent a.badge.warn:hover{text-decoration:underline}
+@media (max-width:759px){
+  body.parent .rv-card-head{position:static;padding:14px 16px}
+  body.parent .rv-actions{width:100%}
+  body.parent .rv-actions form,body.parent .rv-actions button{flex:1}
+  body.parent .rv-grid{padding:12px 16px 16px}
+  body.parent .review-card > .hintline,body.parent .rv-passage{margin-left:16px;margin-right:16px}
+}
+
+/* ---- School ------------------------------------------------------------------------------------------- */
+/* The newsletter link on top; then Coming up and This week in class (left), your to-dos and his calendar (right). */
+body.parent #school{max-width:1360px}
+body.parent .sc-read .t-head{margin-bottom:14px}
+body.parent .sc-read-form{margin:0;align-items:center}
+body.parent .sc-read-form input.grow{min-height:48px;margin:0}
+body.parent .sc-read .hintline{margin:10px 0 0}
+body.parent .sc-grid{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);gap:20px;align-items:start}
+body.parent .sc-left,body.parent .sc-right{display:grid;gap:20px;align-content:start;min-width:0}
+body.parent .sc-list{margin:0}
+body.parent .sc-list li{display:flex;align-items:center;gap:8px 12px;flex-wrap:nowrap;margin:0;padding:10px 0;border-top:1px solid var(--border);border-radius:0;background:none;font-size:15px}
+body.parent .sc-list li:first-child{border-top:0;padding-top:4px}
+body.parent .sc-list .date{flex:none;width:112px;min-width:0;font-size:13px;font-weight:700;color:var(--muted);font-variant-numeric:tabular-nums}
+body.parent .sc-list .date small{display:block;font-weight:500}
+body.parent .sc-list .what{flex:1;min-width:0;overflow-wrap:anywhere}
+body.parent .sc-list .what small{font-size:13px}
+body.parent .sc-list .what small.sc-why{display:block;margin-top:2px;color:var(--warn);font-weight:600}
+body.parent .sc-tags{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:6px}
+body.parent .sc-list form{margin:0}
+body.parent :is(button,.button).sc-remove{min-height:30px;padding:0 8px;color:var(--muted);font-weight:600}
+body.parent :is(button,.button).sc-remove:hover{background:var(--danger-soft);color:var(--danger-strong)}
+/* Family Hub keeps the school dates: more tags per date, so they go under the title */
+body.parent .sc-list.sc-hub li{display:grid;grid-template-columns:112px minmax(0,1fr) auto;grid-template-areas:"date what act" "date tags act";align-items:start;gap:6px 12px}
+body.parent .sc-hub .date{grid-area:date;width:auto}
+body.parent .sc-hub .what{grid-area:what}
+body.parent .sc-hub .sc-tags{grid-area:tags;justify-content:flex-start}
+body.parent .sc-hub li > form,body.parent .sc-hub .sc-elsewhere{grid-area:act;align-self:center}
+body.parent .sc-elsewhere{max-width:96px;text-align:right;line-height:1.3}
+body.parent .sc-todos .what{display:flex;flex-direction:column;align-items:flex-start;gap:3px}
+body.parent .sc-todos .what small{display:block}
+body.parent .sc-todos li.done .what b{text-decoration:line-through;color:var(--muted);font-weight:500}
+body.parent .sc-todos li.done .what{opacity:1;text-decoration:none}
+body.parent button.tick{width:24px;height:24px;min-height:0;padding:0;border-radius:7px;background:var(--surface);border:2px solid var(--border-strong);color:var(--on-primary);font-size:14px;line-height:1}
+body.parent button.tick:hover{border-color:var(--ok);background:var(--ok-soft)}
+body.parent li.done button.tick{background:var(--ok);border-color:var(--ok)}
+body.parent .sc-topic{display:flex;gap:4px 16px;margin:0!important;padding:12px 0;border-top:1px solid var(--border);font-size:15px}
+body.parent .t-head + .sc-topic{border-top:0;padding-top:4px}
+body.parent .sc-topic b{flex:none;width:150px}
+body.parent .sc-topic span{flex:1;min-width:0}
+/* His calendar: the "Coming up" card as his screen shows it, in the page's colours */
+body.parent .sc-kid{padding:12px 14px;border-radius:14px;background:color-mix(in srgb,var(--primary) 7%,var(--surface));
+  border:2px solid color-mix(in srgb,var(--primary) 26%,var(--surface));font-size:14px;font-weight:600}
+body.parent .sc-kid-over{margin:0 0 4px!important;font-size:11px;font-weight:800;letter-spacing:.06em;text-transform:uppercase;color:var(--warn)}
+body.parent .sc-kid ul{list-style:none;padding:0;margin:0}
+body.parent .sc-kid li{margin:6px 0 0}
+body.parent .sc-when{display:inline-block;padding:1px 8px;border-radius:999px;background:var(--primary);color:var(--on-primary);font-size:11px;font-weight:700;vertical-align:1px}
+body.parent .sc-his .hintline{margin:10px 0 0}
+/* Add a date or to-do */
+body.parent .sc-add-grid{display:grid;grid-template-columns:minmax(110px,150px) minmax(150px,180px) minmax(0,1fr) 110px;gap:0 16px;align-items:end}
+body.parent .sc-add-full{grid-column:1/-1}
+body.parent .sc-add-foot{margin:0;align-items:center}
+body.parent .sc-add-foot label{margin:0}
+body.parent .sc-add-foot button{margin-left:auto}
+body.parent .sc-add .hintline{margin:10px 0 0}
+/* A newsletter to check: like a draft set in Review, with Save always in reach at the bottom */
+body.parent .sc-check{padding:0;overflow:clip;border-left:4px solid var(--warn)}
+body.parent .sc-check-head{padding:18px 20px 14px;border-bottom:1px solid var(--border)}
+body.parent .sc-check-head h2{margin:0;font-size:18px}
+body.parent .sc-check-head h2 small{font-size:14px;font-weight:500}
+body.parent .sc-check-head .rv-meta{margin-top:8px!important}
+body.parent .sc-summary{margin:10px 0 0!important;font-size:14px;color:var(--muted)}
+body.parent .sc-check-body{padding:0 20px}
+body.parent .sc-part{padding:16px 0;border-top:1px solid var(--border)}
+body.parent .sc-part:first-of-type{border-top:0}
+body.parent .sc-part h3{margin:0 0 10px;font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.05em}
+body.parent .sc-part .table-wrap{margin:0}
+body.parent .sc-part .check-list{margin:0;gap:2px}
+body.parent .sc-part .check-list label{margin:4px 0}
+body.parent .sc-part .hintline{margin:10px 0 0}
+body.parent .sc-words{margin:0 0 8px!important;font-size:15px;font-weight:600}
+body.parent .sc-vocab{margin:0 0 8px;font-size:14px}
+body.parent label.sc-count{display:flex;align-items:center;gap:8px;margin:10px 0 0}
+body.parent label.sc-count input{margin:0}
+body.parent .sc-check-body > .hintline{margin:0 0 12px}
+body.parent .sc-check-foot{position:sticky;bottom:0;z-index:4;display:flex;flex-wrap:wrap;align-items:center;gap:10px 12px;padding:12px 20px;
+  background:var(--surface-2);border-top:1px solid var(--border)}
+body.parent .sc-check-foot form{margin:0}
+body.parent .sc-check-foot .t-meta{margin-left:auto}
+body.parent .review-table input:not([type=checkbox]),body.parent .review-table select{margin:0}
+body.parent .review-table td{font-size:14px}
+/* Dates to check. Wide: a table with fixed widths for the date, "Goes on" (its longest choice whole) and "Remind me"
+   (one line), What and "What he sees" sharing the rest. Narrower: each date is a small card, its parts side by side
+   where they fit and under each other on a phone (app.css starts that below 700px, in light colours: these are the
+   theme's). */
+@media (min-width:1280px){
+  body.parent .review-table{table-layout:fixed}
+  body.parent .review-table .sc-c-date{width:118px}
+  body.parent .review-table .sc-c-goes{width:236px}
+  body.parent .review-table .sc-c-sees{width:28%}
+  body.parent .review-table .sc-c-remind{width:112px}
+  body.parent .review-table th{white-space:nowrap}
+  body.parent .review-table select{width:100%}
+  body.parent .review-table input:not([type=checkbox]){min-width:0;width:100%}
+  body.parent .review-table .sc-remind{text-align:center}
+}
+@media (max-width:1279px){
+  body.parent .sc-part .table-wrap{overflow:visible;border:0;border-radius:0}
+  body.parent .review-table,body.parent .review-table tbody{display:block;width:100%}
+  body.parent .review-table colgroup,body.parent .review-table thead{display:none}
+  body.parent .review-table tr{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(190px,100%),1fr));gap:8px 16px;margin:0 0 12px;
+    padding:12px 14px;border-radius:12px;background:var(--surface-2);border:1px solid var(--border);color:var(--text)}
+  body.parent .review-table td{display:block;width:auto;min-width:0;padding:0;border:0}
+  body.parent .review-table td::before{content:attr(data-label);display:block;margin-bottom:2px;font-size:12px;font-weight:700;color:var(--muted)}
+  body.parent .review-table input:not([type=checkbox]),body.parent .review-table select{min-width:0;width:100%}
+}
+@media (max-width:1023px){
+  body.parent .sc-grid{grid-template-columns:minmax(0,1fr);gap:16px}
+  body.parent .sc-left,body.parent .sc-right{display:contents}
+  body.parent .sc-upcoming{order:1}
+  body.parent .sc-todos{order:2}
+  body.parent .sc-his{order:3}
+  body.parent .sc-week{order:4}
+}
+@media (max-width:759px){
+  body.parent .sc-read-form button{width:100%}
+  body.parent .sc-list li{flex-wrap:wrap}
+  body.parent .sc-upcoming .sc-list .date{width:100%}
+  body.parent .sc-upcoming .sc-tags{justify-content:flex-start}
+  body.parent .sc-list.sc-hub li{grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"date act" "what what" "tags tags"}
+  body.parent .sc-topic{flex-direction:column}
+  body.parent .sc-topic b{width:auto}
+  body.parent .sc-week .t-head .t-right{margin-left:0}
+  body.parent .sc-add-grid{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+  body.parent .sc-add-grid .sc-add-wide{grid-column:1/-1}
+  body.parent .sc-add-foot button{width:100%;margin-left:0}
+  body.parent .sc-check-head,body.parent .sc-check-body{padding-left:16px;padding-right:16px}
+  body.parent .sc-check-foot{bottom:calc(64px + env(safe-area-inset-bottom));padding:10px 16px}
+  body.parent .sc-check-foot .t-meta{margin-left:0;flex-basis:100%}
+}
+
+/* ---- Progress ----------------------------------------------------------------------------------------- */
+/* The weekly report (tiles and the day table, the part that prints), then Skills and the times-table grid. */
+body.parent .p-report > * + *{margin-top:16px}
+body.parent .p-head{display:flex;align-items:flex-end;gap:12px 16px;flex-wrap:wrap}
+body.parent .p-head h2{margin:0;font-size:20px}
+body.parent .p-period{margin:4px 0 0!important;color:var(--muted);font-size:14px}
+body.parent .p-head button{margin-left:auto}
+body.parent .p-tiles{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:16px}
+body.parent .t-big.p-small{font-size:18px;line-height:1.3;white-space:normal;margin:10px 0 6px!important}
+/* "Tue Nov 24 – Tue Dec 1": each date stays whole, the line breaks only between them */
+body.parent .p-date{white-space:nowrap}
+body.parent .t-big.p-warn{color:var(--warn)}
+body.parent .t-tile .t-meta a{text-decoration:none;font-weight:600}
+body.parent .t-tile .t-meta a:hover{text-decoration:underline}
+body.parent .p-days .t-head{margin-bottom:12px}
+body.parent th.num,body.parent td.num{text-align:right;font-variant-numeric:tabular-nums}
+body.parent .p-more{display:grid;grid-template-columns:minmax(0,7fr) minmax(0,5fr);gap:20px;align-items:start}
+body.parent .p-counts{display:flex;flex-wrap:wrap;gap:6px;justify-content:flex-end}
+/* the whole list, in the page's own scroll (a box of its own hid the Mastered rows) */
+body.parent .p-skills{overflow-x:auto}
+body.parent .p-skills td{font-size:14px;vertical-align:middle}
+body.parent a.p-skill{color:var(--text);text-decoration:none}
+body.parent a.p-skill:hover{color:var(--primary);text-decoration:underline}
+body.parent .p-rate{white-space:nowrap}
+body.parent .p-rate progress.t-bar{display:inline-block;width:64px;margin:0 8px 0 0;vertical-align:middle}
+body.parent .p-none{color:var(--muted)}
+body.parent .p-phone,body.parent .p-narrow{display:none}
+body.parent .p-facts .facts-grid-wrap{margin:4px 0 0}
+/* the grid fills its card (up to a comfortable size), in equal columns, on any screen */
+body.parent .facts-grid{width:100%;max-width:520px;table-layout:fixed;border-collapse:separate;border-spacing:4px}
+body.parent .facts-grid th{color:var(--muted);width:auto;padding:0;border:0;background:none;text-align:center;font-size:12px;letter-spacing:0}
+body.parent .facts-grid td.fact{width:auto;min-width:0;height:24px;padding:0;border:0;border-radius:5px}
+body.parent .facts-key{font-size:13px;color:var(--muted);gap:8px 16px}
+body.parent .fact.known{background:var(--fact-known)}
+body.parent .fact.learning{background:var(--fact-learning)}
+body.parent .fact.missed{background:var(--fact-missed)}
+body.parent .fact.new{background:var(--fact-new)}
+@media (max-width:1279px){
+  body.parent .p-tiles{grid-template-columns:repeat(3,minmax(0,1fr))}
+  body.parent .p-more{grid-template-columns:minmax(0,1fr)}
+}
+@media (max-width:759px){
+  body.parent .p-tiles{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+  body.parent .p-tiles .t-tile:nth-child(3){grid-column:1/-1;order:5}
+  body.parent .p-head button{margin-left:0}
+  body.parent .p-days :is(th,td){padding:10px 6px}
+  body.parent .p-days .p-wide{display:none}
+  body.parent .p-days .p-narrow{display:inline}
+  body.parent .p-days td:first-child{white-space:nowrap}
+  /* Skills: each skill is a small block (name, then status, first try and mastered on one line) */
+  body.parent .p-skills{max-height:none;border:0;border-radius:0}
+  body.parent .p-skills thead{display:none}
+  body.parent .p-skills :is(table,tbody){display:block}
+  body.parent .p-skills tr{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;padding:12px 0;border-top:1px solid var(--border)}
+  body.parent .p-skills tr:first-child{border-top:0;padding-top:0}
+  body.parent .p-skills td{display:block;padding:0;border:0}
+  body.parent .p-skills td:first-child{flex-basis:100%}
+  body.parent .p-skills td.num{margin-left:auto;color:var(--muted);font-size:13px}
+  body.parent .p-skills .p-phone{display:inline;color:var(--muted);font-size:13px}
+  body.parent .facts-grid{border-spacing:3px}
+  body.parent .facts-grid td.fact{height:20px;border-radius:4px}
+}
+
+/* ---- Activity ----------------------------------------------------------------------------------------- */
+body.parent .a-tools{display:grid;gap:12px;margin:0 0 8px}
+body.parent .a-search{position:relative;display:block;margin:0}
+body.parent .a-search .icon{position:absolute;left:12px;top:50%;width:18px;height:18px;transform:translateY(-50%);color:var(--muted);pointer-events:none}
+body.parent .a-search input{margin:0;padding-left:40px}
+body.parent .a-chips{display:flex;flex-wrap:wrap}
+body.parent .a-day + .a-day{margin-top:8px}
+body.parent .a-day-head{position:sticky;top:72px;z-index:2;margin:0;padding:12px 0 6px;background:var(--surface);
+  font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.05em;border-bottom:1px solid var(--border)}
+body.parent .a-row{display:flex;align-items:center;gap:12px;margin:0!important;padding:8px 0;border-top:1px solid var(--border);font-size:14px}
+body.parent .a-day-head + .a-row{border-top:0}
+body.parent .a-ic{flex:none;width:28px;height:28px;border-radius:8px;display:grid;place-items:center;background:var(--surface-2);color:var(--muted)}
+body.parent .a-ic .icon{width:16px;height:16px}
+body.parent .a-ic.a-him{background:var(--ok-soft);color:var(--ok-strong)}
+body.parent .a-ic.a-parent{background:var(--primary-soft);color:var(--primary-strong)}
+body.parent .a-ic.a-claude{background:var(--std-soft);color:var(--std)}
+body.parent .a-ic.a-games,body.parent .a-ic.a-switch{background:var(--warn-soft);color:var(--warn)}
+body.parent .a-ic.a-system{background:var(--danger-soft);color:var(--danger-strong)}
+body.parent .a-msg{flex:1;min-width:0;overflow-wrap:anywhere}
+body.parent .a-row time{flex:none;color:var(--muted);font-size:13px;font-variant-numeric:tabular-nums}
+body.parent .a-none{margin:16px 0 0!important}
+body.parent .a-more{margin:14px 0 0!important;text-align:center}
+@media (max-width:759px){
+  body.parent .a-day-head{top:56px}
+  body.parent .a-chips{flex-wrap:nowrap}
+  body.parent .a-row{align-items:flex-start}
+}
+
+/* ---- Chips: small status words ("Done", "his calendar", "on until 07:00") ------------------------------------- */
+body.parent .chip{display:inline-flex;align-items:center;gap:6px;min-height:24px;padding:0 10px;border-radius:999px;background:var(--surface-2);
+  color:var(--muted);border:1px solid var(--border);font-size:12px;font-weight:600;line-height:1.2;white-space:nowrap;text-decoration:none;vertical-align:middle}
+body.parent .chip.ok{background:var(--ok-soft);color:var(--ok-strong);border-color:transparent}
+body.parent .chip.warn{background:var(--warn-soft);color:var(--warn);border-color:transparent}
+body.parent .chip.info{background:var(--info-soft);color:var(--primary-strong);border-color:transparent}
+body.parent .chip.danger{background:var(--danger-soft);color:var(--danger-strong);border-color:transparent}
+body.parent a.chip:hover{border-color:var(--primary);color:var(--primary-strong)}
+
+/* ---- Today ---------------------------------------------------------------------------------------------- */
+body.parent #today{max-width:1360px}
+body.parent .t-grid{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:20px;align-items:start}
+body.parent .t-left,body.parent .t-right-col{display:grid;grid-template-columns:minmax(0,1fr);gap:20px;align-content:start;min-width:0}
+body.parent .t-left{grid-column:span 8}
+body.parent .t-right-col{grid-column:span 4}
+body.parent :is(.t-tiles,.t-alert,.t-needs,.t-acts){grid-column:1/-1}
+body.parent .t-head{display:flex;align-items:center;flex-wrap:wrap;gap:8px 10px;margin:0 0 12px}
+body.parent .t-head h2{margin:0;font-size:17px}
+body.parent .t-head .t-right{margin-left:auto}
+body.parent .t-head form{margin:0}
+body.parent .t-calm{margin:0;color:var(--muted);font-size:14px}
+body.parent .t-foot{margin:10px 0 0;font-size:13px;font-weight:600}
+body.parent .t-foot a,body.parent .t-calm a{text-decoration:none}
+body.parent .t-foot a:hover,body.parent .t-calm a:hover{text-decoration:underline}
+
+/* Status tiles: status only, no buttons; most open the page where that thing is set up. */
+body.parent .t-tiles{display:grid;grid-template-columns:1.4fr repeat(4,minmax(0,1fr));gap:16px}
+body.parent .t-tile{padding:16px 18px;min-width:0;color:var(--text);text-decoration:none;transition:border-color .15s ease}
+body.parent a.t-tile:hover{border-color:var(--border-strong)}
+body.parent .t-tile p{margin:0}
+body.parent .t-over{font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.05em}
+body.parent .t-big{font-size:32px;font-weight:700;line-height:1.15;font-variant-numeric:tabular-nums;margin:6px 0 2px!important;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+body.parent .t-big.danger{color:var(--danger-strong)}
+body.parent .t-meta{font-size:13px;color:var(--muted)}
+body.parent .t-live{display:flex;align-items:center;gap:10px;font-size:17px;font-weight:600;margin:10px 0 4px!important;min-width:0}
+body.parent .t-chip{margin:12px 0 8px!important}
+body.parent .t-dot{display:inline-block;flex:none;width:9px;height:9px;border-radius:50%;background:var(--muted);box-shadow:0 0 0 4px var(--surface-2)}
+body.parent .t-dot.ok{background:var(--ok);box-shadow:0 0 0 4px var(--ok-soft)}
+body.parent .t-dot.warn{background:var(--warn);box-shadow:0 0 0 4px var(--warn-soft)}
+body.parent .t-dot.info{background:var(--primary);box-shadow:0 0 0 4px var(--primary-soft)}
+body.parent .chip .t-dot{width:7px;height:7px;box-shadow:none}
+body.parent progress.t-bar{display:block;width:100%;height:6px;margin-top:10px;border:0;border-radius:6px;background:var(--border);color:var(--primary);-webkit-appearance:none;appearance:none;overflow:hidden}
+body.parent progress.t-bar::-webkit-progress-bar{background:var(--border);border-radius:6px}
+body.parent progress.t-bar::-webkit-progress-value{background:var(--primary);border-radius:6px}
+body.parent progress.t-bar::-moz-progress-bar{background:var(--primary);border-radius:6px}
+body.parent progress.t-bar.ok::-webkit-progress-value{background:var(--ok)}
+body.parent progress.t-bar.ok::-moz-progress-bar{background:var(--ok)}
+body.parent progress.t-bar.danger::-webkit-progress-value{background:var(--danger)}
+body.parent progress.t-bar.danger::-moz-progress-bar{background:var(--danger)}
+body.parent .t-alert{display:flex;align-items:flex-start;gap:10px;margin:0;padding:12px 16px;border-radius:12px;background:var(--danger-soft);
+  color:var(--danger-strong);border:1px solid color-mix(in srgb,var(--danger) 30%,transparent)}
+
+/* Needs you: one row per answer he's waiting for, with its buttons on the right */
+body.parent .t-needs{border-left:4px solid var(--warn);padding:14px 20px}
+body.parent .t-needs.is-empty{border-left-color:var(--ok)}
+body.parent .t-needs.is-empty .t-head{margin:0 0 4px}
+body.parent .t-need{display:flex;align-items:center;gap:12px;padding:10px 0;border-top:1px solid var(--border)}
+body.parent .t-ic{width:32px;height:32px;flex:none;border-radius:9px;display:grid;place-items:center;background:var(--surface-2);font-size:16px}
+body.parent .t-txt{flex:1;min-width:0;margin:0!important}
+body.parent .t-btns{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:0}
+body.parent .t-btns form{margin:0}
+body.parent .t-btns select{width:auto;margin:0}
+
+/* Today's missions and routines */
+body.parent .t-mrow{display:flex;align-items:center;gap:8px 12px;padding:9px 0;border-top:1px solid var(--border)}
+body.parent .t-mrow p{margin:0}
+body.parent .t-name{flex:none;width:180px;font-weight:600}
+body.parent .t-story{flex:1;min-width:0;color:var(--muted);font-size:13px}
+body.parent .t-story b{color:var(--text)}
+body.parent .t-reopen{margin:0}
+body.parent .t-routines{margin-top:10px;border-top:1px solid var(--border-strong)}
+body.parent .t-routines .t-mrow:first-child{border-top:0}
+
+/* Quick controls */
+body.parent .t-ctl{padding:12px 0;border-top:1px solid var(--border)}
+body.parent .t-ctl:last-child{padding-bottom:0}
+body.parent .t-lbl{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;margin:0 0 8px!important;font-size:13px;font-weight:600;color:var(--muted)}
+body.parent .t-ctl .hintline{margin:8px 0 0}
+body.parent .t-ctl .t-foot{margin-top:6px}
+body.parent button.t-lg{min-height:48px;padding:0 20px;font-size:15px}
+
+/* Claude */
+body.parent .home-claude .manager-head{justify-content:flex-start}
+body.parent .t-spend b.spend{color:inherit}
+body.parent .t-suggested{margin:12px 0}
+body.parent .t-suggested h3{margin:0 0 6px;font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.05em}
+body.parent .t-suggested .suggestion{margin:8px 0}
+body.parent .home-claude .chat-log:empty{display:none}
+body.parent .home-claude .chat-form .row{align-items:center}
+body.parent .t-keys{font-size:12px}
+body.parent .msg.done a{color:inherit;font-weight:700;margin-left:6px}
+
+/* His screen: a 16:9 frame that holds the screenshot once one is taken */
+body.parent .t-shot{aspect-ratio:16/9;display:grid;place-items:center;overflow:hidden;border-radius:10px;background:var(--surface-2);border:1px dashed var(--border-strong)}
+body.parent .t-shot:has(#screen-image:not([hidden])){border-style:solid;background:#000}
+body.parent .t-shot:has(#screen-image:not([hidden])) .t-shot-empty{display:none}
+body.parent .t-shot #screen-image{width:100%;height:100%;max-width:none;margin:0;border:0;border-radius:0;object-fit:contain}
+body.parent .t-shot-empty .icon{width:40px;height:40px;color:var(--muted);stroke-width:1.25}
+body.parent .t-screen .hintline{margin:10px 0 0}
+body.parent #screen-save{margin-top:10px}
+
+/* Coming up at school, Latest activity */
+body.parent .t-ev{display:flex;align-items:center;gap:8px 12px;padding:10px 0;border-top:1px solid var(--border);font-size:14px}
+body.parent .t-d{flex:none;width:92px;font-size:13px;font-weight:700;color:var(--muted)}
+body.parent .t-w{flex:1;min-width:0}
+body.parent .t-act{display:flex;gap:14px;margin:0!important;padding:8px 0;border-top:1px solid var(--border);font-size:14px}
+body.parent .t-act time{flex:none;min-width:72px;color:var(--muted);white-space:nowrap;font-variant-numeric:tabular-nums}
+
+@media (max-width:1279px){
+  body.parent .t-left{grid-column:span 7}
+  body.parent .t-right-col{grid-column:span 5}
+  body.parent .t-tiles{grid-template-columns:repeat(4,minmax(0,1fr))}
+  body.parent .t-now{grid-column:1/-1}
+  body.parent .t-now .t-live{margin-top:6px!important}
+}
+/* One column below 1024px, in the order a parent on the go wants: status, what waits, the buttons, the rest. */
+@media (max-width:1023px){
+  body.parent .t-grid{grid-template-columns:minmax(0,1fr);gap:16px}
+  body.parent .t-left,body.parent .t-right-col{display:contents}
+  body.parent .t-tiles{order:1}
+  body.parent .t-alert{order:2}
+  body.parent .t-needs{order:3}
+  body.parent .t-controls{order:4}
+  body.parent .t-missions{order:5}
+  body.parent .t-screen{order:6}
+  body.parent .home-claude{order:7}
+  body.parent .t-school{order:8}
+  body.parent .t-acts{order:9}
+}
+@media (max-width:759px){
+  body.parent .t-tiles{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+  body.parent .t-tile{padding:14px}
+  body.parent .t-big{font-size:26px}
+  body.parent .t-need{flex-wrap:wrap}
+  body.parent .t-need .t-txt{flex-basis:calc(100% - 44px)}
+  body.parent .t-need .t-btns{flex-basis:100%}
+  body.parent .t-mrow{flex-wrap:wrap}
+  body.parent .t-name{width:auto;flex:1}
+  body.parent .t-story{order:3;flex-basis:100%}
+  body.parent .home-claude .chat-log{max-height:50vh}
+  body.parent .t-keys{display:none}
+  body.parent .t-act{gap:10px}
+  body.parent .t-act time{min-width:0}
+}
+
+/* ---- Setup pages (Rewards & time, Websites & YouTube, Bedtime & routines, Claude, Phone alerts, Kiosk & Pi) ---------- */
+/* One line of live state under the page title, then cards named after what they control. */
+body.parent .status-strip{display:flex;flex-wrap:wrap;gap:6px;margin:0}
+body.parent .s-head{display:flex;align-items:center;flex-wrap:wrap;gap:8px 10px;margin:0 0 12px}
+body.parent .s-head h2,body.parent .s-head h3{margin:0}
+body.parent .s-head h2{font-size:18px}
+body.parent .s-status{margin:0 0 12px!important;font-size:14px;color:var(--muted)}
+body.parent .s-warn{display:flex;align-items:flex-start;gap:8px;margin:0 0 12px!important;padding:10px 12px;border-radius:10px;background:var(--warn-soft);color:var(--text);font-size:14px}
+body.parent .s-warn .icon{color:var(--warn);width:18px;height:18px;margin-top:1px}
+body.parent .s-well{margin:14px 0 0;padding:10px 14px;border-radius:10px;background:var(--surface-2);border:1px solid var(--border);font-size:14px;overflow-wrap:anywhere}
+body.parent .s-well p{margin:4px 0}
+body.parent .s-actions{margin:16px 0 0}
+body.parent .unit{color:var(--muted);font-size:14px;font-weight:600}
+/* Setting row: what it is on the left, the control on the right, a line between rows */
+body.parent .set-row{display:flex;align-items:center;justify-content:space-between;gap:10px 24px;flex-wrap:wrap;margin:0;padding:14px 0;border-top:1px solid var(--border)}
+body.parent .s-head + .set-row,body.parent .set-row-flush,body.parent .alerts-form > .set-row:first-of-type{border-top:0;padding-top:4px}
+body.parent .set-row-flush{padding:0}
+body.parent .set-text{flex:1 1 260px;min-width:0;display:flex;flex-direction:column}
+body.parent .set-text label,body.parent .set-text > b{font-size:15px;font-weight:600;margin:0}
+body.parent .set-text .hintline,body.parent .set-text small{margin:2px 0 0;font-size:13px;color:var(--muted);font-weight:400}
+body.parent .set-ctl{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+body.parent .set-ctl :is(input,select){margin:0}
+body.parent .set-ctl-wide{flex:1 1 340px}
+body.parent .set-ctl-wide input{flex:1;min-width:180px}
+body.parent label.set-check{cursor:pointer}
+body.parent label.set-check input[type=checkbox]{margin:0}
+/* Fields side by side where there's room */
+body.parent .field-row{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(180px,100%),1fr));gap:0 16px;align-items:end}
+body.parent .field-end{display:flex;align-items:flex-end;padding-bottom:14px}
+body.parent .field-end button{width:100%}
+/* "How this works": long help folds away so every card's controls show first */
+body.parent details.explain{margin:14px 0 0;border-top:1px solid var(--border);padding-top:4px}
+body.parent details.explain summary{font-size:13px;color:var(--muted);padding:6px 0}
+body.parent details.explain summary:hover{color:var(--primary)}
+body.parent details.explain p{font-size:14px;color:var(--muted);margin:6px 0}
+body.parent fieldset.plain{border:0;padding:0;margin:14px 0}
+body.parent fieldset.plain legend{padding:0;margin-bottom:6px;font-size:13px;color:var(--muted);text-transform:uppercase;letter-spacing:.05em}
+body.parent .check-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(260px,100%),1fr));gap:0 16px}
+body.parent .check-grid label{margin:6px 0}
+body.parent .option-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr));gap:10px}
+body.parent label.option-card{display:flex;align-items:flex-start;gap:4px;margin:0;padding:12px 14px;border:1px solid var(--border-strong);border-radius:12px;cursor:pointer;background:var(--surface)}
+body.parent label.option-card input{margin-top:2px}
+body.parent label.option-card span{display:flex;flex-direction:column;gap:2px}
+body.parent label.option-card small{font-size:13px;font-weight:400}
+body.parent label.option-card:has(input:checked){border-color:var(--primary);background:var(--primary-soft);box-shadow:inset 0 0 0 1px var(--primary)}
+/* Star goals */
+body.parent .goal-rows{margin:0}
+body.parent .goal-rows li{display:flex;align-items:center;gap:8px 16px;margin:0;padding:12px 0;border-top:1px solid var(--border)}
+body.parent .goal-rows li:first-child{border-top:0;padding-top:0}
+body.parent .goal-main{flex:1;min-width:0}
+body.parent .goal-name{margin:0!important;display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px}
+body.parent .goal-cost{color:var(--muted);font-size:14px;font-variant-numeric:tabular-nums}
+body.parent .goal-rows progress.t-bar{margin-top:8px;max-width:420px}
+body.parent .goal-rows form{margin:0}
+body.parent .goal-add{margin-top:16px;padding-top:14px;border-top:1px solid var(--border)}
+body.parent .goal-add > label.grow{flex:1 1 220px}
+/* Weekend time bank: the tick box, "Save at most [ 60 ] minutes" and Save on one middle line */
+body.parent #time-bank form.row{align-items:center}
+body.parent #time-bank form.row > label{margin:0}
+/* Family Hub: the .env lines to add */
+body.parent pre.env-lines{margin:10px 0;padding:10px 14px;border-radius:10px;background:var(--surface-2);border:1px solid var(--border);overflow-x:auto}
+body.parent pre.env-lines code{background:none;border:0;padding:0;white-space:pre;word-break:normal}
+/* Nintendo sign-in steps */
+body.parent ol.steps{list-style:none;padding:0;margin:12px 0 0;display:grid;gap:12px}
+body.parent ol.steps li{display:flex;gap:12px;align-items:flex-start;margin:0}
+body.parent ol.steps li > div{flex:1;min-width:0;padding-top:4px}
+body.parent ol.steps li > div form.row{margin:0}
+body.parent .step-n{flex:none;width:28px;height:28px;border-radius:50%;display:grid;place-items:center;background:var(--primary-soft);color:var(--primary-strong);font-size:13px;font-weight:700}
+body.parent .step-later{color:var(--muted)}
+body.parent .step-later .step-n{background:var(--surface-2);color:var(--muted)}
+/* Allowed websites */
+body.parent .site-add{margin-top:4px}
+body.parent .site-list{list-style:none;padding:0;margin:4px 0 0;border-top:1px solid var(--border)}
+body.parent .site-list li{display:flex;align-items:center;gap:12px;margin:0;padding:12px 0;border-bottom:1px solid var(--border)}
+body.parent .site-list li:last-child{border-bottom:0;padding-bottom:0}
+body.parent .site-mark{flex:none;width:36px;height:36px;border-radius:10px;display:grid;place-items:center;background:var(--primary-soft);color:var(--primary-strong);font-weight:700}
+body.parent .site-text{flex:1;min-width:0;display:flex;flex-direction:column}
+body.parent .site-text small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+body.parent .site-ctl{display:flex;align-items:center;gap:12px;flex-wrap:wrap;justify-content:flex-end}
+body.parent .site-ctl form{margin:0}
+/* Bedtime & routines */
+body.parent .routine-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(320px,100%),1fr));gap:16px}
+body.parent .routine-grid .routine-form{margin:0;padding:16px;border:1px solid var(--border);border-radius:12px;background:var(--surface-2)}
+body.parent .routine-grid .routine-form + .routine-form{border-top:1px solid var(--border);margin-top:0;padding-top:16px}
+body.parent .routine-form .s-head{margin-bottom:8px}
+body.parent .routine-form h3{margin:0}
+body.parent label.s-on{margin:0 0 0 auto}
+body.parent .routine-grid :is(input,select,textarea){background:var(--surface)}
+/* Claude key & spending */
+body.parent .spend-line{margin:0 0 4px!important;color:var(--muted)}
+body.parent .spend-big{font-size:26px;color:var(--text);font-variant-numeric:tabular-nums;margin-right:4px}
+body.parent #claude-spend progress.t-bar{margin:6px 0 10px}
+/* Missions: the rules for every mission and the word of the day, side by side */
+body.parent .m-shared{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(360px,100%),1fr));gap:20px;align-items:start}
+body.parent .wod{display:flex;flex-direction:column;gap:2px;margin:0 0 8px!important;padding:12px 14px;border-radius:10px;background:var(--surface-2)}
+body.parent .wod b{font-size:20px}
+body.parent .wod-meaning{color:var(--muted);font-size:14px}
+body.parent .change-list{margin:6px 0;font-size:14px}
+@media (max-width:759px){
+  body.parent .set-ctl{width:100%}
+  body.parent .set-ctl-wide input{min-width:0}
+  body.parent .site-list li{flex-wrap:wrap}
+  body.parent .site-ctl{width:100%;justify-content:space-between;padding-left:48px}
+  body.parent .goal-rows li{flex-wrap:wrap}
+  body.parent .field-end{padding-bottom:4px}
+}
+
+/* ---- Dialogs (confirm, search) ------------------------------------------------------------------------ */
+body.parent dialog.dialog{border:1px solid var(--border);border-radius:20px;background:var(--surface);color:var(--text);padding:24px;
+  width:min(440px,calc(100vw - 32px));box-shadow:var(--shadow-pop)}
+body.parent dialog.dialog::backdrop{background:rgba(0,0,0,.4)}
+body.parent dialog.dialog form{margin:0}
+body.parent #confirm-text{margin:0 0 20px;font-size:16px;font-weight:600}
+body.parent .dialog-actions{display:flex;justify-content:flex-end;gap:8px}
+body.parent dialog.search-dialog{width:min(620px,calc(100vw - 32px));margin-top:10vh;padding:0}
+body.parent .search-field{display:flex;align-items:center;gap:10px;padding:0 16px;border-bottom:1px solid var(--border);color:var(--muted)}
+body.parent .search-field input{border:0;margin:0;min-height:56px;padding:0;font-size:16px;box-shadow:none;background:transparent}
+body.parent .search-field input:focus{box-shadow:none}
+body.parent .search-list{list-style:none;margin:0;padding:8px;max-height:min(56vh,520px);overflow:auto;overscroll-behavior:contain}
+body.parent .search-list li{margin:0;padding:10px 12px;border-radius:8px;cursor:pointer;font-weight:500}
+body.parent .search-list li[role=option]{display:flex;align-items:center;gap:12px;padding:7px 12px;min-height:44px}
+body.parent .search-list li[role=option] > .icon{width:18px;height:18px;color:var(--muted)}
+body.parent .cmd-text{flex:1;min-width:0;display:flex;flex-direction:column;line-height:1.3}
+body.parent .cmd-label,body.parent .cmd-text small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+body.parent .cmd-text small{margin:0;font-size:12px;font-weight:400}
+body.parent .search-list li[aria-selected=true]{background:var(--primary-soft);color:var(--primary-strong)}
+body.parent .search-list li[aria-selected=true] > .icon,body.parent .search-list li.cmd-claude > .icon{color:var(--primary)}
+body.parent .search-list li[aria-selected=true]::after{content:"\21B5";font-size:14px;color:var(--primary)}
+body.parent .search-list li.group{padding:10px 12px 4px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);cursor:default}
+body.parent .search-list li.group:first-child{padding-top:4px}
+body.parent .search-list li.more{padding:0 12px 4px 42px;font-size:12px;font-weight:400;color:var(--muted);cursor:default}
+body.parent .search-list li.sep{height:1px;padding:0;margin:6px 4px;background:var(--border);cursor:default}
+body.parent .search-list li.empty{cursor:default;color:var(--muted);background:none;font-weight:400;font-size:14px}
+body.parent .search-esc{flex:none}
+body.parent .search-dialog .hintline{margin:0;padding:10px 20px 14px;border-top:1px solid var(--border)}
+body.parent .search-keys{display:flex;flex-wrap:wrap;gap:4px 16px}
+body.parent .search-keys kbd{margin-right:3px}
+/* Search or a #link brought this into view: outline it for a moment */
+body.parent .cmd-flash{outline:3px solid var(--primary);outline-offset:3px;animation:cmd-flash 1.8s ease forwards}
+@keyframes cmd-flash{0%,55%{outline-color:var(--primary)}100%{outline-color:transparent}}
+body.parent .np-link{font-size:13px;margin-left:4px;white-space:nowrap}
+
+/* ---- Claude dock: Today's chat, slid in from the right on the other pages ------------------------------ */
+body.parent .dock{position:fixed;top:0;right:0;bottom:0;z-index:45;width:min(460px,100vw);display:flex;flex-direction:column;
+  background:var(--surface);border-left:1px solid var(--border);box-shadow:var(--shadow-pop);transform:translateX(100%);transition:transform .18s ease}
+body.parent .dock[hidden]{display:none}
+body.parent .dock.open{transform:none}
+body.parent .dock-head{flex:none;display:flex;align-items:center;justify-content:space-between;gap:8px;height:56px;padding:0 8px 0 16px;border-bottom:1px solid var(--border)}
+body.parent .dock-title{display:flex;align-items:center;gap:8px;font-weight:700}
+body.parent .dock-title .icon{color:var(--primary)}
+body.parent .dock-title kbd{font-weight:600}
+body.parent .dock-body{flex:1;min-height:0;overflow:auto;padding:16px 16px calc(16px + env(safe-area-inset-bottom))}
+body.parent .dock .home-claude{display:flex;flex-direction:column;min-height:100%;padding:0;border:0;border-radius:0;box-shadow:none;background:transparent}
+body.parent .dock .home-claude .chat-log{flex:1 1 auto;max-height:none;min-height:120px}
+body.parent .dock .home-claude .chat-log:empty{display:block}
+@media (min-width:1400px){
+  /* room for both: the page moves over instead of being covered */
+  body.parent.dock-open .main-col{padding-right:460px}
+  body.parent .dock{box-shadow:none}
+}
+
+/* ---- Tablet: an icon rail ----------------------------------------------------------------------------- */
+@media (max-width:1023px){
+  body.parent .shell{grid-template-columns:72px minmax(0,1fr);
+    background:linear-gradient(to right,var(--sidebar) 71px,var(--border) 71px,var(--border) 72px,transparent 72px)}
+  body.parent .sidebar{padding:14px 10px;align-items:stretch}
+  body.parent .brand{justify-content:center;padding:2px 0 8px}
+  body.parent .brand-text,body.parent .nav-label,body.parent .theme-switch span,body.parent .side-btn span{display:none}
+  body.parent .nav-group{height:1px;padding:0;margin:10px 6px;background:var(--border);overflow:hidden;color:transparent}
+  body.parent .nav-item{justify-content:center;padding:0;height:44px}
+  body.parent .nav-item .icon{width:20px;height:20px}
+  body.parent .nav-item.active::before{left:-10px}
+  body.parent .nav-item .count{position:absolute;top:3px;right:3px;min-width:16px;height:16px;padding:0 4px;font-size:10px}
+  body.parent .theme-switch{flex-direction:column}
+  body.parent .theme-switch button{min-height:32px}
+  body.parent button.side-btn{justify-content:center;padding:0}
+  body.parent .topbar{padding:0 24px}
+  body.parent .parent-main{padding:20px 24px 40px}
+  body.parent .notice.banner{margin:16px 24px 0}
+  body.parent .moved{margin:16px 24px 0}
+  body.parent .dock-label{display:none}
+  body.parent button.dock-btn{width:40px;padding:0}
+}
+
+/* ---- Phone: a drawer and a bottom bar ----------------------------------------------------------------- */
+@media (max-width:759px){
+  body.parent{font-size:16px}
+  body.parent .shell{display:block;background:none}
+  body.parent .sidebar{position:fixed;top:0;bottom:0;left:0;width:min(300px,86vw);height:auto;padding:14px;transform:translateX(-102%);
+    visibility:hidden;transition:transform .15s ease,visibility 0s .15s;box-shadow:none;align-items:stretch}
+  body.parent.drawer-open .sidebar{transform:none;visibility:visible;transition:transform .15s ease;box-shadow:var(--shadow-pop)}
+  body.parent .brand{justify-content:flex-start;padding:2px 2px 8px 8px}
+  body.parent .brand-text,body.parent .nav-label,body.parent .theme-switch span,body.parent .side-btn span{display:revert}
+  body.parent .brand-text{display:flex}
+  body.parent .drawer-close{display:inline-flex!important;margin-left:auto}
+  body.parent .nav-group{height:auto;margin:0;padding:14px 10px 6px;background:none;color:var(--muted)}
+  body.parent .nav-item{justify-content:flex-start;padding:0 10px;height:44px;font-size:15px}
+  body.parent .nav-item .count{position:static;min-width:20px;height:20px;font-size:12px}
+  body.parent .nav-item.active::before{left:-14px}
+  body.parent .theme-switch{flex-direction:row}
+  body.parent button.side-btn{justify-content:flex-start;padding:0 10px;min-height:44px}
+  body.parent .topbar{height:56px;padding:0 8px 0 4px;gap:4px}
+  body.parent .menu-btn{display:inline-flex!important}
+  body.parent .page-head{flex:1}
+  body.parent .page-head h1{font-size:20px}
+  body.parent .page-date{display:none}
+  body.parent button.search-btn{width:40px;max-width:none;flex:none;padding:0;justify-content:center;border:0;background:transparent;color:var(--text)}
+  body.parent button.search-btn .icon{width:20px;height:20px}
+  body.parent .search-label,body.parent .search-btn kbd{display:none}
+  body.parent button.dock-btn{width:40px;flex:none;border:0;background:transparent;color:var(--primary)}
+  body.parent button.dock-btn .icon{width:20px;height:20px}
+  body.parent .page-head h1,body.parent .topbar:has(.crumbs:not([hidden])) h1{font-size:19px}
+  body.parent .crumbs ol{font-size:11px;line-height:1.3}
+  body.parent .moved{flex-wrap:wrap;gap:10px;margin:12px 16px 0;padding:14px 16px}
+  body.parent .moved .moved-ic,body.parent .moved-key{display:none}
+  body.parent .moved-text{flex-basis:100%}
+  body.parent .search-keys span:not(:last-child),body.parent .search-esc,body.parent .dock-title kbd{display:none}
+  body.parent dialog.search-dialog{margin-top:12px;max-height:calc(100dvh - 24px)}
+  body.parent .search-list{max-height:calc(100dvh - 190px)}
+  body.parent .parent-main{padding:16px 16px calc(80px + env(safe-area-inset-bottom))}
+  body.parent .notice.banner{margin:12px 16px 0}
+  body.parent .toasts{top:calc(64px + env(safe-area-inset-top));left:16px;right:16px;width:auto}
+  body.parent .card{padding:16px}
+  body.parent .stack > * + *{margin-top:16px}
+  body.parent :is(button,.button){min-height:44px}
+  body.parent :is(button,.button).small{min-height:36px}
+  body.parent button.switch{min-height:44px}
+  body.parent button.tick{min-height:0;width:32px;height:32px}
+  body.parent :is(input,select,textarea){font-size:16px;min-height:44px}
+  body.parent .w-m{width:100%}
+  body.parent .bottombar{display:grid;grid-template-columns:repeat(4,1fr);position:fixed;left:0;right:0;bottom:0;z-index:35;
+    padding:4px 4px env(safe-area-inset-bottom);background:var(--surface);border-top:1px solid var(--border)}
+  body.parent .bottombar :is(a,button){position:relative;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;min-height:56px;padding:0;
+    background:transparent;border-radius:10px;color:var(--muted);font-size:12px;font-weight:600;text-decoration:none}
+  body.parent .bottombar :is(a,button):hover{background:var(--surface-2)}
+  body.parent .bottombar .active{color:var(--primary)}
+  body.parent .bottombar .dot{position:absolute;top:8px;left:calc(50% + 8px);width:8px;height:8px;border-radius:50%}
+  body.parent .bottombar .dot.danger{background:var(--danger)}
+  body.parent .bottombar .dot.warn{background:var(--warn)}
+}
+
+@media (prefers-reduced-motion:reduce){
+  body.parent *,body.parent *::before,body.parent *::after{transition:none!important;animation:none!important;scroll-behavior:auto!important}
+}
+
+/* ---- Print: only the page itself, on white ------------------------------------------------------------ */
+@media print{
+  /* as specific as the dark-theme rules (which come earlier), so paper is always light */
+  html[data-theme] body.parent,html body.parent{--bg:#fff;--surface:#fff;--surface-2:#f8fafc;--sidebar:#fff;--border:#d0d7e2;--border-strong:#b8c2d0;
+    --text:#000;--muted:#444;--primary:#1d4ed8;--primary-strong:#1d4ed8;--primary-soft:#e8efff;--on-primary:#fff;
+    --ok:#15803d;--ok-strong:#166534;--ok-soft:#e7f6ec;--warn:#b45309;--warn-soft:#fff4e0;
+    --danger:#dc2626;--danger-strong:#b91c1c;--danger-soft:#fdecec;--info-soft:#e8f1fd;--std:#6d28d9;--std-soft:#f1ebff;
+    --fact-known:#16a34a;--fact-learning:#facc15;--fact-missed:#f97316;--fact-new:#e2e8f0;
+    --shadow-1:none;color-scheme:light}
+  html:has(> body.parent){color-scheme:light}
+  body.parent .sidebar,body.parent .topbar,body.parent .toasts,body.parent .bottombar,body.parent .notice.banner,body.parent .scrim,body.parent button,
+  body.parent .dock,body.parent .moved{display:none!important}
+  body.parent.dock-open .main-col{padding-right:0}
+  body.parent .shell{display:block;background:none}
+  body.parent .parent-main{padding:0}
+  body.parent .card{box-shadow:none;break-inside:avoid}
+  /* the weekly report: its tiles and the day table, nothing else */
+  body.parent #progress .p-more,body.parent #progress .t-meta a{display:none!important}
+  body.parent .p-tiles{grid-template-columns:repeat(5,minmax(0,1fr));gap:10px}
+  body.parent .p-tiles .t-tile{padding:10px 12px}
+  body.parent .p-tiles .t-big{font-size:24px}
+  body.parent .p-tiles .t-big.p-small{font-size:14px}
+  body.parent .p-tiles .t-tile:nth-child(3){grid-column:auto;order:0}
+  body.parent .table-wrap{overflow:visible}
+}

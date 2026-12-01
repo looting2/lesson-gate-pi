@@ -1,0 +1,73 @@
+    <section class="tab stack" id="missions" hidden>
+      <p>Turn missions on or off, choose their days, and open each subject's questions.</p>
+      {% for c in configs %}
+        {% set days = c.days or '0123456' %}
+        <article class="card mission-row" data-cmd="{{ c.title }} mission" data-keywords="{{ c.kind }} days schedule required questions per round">
+          <div class="mission-main">
+            <h3>{{ c.title }}{% if c.title|lower != c.kind %} <small>({{ c.kind }})</small>{% endif %}</h3>
+            <p class="meta">
+              <span class="badge">{% if days == '0123456' %}Every day{% elif days == '01234' %}Weekdays{% else %}{% for d, n in day_names if d in days %}{{ n }}{{ ', ' if not loop.last }}{% endfor %}{% endif %}</span>
+              <span class="badge">{{ 'Required' if c.required else 'Optional' }}</span>
+              <span class="badge">{% if c.round_size and c.round_pass %}{{ c.round_size }} questions, {{ c.round_pass }} right to pass{% else %}{{ s.round_size }} questions, {{ s.round_pass }} right to pass (general){% endif %}</span>
+              <span class="badge {{ 'ok' if counts[c.kind] }}">{{ counts[c.kind] }} question{{ '' if counts[c.kind] == 1 else 's' }}</span>
+              {% if draft_counts.get(c.kind) %}<a class="badge warn" href="#review/{{ c.kind }}" data-tab="review/{{ c.kind }}">{{ draft_counts[c.kind] }} waiting for review</a>{% endif %}
+            </p>
+          </div>
+          <div class="mission-actions">
+            {{ switch('/parent/mission/%s/toggle' % c.kind, c.active, 'On' if c.active else 'Off', csrf) }}
+            <button type="button" data-open-questions="{{ c.kind }}">Questions</button>
+          </div>
+          <details class="mission-edit">
+            <summary>Edit</summary>
+            <form action="/parent/mission/{{ c.kind }}" method="post">
+              <input type="hidden" name="csrf_token" value="{{ csrf }}">
+              {% if c.active %}<input type="hidden" name="active" value="1">{% endif %}
+              <label>Title <input name="title" value="{{ c.title }}" maxlength="40" required></label>
+              <label><input type="checkbox" name="required" value="1" {{ 'checked' if c.required }}> Required for rewards</label>
+              <input type="hidden" name="rules_present" value="1">
+              <div class="row">
+                <label>Questions per round <input type="number" name="round_size" min="1" max="20" value="{{ c.round_size or '' }}" placeholder="{{ s.round_size }}" class="w-xs"></label>
+                <label>Right answers needed <input type="number" name="round_pass" min="1" max="20" value="{{ c.round_pass or '' }}" placeholder="{{ s.round_pass }}" class="w-xs"></label>
+              </div>
+              <p class="hintline">For example 10 questions per round and 8 right answers needed. Leave both empty to use the <a href="#mission-rules">rules for all missions</a> ({{ s.round_size }} questions, {{ s.round_pass }} right). Leave "right answers needed" empty to keep the same share ({{ s.round_pass }} of {{ s.round_size }}).</p>
+              <input type="hidden" name="days_present" value="1">
+              <div class="day-pills">
+                {% for d, name in day_names %}
+                  <label class="day-pill"><input type="checkbox" name="days" value="{{ d }}" {{ 'checked' if d in days }}><span>{{ name }}</span></label>
+                {% endfor %}
+              </div>
+              <button>Save</button>
+            </form>
+          </details>
+        </article>
+      {% endfor %}
+
+      <div class="m-shared">
+      <article class="card" id="mission-rules" data-anchor="mission-rules" data-cmd="Rules for all missions" data-keywords="questions per round pass mark right answers typing accuracy strict">
+        <div class="s-head"><h2>Rules for all missions</h2></div>
+        <form action="/parent/settings" method="post">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="fields" value="round_size,round_pass,typing_accuracy,typing_strict"><input type="hidden" name="return_to" value="missions">
+          <div class="field-row">
+            <label>Questions per round <small>(missions without their own number)</small> <input type="number" min="1" max="10" name="round_size" value="{{ s.round_size }}" required></label>
+            <label>Correct answers needed to pass <input type="number" min="1" max="10" name="round_pass" value="{{ s.round_pass }}" required></label>
+            <label>Typing accuracy to pass (%) <input type="number" min="1" max="100" name="typing_accuracy" value="{{ s.typing_accuracy }}" required></label>
+          </div>
+          <label><input type="checkbox" name="typing_strict" value="1" {{ 'checked' if s.typing_strict }}> Typing: he must fix a mistake before he can keep typing</label>
+          <button>Save</button>
+        </form>
+      </article>
+
+      <article class="card" id="word-of-day" data-anchor="word-of-day" data-cmd="Word of the day" data-keywords="vocabulary word quiz">
+        <div class="s-head"><h2>Word of the day</h2>{% if word_of_day %}<span class="chip ok">On</span>{% else %}<span class="chip">Off</span>{% endif %}</div>
+        <p class="wod"><span class="t-over">Today's word</span><b>{{ word_today.word }}</b> <span class="wod-meaning">{{ word_today.meaning }}</span></p>
+        <form action="/parent/word-of-day" method="post" class="row">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          <label><input type="checkbox" name="enabled" value="1" {{ 'checked' if word_of_day }}> Show the word of the day</label>
+          <button class="secondary">Save</button>
+        </form>
+        <details class="explain"><summary>How the word of the day works</summary>
+          <p>A new vocabulary word on his screen every day (from a built-in list of 50 useful 3rd-grade words), with what it means, an example sentence and a <b>Hear it</b> button. From Friday to Sunday a word quiz asks what that week's Monday-to-Thursday words mean: one star for each right answer.</p>
+        </details>
+      </article>
+      </div>
+    </section>

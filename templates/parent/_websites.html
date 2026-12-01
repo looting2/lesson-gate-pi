@@ -1,0 +1,80 @@
+    <section class="tab stack setup" id="websites" hidden>
+      {% set allowed_sites = websites|selectattr('enabled')|list %}
+      <p class="status-strip">
+        <a class="chip {{ 'ok' if youtube_on }}" href="#youtube">YouTube Kids {{ 'on' if youtube_on else 'off' }}</a>
+        <a class="chip {{ 'ok' if games_on }}" href="#play-games-tile">Play Games {{ 'on' if games_on else 'off' }}</a>
+        <a class="chip" href="#allowed-websites">{{ allowed_sites|length }} of {{ websites|length }} website{{ '' if websites|length == 1 else 's' }} allowed</a>
+        {% if not browser.installed %}<a class="chip danger" href="#browser-lock">Browser lock not active</a>{% elif browser.enforce %}<a class="chip ok" href="#browser-lock">Browser lock on</a>{% else %}<a class="chip warn" href="#browser-lock">Browser lock off</a>{% endif %}
+      </p>
+
+      <article class="card" id="youtube" data-anchor="youtube" data-cmd="YouTube Kids" data-keywords="youtube tile destination video">
+        <div class="s-head"><h2>YouTube Kids</h2></div>
+        <div class="set-row">
+          <div class="set-text">
+            <b>YouTube Kids tile</b>
+            <p class="hintline">On his reward screen once his missions are done. (The Play Games tile is switched on <a href="#games" data-tab="games">Games</a>.)</p>
+          </div>
+          <div class="set-ctl">{{ switch('/parent/services/youtube/toggle', youtube_on, 'On' if youtube_on else 'Off', csrf) }}</div>
+        </div>
+        <form action="/parent/settings" method="post" class="set-row">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="fields" value="youtube_url"><input type="hidden" name="return_to" value="websites">
+          <div class="set-text">
+            <label for="youtube-url">YouTube destination</label>
+            <p class="hintline">Where the tile opens. Blank uses {{ youtube_effective }}</p>
+          </div>
+          <div class="set-ctl set-ctl-wide">
+            <input id="youtube-url" name="youtube_url" value="{{ s.youtube_url }}" maxlength="500" placeholder="{{ youtube_effective or 'https://families.youtube.com/' }}">
+            <button class="secondary">Save</button>
+          </div>
+        </form>
+      </article>
+
+      <article class="card" id="allowed-websites" data-anchor="allowed-websites" data-cmd="Allowed websites" data-keywords="sites add website tiles">
+        <div class="s-head"><h2>Allowed websites</h2>{% if websites %}<span class="chip">{{ websites|length }}</span>{% endif %}</div>
+        <p class="hintline">Each website you add becomes a tile for your child. The child can browse that site once it opens, so add sites you trust.</p>
+        <form action="/parent/websites" method="post" class="field-row site-add">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          <label>Name <input name="name" maxlength="30" required placeholder="Khan Academy Kids"></label>
+          <label>Address <input name="url" maxlength="500" required placeholder="https://www.khanacademy.org/"></label>
+          <label>Allow
+            <select name="scope"><option value="domain">The whole site (all its sub-sites)</option><option value="host">Only this exact address</option></select></label>
+          <div class="field-end"><button>Add website</button></div>
+        </form>
+        {% if websites %}
+        <ul class="site-list">
+          {% for w in websites %}
+          <li data-anchor="site{{ w.id }}" data-cmd="{{ w.name }}" data-cmd-kind="Website" data-keywords="{{ w.url }}">
+            <span class="site-mark" aria-hidden="true">{{ (w.name or '?')[:1]|upper }}</span>
+            <div class="site-text"><b>{{ w.name }}</b><small>{{ w.url }}</small></div>
+            <div class="site-ctl">
+              {{ switch('/parent/websites/%d/toggle' % w.id, w.enabled, 'Allowed', csrf) }}
+              <form action="/parent/websites/{{ w.id }}/delete" method="post" data-confirm="Remove {{ w.name }} from his websites?"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger small">Remove</button></form>
+            </div>
+          </li>
+          {% endfor %}
+        </ul>
+        {% else %}
+        <p class="t-calm">No websites added yet.</p>
+        {% endif %}
+      </article>
+
+      <article class="card" id="browser-lock" data-anchor="browser-lock" data-cmd="Browser lock" data-keywords="chromium allow list block google sign-in policy">
+        <div class="s-head"><h2>Browser lock</h2>{% if not browser.installed %}<span class="chip danger">Not active</span>{% elif browser.enforce %}<span class="chip ok">On</span>{% else %}<span class="chip warn">Off</span>{% endif %}</div>
+        {% if not browser.installed %}
+          <p class="error">Not active: the policy file {{ browser.path }} is missing or not writable. On the Pi run ./scripts/install_kiosk.sh once.</p>
+        {% endif %}
+        <p class="hintline">Chromium only opens the addresses below. Before missions are done, or once time is up, only Lesson Gate itself is allowed.</p>
+        <form action="/parent/browser-lock" method="post">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          <label><input type="checkbox" name="enforce" value="1" {{ 'checked' if browser.enforce }}> Block every site that is not allowed</label>
+          <label><input type="checkbox" name="google_signin" value="1" {{ 'checked' if browser.google_signin }}> Allow Google sign-in pages (needed when YouTube asks you to sign in again)</label>
+          <label>Extra allowed addresses (space or one per line; e.g. a login site one of the websites needs)
+            <textarea name="extra_hosts" rows="2">{{ browser.extra_hosts }}</textarea></label>
+          <button>Save browser lock</button>
+        </form>
+        <div class="s-well">
+          <p><b>Allowed right now:</b> {{ browser.now|join(', ') }}</p>
+          <p><b>Allowed while rewards are open:</b> {{ browser.rewards|join(', ') }}</p>
+        </div>
+      </article>
+    </section>

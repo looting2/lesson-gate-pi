@@ -12,7 +12,7 @@
     <div>
       <h1>Hi, {{ child_name }}!</h1>
       <p class="shelf" aria-label="Your progress"><span title="Stars">&#11088; {{ progress.available }}</span>{% if progress.streak %}<span title="Days in a row with every mission done">&#128293; {{ progress.streak }} day{{ '' if progress.streak == 1 else 's' }} in a row</span>{% endif %}{% for t in progress.trophies[-3:] %}<span class="trophy" title="Trophy">&#127942; {{ t }}</span>{% endfor %}</p>
-      <p>{% if state.unlocked %}All done for today. Enjoy your reward.{% elif state.locked %}You can still do your missions. Learning counts every day!{% else %}Finish today's missions to unlock your reward.{% endif %}</p>
+      <p>{% if state.unlocked %}All done for today. Enjoy your reward.{% elif state.locked %}You can still do your missions. Learning counts every day!{% elif state.hub_closed %}No screen-time rewards today: {{ state.no_screens }}. Your missions still count!{% else %}Finish today's missions to unlock your reward.{% endif %}</p>
     </div>
     {% if state.locked %}
     <div class="grounded-chip" role="note">
@@ -42,7 +42,7 @@
       {% if coming_up %}
       <section class="coming-card" aria-label="Coming up">
         <p class="word-label">Coming up</p>
-        <ul>{% for e in coming_up %}<li><span class="when">{{ e.when }}</span> {{ e.emoji }} {{ e.child_text or e.title }}</li>{% endfor %}</ul>
+        <ul>{% for e in coming_up %}<li><span class="when">{{ e.when }}</span> {{ e.emoji }} {{ e.child_text or e.title }}{% if e.at or e.where %} <small>{{ e.at }}{% if e.at and e.where %} · {% endif %}{{ e.where }}</small>{% endif %}</li>{% endfor %}</ul>
         <a class="goal-change" href="/?m=calendar">&#128197; My calendar</a>
       </section>
       {% else %}
@@ -110,7 +110,7 @@
         <table class="kid-calendar">
           <thead><tr>{% for d in ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'] %}<th>{{ d }}</th>{% endfor %}</tr></thead>
           <tbody>{% for week in calendar.weeks %}<tr>{% for d in week %}
-            <td class="{{ 'other' if not d.in_month }}{{ ' today' if d.today }}"><span class="num">{{ d.day }}</span>{% for it in d['items'] %}<span class="cal-item">{{ it.emoji }} {{ it.text }}</span>{% endfor %}</td>
+            <td class="{{ 'other' if not d.in_month }}{{ ' today' if d.today }}"><span class="num">{{ d.day }}</span>{% for it in d['items'] %}<span class="cal-item">{{ it.emoji }} {{ it.text }}{% if it.at %} <small>{{ it.at }}</small>{% endif %}</span>{% endfor %}</td>
           {% endfor %}</tr>{% endfor %}</tbody>
         </table>
         <p class="lead"><a href="/">Back</a></p>
@@ -206,6 +206,9 @@
       {% elif state.complete and state.locked %}
         <h2>Great work! You finished today's missions.</h2>
         <p class="lead">You're grounded, so there are no rewards {% if state.rewards_back %}today. They come back {{ state.rewards_back }}{% else %}for now{% endif %}. Every question you answered still made your brain stronger!</p>
+      {% elif state.complete and state.hub_closed %}
+        <h2>Great work! You finished today's missions.</h2>
+        <p class="lead">No screen-time rewards today: {{ state.no_screens }}. Every question you answered still made your brain stronger!</p>
       {% else %}
         <h2>No missions yet</h2>
         <p class="lead">Ask a parent to set up today's missions.</p>

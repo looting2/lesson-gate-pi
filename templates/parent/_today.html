@@ -1,0 +1,367 @@
+    <section class="tab today" id="today">
+      {# What he is doing, what waits for you, quick controls, Claude, his screen. Every form posts back to #today. #}
+      {% set done_missions = state.missions|selectattr('status', 'equalto', 'complete')|list|length %}
+      {% set total_missions = state.missions|length %}
+      {% set next_mission = state.missions|rejectattr('status', 'equalto', 'complete')|first %}
+      {% set open_routine = routines|selectattr('open')|rejectattr('complete')|first %}
+      {% set asked_goals = goals|selectattr('status', 'equalto', 'asked')|list %}
+      {% set subject_suggestions = suggestions.values()|map('length')|sum %}
+      {% set needs = asked_goals|length + (1 if time_request.status == 'pending' else 0) + (1 if school_count else 0)
+           + (1 if home_cards else 0) + (1 if draft_total else 0) + (1 if subject_suggestions else 0) %}
+      <div class="t-grid">
+
+      <div class="t-tiles">
+        <div class="card t-tile t-now">
+          <p class="t-over">Right now</p>
+          {# the order his screen uses (app.py child()): maintenance closes the kiosk, then an open routine, then the
+             night screen #}
+          {% if maintenance.active %}
+            <p class="t-live"><i class="t-dot warn"></i>Maintenance mode</p>
+            <p class="t-meta">The kiosk is closed until {{ maintenance.until }}</p>
+          {% elif open_routine %}
+            <p class="t-live"><i class="t-dot info"></i>{{ open_routine.title }} on his screen</p>
+            <p class="t-meta">{{ open_routine.done|length }} of {{ open_routine["items"]|length }} done</p>
+          {% elif state.night %}
+            <p class="t-live"><i class="t-dot info"></i>Night screen</p>
+            <p class="t-meta">Until {{ night.end }}</p>
+          {% elif screen.session %}
+            {% set verbs = {'games': 'Playing', 'youtube': 'Watching', 'website': 'On'} %}
+            <p class="t-live"><i class="t-dot ok"></i>{{ verbs.get(screen.session.service, 'Using') }} {{ screen.session.label }}</p>
+            <p class="t-meta">Started {{ screen.session.started }}{% if screen.session.service == 'games' %} · on the gaming PC{% endif %}</p>
+          {% elif next_mission %}
+            <p class="t-live"><i class="t-dot info"></i>Missions to do</p>
+            <p class="t-meta">Next up: {{ next_mission.title }}</p>
+          {% else %}
+            <p class="t-live"><i class="t-dot"></i>Nothing right now</p>
+            <p class="t-meta">{% if state.hub_closed %}Family Hub: no screen time today ({{ state.no_screens }}){% else %}{{ 'Rewards are open' if state.unlocked else 'Rewards are closed' }}{% endif %}</p>
+          {% endif %}
+        </div>
+        <a class="card t-tile" href="#missions" data-tab="missions">
+          <p class="t-over">Missions</p>
+          {% if total_missions %}
+            <p class="t-big">{{ done_missions }} / {{ total_missions }}</p>
+            <p class="t-meta">{% if state.complete %}All done &#10003;{% else %}{{ total_missions - done_missions }} to go{% endif %}</p>
+            <progress class="t-bar{{ ' ok' if state.complete }}" value="{{ done_missions }}" max="{{ total_missions }}">{{ done_missions }} of {{ total_missions }}</progress>
+          {% else %}
+            <p class="t-big">&ndash;</p>
+            <p class="t-meta">No missions today</p>
+          {% endif %}
+        </a>
+        <a class="card t-tile" href="#rewards" data-tab="rewards">
+          <p class="t-over">Reward time left</p>
+          {% if screen.remaining is none %}
+            <p class="t-big">No limit</p>
+            <p class="t-meta">used {{ screen.used }} min today</p>
+          {% elif screen.remaining == 0 %}
+            <p class="t-big danger">Time's up</p>
+            <p class="t-meta">used {{ screen.used }} min today</p>
+            <progress class="t-bar danger" value="1" max="1">used up</progress>
+          {% else %}
+            <p class="t-big">{{ screen.remaining }} min</p>
+            <p class="t-meta">used {{ screen.used }} of {{ screen.used + screen.remaining }} min</p>
+            <progress class="t-bar" value="{{ screen.used }}" max="{{ screen.used + screen.remaining }}">{{ screen.used }} min used</progress>
+          {% endif %}
+        </a>
+        <a class="card t-tile" href="#rewards" data-tab="rewards">
+          <p class="t-over">Rewards</p>
+          {# the same order his screen uses: the first reason rewards are closed wins #}
+          {% if state.locked %}
+            <p class="t-chip"><span class="chip danger">Grounded</span></p>
+            <p class="t-meta">{% if state.grounded_until %}Rewards back {{ state.rewards_back }}{% else %}Until you end it{% endif %}</p>
+          {% elif state.night %}
+            <p class="t-chip"><span class="chip info">Night mode is on</span></p>
+            <p class="t-meta">Until {{ night.end }}</p>
+          {% elif maintenance.active %}
+            <p class="t-chip"><span class="chip warn">Maintenance</span></p>
+            <p class="t-meta">Until {{ maintenance.until }}</p>
+          {% elif state.hub_closed %}
+            <p class="t-chip"><span class="chip warn">Closed today</span></p>
+            <p class="t-meta">Family Hub: no screen time today ({{ state.no_screens }})</p>
+          {% elif state.unlocked and screen.remaining == 0 %}
+            <p class="t-chip"><span class="chip">Time's up</span></p>
+            <p class="t-meta">No reward time left today</p>
+          {% elif state.unlocked and state.override and not state.complete %}
+            <p class="t-chip"><span class="chip info">Unlocked today</span></p>
+            <p class="t-meta">You unlocked them</p>
+          {% elif state.unlocked %}
+            <p class="t-chip"><span class="chip ok"><i class="t-dot ok"></i>Open</span></p>
+            <p class="t-meta">{% if night.enabled %}Night time at {{ night.start }}{% else %}Missions done{% endif %}</p>
+          {% else %}
+            <p class="t-chip"><span class="chip">Closed</span></p>
+            <p class="t-meta">Until missions are done</p>
+          {% endif %}
+        </a>
+        <a class="card t-tile" href="#star-goals" title="Star goals are on Rewards &amp; time">
+          <p class="t-over">Stars</p>
+          <p class="t-big">&#11088; {{ progress.stars }}</p>
+          <p class="t-meta">{% if progress.spent %}{{ progress.available }} to spend · {% endif %}&#128293; {{ progress.streak }}-day streak · best {{ progress.best_streak }}</p>
+          {% if progress.trophies %}<p class="t-meta" title="Trophies: {{ progress.trophies|join(', ') }}">&#127942; {{ progress.trophies|length }} troph{{ 'y' if progress.trophies|length == 1 else 'ies' }}</p>{% endif %}
+        </a>
+      </div>
+
+      {% if not screen.guard_ok %}
+        <p class="t-alert error" role="alert"><svg class="icon"><use href="#i-alert"/></svg><span>The screen-time guard on the Pi has not checked in recently (last: {{ screen.guard_seen }}). Reward time is not being counted. Reboot the Pi or check scripts/kiosk.sh.</span></p>
+      {% elif screen.guard_old %}
+        <p class="t-alert error" role="alert"><svg class="icon"><use href="#i-alert"/></svg><span>The Pi is still running the screen-time guard from before the last update, so games don't return to Lesson Gate yet. Restart the Pi (sudo reboot) to finish the update.</span></p>
+      {% endif %}
+
+
+      <div class="t-left">
+        <article class="card t-needs{{ ' is-empty' if not needs }}" data-anchor="needs-you" id="needs-you" data-cmd="Needs you" data-keywords="his requests answer waiting more minutes star goal give">
+          <div class="t-head"><h2>Needs you</h2>{% if needs %}<span class="chip warn"><i class="t-dot warn"></i>Waiting for you</span>{% endif %}</div>
+          {% for g in asked_goals %}
+          <div class="t-need">
+            <span class="t-ic" aria-hidden="true">&#11088;</span>
+            <p class="t-txt"><b>He saved {{ g.cost }} stars for: {{ g.name }}</b></p>
+            <div class="t-btns">
+              <form action="/parent/goals/{{ g.id }}/answer" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="answer" value="give"><button>Give it (spends {{ g.cost }} stars)</button></form>
+              <form action="/parent/goals/{{ g.id }}/answer" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="answer" value="later"><button class="secondary">Not yet</button></form>
+            </div>
+          </div>
+          {% endfor %}
+          {% if time_request.status == 'pending' %}
+          <div class="t-need">
+            <span class="t-ic" aria-hidden="true">&#9201;&#65039;</span>
+            <p class="t-txt"><b>He's asking for 15 more minutes</b> of reward time.</p>
+            <div class="t-btns">
+              <form action="/parent/time-request" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="answer" value="yes"><button>Yes, 15 more minutes</button></form>
+              <form action="/parent/time-request" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="answer" value="no"><button class="secondary">Not this time</button></form>
+            </div>
+          </div>
+          {% endif %}
+          {% if school_count %}
+            {% set found = namespace(dates=0, todos=0) %}
+            {% for nl in school.reviews %}{% set found.dates = found.dates + (nl.found.events or [])|length %}{% set found.todos = found.todos + (nl.found.todos or [])|length %}{% endfor %}
+          <div class="t-need">
+            <span class="t-ic" aria-hidden="true">&#127979;</span>
+            <p class="t-txt"><b>{% if school_count == 1 %}A class newsletter is ready to check{% else %}{{ school_count }} class newsletters are ready to check{% endif %}</b>{% if found.dates or found.todos %} · {{ found.dates }} date{{ '' if found.dates == 1 else 's' }}, {{ found.todos }} to-do{{ '' if found.todos == 1 else 's' }} for you{% endif %}</p>
+            <div class="t-btns"><a class="button secondary" href="#school" data-tab="school">Check it &rarr;</a></div>
+          </div>
+          {% endif %}
+          {% if home_cards %}
+          <div class="t-need">
+            <span class="t-ic" aria-hidden="true">&#10024;</span>
+            <p class="t-txt"><b>Claude suggests {{ home_cards|length }} change{{ '' if home_cards|length == 1 else 's' }}</b> to his settings. Nothing changes until you press Apply.</p>
+            <div class="t-btns"><a class="button secondary" href="#home-suggestions">See {{ 'it' if home_cards|length == 1 else 'them' }} &darr;</a></div>
+          </div>
+          {% endif %}
+          {% if draft_total %}
+          <div class="t-need">
+            <span class="t-ic" aria-hidden="true">&#128221;</span>
+            <p class="t-txt"><b>Claude drafted {{ draft_total }} question{{ '' if draft_total == 1 else 's' }}</b>{% if batches|length > 1 %} in {{ batches|length }} sets{% endif %} for {% for c in configs if draft_counts.get(c.kind) %}{{ ' and ' if loop.last and not loop.first else ', ' if not loop.first }}{{ c.title }}{% endfor %}</p>
+            <div class="t-btns"><a class="button secondary" href="#review" data-tab="review">Review now &rarr;</a></div>
+          </div>
+          {% endif %}
+          {% if subject_suggestions %}
+          <div class="t-need">
+            <span class="t-ic" aria-hidden="true">&#128161;</span>
+            <p class="t-txt"><b>Claude has {{ subject_suggestions }} idea{{ '' if subject_suggestions == 1 else 's' }}</b> for his question bank.</p>
+            <div class="t-btns"><a class="button secondary" href="#review" data-tab="review">Review now &rarr;</a></div>
+          </div>
+          {% endif %}
+          {% if not needs %}<p class="t-calm">Nothing needs you right now &#10003;</p>{% endif %}
+        </article>
+        <article class="card t-missions" data-anchor="today-missions" data-cmd="Today's missions" data-keywords="reopen mission status routines done">
+          <div class="t-head"><h2>Today's missions</h2><a class="button ghost small t-right" href="#missions" data-tab="missions">Edit missions &rarr;</a></div>
+          {% for c in configs if c.active %}
+            {% set m = status.get(c.kind) %}
+          <div class="t-mrow">
+            <p class="t-name">{{ c.title }}{% if not c.required %} <small>(optional)</small>{% endif %}</p>
+            <p class="t-story">{% if m %}{{ '%.0f'|format(m.score) }}%{% else %}Not on today's list{% endif %}
+              {% if todays_passages.get(c.kind) %}<br><small>Today's {{ 'story' if c.kind == 'reading' else 'Learn card' }}: <b>{{ todays_passages[c.kind] }}</b></small>{% endif %}</p>
+            {% if not m %}<span class="chip">Not today</span>
+            {% elif m.status == 'complete' %}<span class="chip ok">Done</span>
+            {% elif m.score %}<span class="chip info">Started</span>
+            {% else %}<span class="chip">Not started</span>{% endif %}
+            <form action="/parent/mission/{{ c.kind }}/reset" method="post" class="t-reopen">
+              <input type="hidden" name="csrf_token" value="{{ csrf }}">
+              <button class="ghost small" aria-label="Reopen {{ c.title }}">Reopen</button>
+            </form>
+          </div>
+          {% else %}
+          <p class="t-calm">No missions are turned on. <a href="#missions" data-tab="missions">Choose his missions &rarr;</a></p>
+          {% endfor %}
+          {% set on_routines = routines|selectattr('enabled')|list %}
+          {% if on_routines %}
+          <div class="t-routines">
+            {% for r in on_routines %}
+            <div class="t-mrow">
+              <p class="t-name">{{ r.title }}</p>
+              <p class="t-story">{{ r.start }}&ndash;{{ r.end }}{% if r.open and not r.complete %} · {{ r.done|length }} of {{ r["items"]|length }} done{% endif %}
+                {% if r.done and not r.complete %}<br><small>Done: {{ r.done|join(', ') }}</small>{% endif %}</p>
+              {% if r.complete %}<span class="chip ok">all done{% if r.finished_at %} at {{ r.finished_at }}{% endif %}</span>
+              {% elif r.open %}<span class="chip info">on his screen now</span>
+              {% else %}<span class="chip">{{ r.done|length }} of {{ r["items"]|length }}</span>{% endif %}
+            </div>
+            {% endfor %}
+            <p class="t-foot"><a href="#bedtime" data-tab="bedtime">Edit routines &rarr;</a></p>
+          </div>
+          {% endif %}
+        </article>
+
+        <article class="card manager home-claude" data-cmd="Claude chat" data-keywords="ask claude chat assistant newsletter paste suggestions apply" data-manager="home" data-drafts="{{ draft_total }}" data-suggestions="{{ home_cards|length }}" id="home-claude">
+          <div class="manager-head t-head">
+            <h2>Claude</h2>
+            <a class="chip t-spend" href="#claude" data-tab="claude" title="Claude key & spending"><b class="spend">${{ '%.2f'|format(claude_spend) }}</b>{% if claude_cap %}&nbsp;of ${{ '%.2f'|format(claude_cap) }}{% endif %}&nbsp;this month</a>
+            <form action="/parent/manager/home/new" method="post" class="inline new-chat t-right">
+              <input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="ghost small">New conversation</button>
+            </form>
+          </div>
+          <p class="hintline">Ask about any subject, paste the teacher's newsletter, or ask for changes to his missions, reward time or night time. Questions it writes wait in <a href="#review" data-tab="review">Review</a>; changes come up here, and nothing changes until you press Apply.</p>
+          {% if home_cards %}
+          <div class="t-suggested" id="home-suggestions">
+            <h3>Suggested changes</h3>
+            {% for card in home_cards %}
+            <div class="suggestion" data-anchor="suggestion-{{ card.id }}">
+              {% if card.kind == 'setting' %}
+                <p><b>Change:</b> {{ card.summary }}</p>
+              {% else %}
+                <p><b>Retire {{ card.prompts|length }} {{ card.subject }} question{{ '' if card.prompts|length == 1 else 's' }}:</b></p>
+                <ul>{% for pr in card.prompts %}<li>{{ pr }}</li>{% endfor %}</ul>
+              {% endif %}
+              {% if card.reason %}<p class="hintline">Why: {{ card.reason }}</p>{% endif %}
+              <div class="row">
+                <form action="/parent/suggestions/{{ card.id }}/apply" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="small">Apply</button></form>
+                <form action="/parent/suggestions/{{ card.id }}/dismiss" method="post" data-confirm="Dismiss this suggestion? It goes away for good."><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="ghost small">Dismiss</button></form>
+              </div>
+            </div>
+            {% endfor %}
+          </div>
+          {% endif %}
+          <div class="chat-log">
+            {% for m in home_chat %}<div class="msg {{ m.role }}">{{ m.display }}</div>{% endfor %}
+          </div>
+          <div class="row quick">
+            <button type="button" class="pill" data-ask="How is he doing overall? Which subjects need the most help?">How is he doing?</button>
+            <button type="button" class="pill" data-fill="Here is this week's class newsletter. Make practice questions for each subject on what they're doing: ">Paste the newsletter…</button>
+            <button type="button" class="pill" data-ask="Look at his missions and results. What would you change in his mission schedule, and why?">Review his schedule</button>
+            <button type="button" class="pill" data-ask="Make new questions on what he finds hardest, in the subjects where he struggles most.">Practice weak spots</button>
+          </div>
+          <form class="chat-form">
+            <textarea rows="3" maxlength="20000" data-grow placeholder="Ask Claude about anything in Lesson Gate, or paste the whole newsletter…" aria-label="Message to Claude"></textarea>
+            <div class="row"><button type="submit">Send</button><small class="t-keys">Enter sends · Shift+Enter for a new line</small></div>
+          </form>
+        </article>
+      </div>
+
+      <div class="t-right-col">
+        <article class="card t-controls" data-anchor="quick-controls" id="quick-controls" aria-labelledby="quick-title" data-cmd="Quick controls" data-keywords="more minutes extra time unlock ground grounded punish night mode start now skip tonight maintenance">
+          <div class="t-head"><h2 id="quick-title">Quick controls</h2></div>
+          <div class="t-ctl">
+            <p class="t-lbl">Reward time</p>
+            <form action="/parent/time/add" method="post" class="t-btns">
+              <input type="hidden" name="csrf_token" value="{{ csrf }}">
+              <button name="minutes" value="15" class="t-lg" aria-label="Add 15 minutes today" data-cmd-action="Add 15 minutes today" data-keywords="+15 more time extra reward">+15 min</button>
+              <button name="minutes" value="30" class="secondary t-lg" aria-label="Add 30 minutes today" data-cmd-action="Add 30 minutes today" data-keywords="+30 more time extra reward">+30 min</button>
+            </form>
+          </div>
+          <div class="t-ctl">
+            <p class="t-lbl">Today</p>
+            <form action="/parent/rewards" method="post" class="t-btns">
+              <input type="hidden" name="csrf_token" value="{{ csrf }}">
+              {% if state.override %}<button name="action" value="clear_override" class="secondary" data-cmd-action="Cancel today's unlock" data-keywords="rewards lock">Cancel today's unlock</button>
+              {% else %}<button name="action" value="override" class="secondary" data-cmd-action="Unlock rewards for today" data-keywords="open rewards override"{% if state.locked or state.night %} disabled aria-describedby="unlock-note"{% endif %}>Unlock for today</button>{% endif %}
+            </form>
+            {% if state.locked and not state.override %}<p class="hintline" id="unlock-note">Grounded Mode keeps rewards closed, so unlocking waits until it ends.</p>
+            {% elif state.night and not state.override %}<p class="hintline" id="unlock-note">Night mode keeps rewards closed until the morning, so unlocking waits until then.</p>
+            {% elif state.hub_closed %}<p class="hintline">Family Hub: no screen time today ({{ state.no_screens }}). Unlock for today still opens his rewards.</p>{% endif %}
+          </div>
+          <div class="t-ctl">
+            <p class="t-lbl">Grounded Mode{% if state.locked %} <span class="chip danger">{% if state.grounded_until %}rewards back {{ state.rewards_back }}{% else %}on{% endif %}</span>{% endif %}</p>
+            {% if state.locked %}
+            <form action="/parent/rewards" method="post" class="t-btns">
+              <input type="hidden" name="csrf_token" value="{{ csrf }}">
+              <button name="action" value="unground" data-cmd-action="End Grounded Mode" data-cmd-reveal="shows the button, nothing changes yet" data-keywords="ungrounded rewards back">End Grounded Mode</button>
+            </form>
+            {% else %}
+            <form action="/parent/rewards" method="post" class="t-btns">
+              <input type="hidden" name="csrf_token" value="{{ csrf }}">
+              <select name="days" class="w-auto" aria-label="How long">{% for k, label in grounded_days.items() %}<option value="{{ k }}">{{ label }}</option>{% endfor %}</select>
+              <button name="action" value="ground" class="danger-tonal" aria-label="Start Grounded Mode" data-cmd-action="Start Grounded Mode" data-cmd-reveal="shows it, so you choose how long" data-keywords="ground grounded punish lock rewards">Start</button>
+            </form>
+            <p class="hintline">Missions and practice still work; rewards stay closed and his screen says why.</p>
+            {% endif %}
+          </div>
+          <div class="t-ctl">
+            {% if night.on or night.enabled %}
+            <p class="t-lbl">Night mode <span class="chip info">{% if night.on %}on until {{ night.end }}{% else %}starts {{ night.start }}{% endif %}</span></p>
+            <div class="t-btns">
+              {% if night.on %}
+                <form action="/parent/night/now" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="action" value="skip"><button class="secondary" data-cmd-action="Turn night mode off until the morning" data-keywords="night bedtime skip">Turn off until the morning</button></form>
+              {% else %}
+                <form action="/parent/night/now" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="action" value="start"><button class="secondary" data-cmd-action="Start night mode now" data-cmd-reveal="shows the button, nothing changes yet" data-keywords="night bedtime sleep">Start night mode now</button></form>
+              {% endif %}
+              <form action="/parent/night/now" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="action" value="schedule"><button class="ghost">Follow the schedule</button></form>
+            </div>
+            {% if night.on and not night.playable %}<p class="hintline">No playlist set: he sees a calm "Good night" screen.</p>{% endif %}
+            <p class="t-foot"><a href="#bedtime" data-tab="bedtime">Schedule &rarr;</a></p>
+            {% else %}
+            <p class="t-lbl">Night mode</p>
+            <p class="t-calm">Night mode is off · <a href="#bedtime" data-tab="bedtime">Set it up &rarr;</a></p>
+            {% endif %}
+          </div>
+          <div class="t-ctl">
+            <p class="t-lbl">Maintenance{% if maintenance.active %} <span class="chip warn">On until {{ maintenance.until }} ({{ maintenance.minutes_left }} min left)</span>{% endif %}</p>
+            {% if maintenance.active %}
+            <form action="/parent/maintenance/end" method="post" class="t-btns"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button data-cmd-action="End maintenance now" data-keywords="kiosk back desktop">End maintenance now</button></form>
+            <p class="hintline">The kiosk is closed so you can use the Pi's desktop. It comes back by itself at {{ maintenance.until }}, or double-click <b>Start Lesson Gate</b> on the Pi's desktop.</p>
+            {% else %}
+            <form action="/parent/maintenance" method="post" class="t-btns">
+              <input type="hidden" name="csrf_token" value="{{ csrf }}">
+              <select name="minutes" class="w-auto" aria-label="For how long">
+                {% for m in [15, 30, 60, 120, 240] %}<option value="{{ m }}" {{ 'selected' if m == 60 }}>{{ m }} minutes</option>{% endfor %}
+              </select>
+              <button class="danger-tonal" aria-label="Start maintenance mode">Start</button>
+            </form>
+            <p class="hintline">Closes the kiosk so you can use the Pi's desktop. It always comes back by itself.</p>
+            {% endif %}
+          </div>
+        </article>
+
+        <article class="card t-screen" id="screen-card" data-cmd="His screen" data-keywords="screenshot monitor what is he doing see">
+          <div class="t-head">
+            <h2>His screen</h2>
+            <button type="button" id="take-screenshot" class="secondary small t-right" data-cmd-action="Take a screenshot of his screen" data-keywords="monitor picture see">Take screenshot</button>
+          </div>
+          <div class="t-shot">
+            <img id="screen-image" alt="Screenshot of the Lesson Gate monitor" hidden>
+            <span class="t-shot-empty" aria-hidden="true"><svg class="icon"><use href="#i-kiosk"/></svg></span>
+          </div>
+          <p class="hintline" id="screen-status">See what's on his monitor right now. Screenshots aren't saved on the Pi.</p>
+          <a id="screen-save" class="button secondary small" download hidden>Save image</a>
+        </article>
+
+        <article class="card t-school" data-cmd="Coming up at school" data-keywords="school dates calendar">
+          <div class="t-head"><h2>Coming up at school</h2><a class="button ghost small t-right" href="#school" data-tab="school">School &rarr;</a></div>
+          {# dates and to-dos in one list, by day (school_view's "soon") #}
+          {% if school.soon %}
+          {% for e in school.soon %}
+          <div class="t-ev">
+          {% if e.is_todo %}
+            <span class="t-d">{{ 'Overdue' if e.overdue else 'Due ' ~ (e.when if e.when in ('Today!', 'Tomorrow') else e.date_label) }}</span>
+            <span class="t-w">{{ e.title }}</span>
+            <span class="chip warn">to-do</span>
+          {% else %}
+            <span class="t-d">{{ e.when if e.when in ('Today!', 'Tomorrow', 'ongoing') else e.date_label }}</span>
+            <span class="t-w">{{ e.emoji }} {{ e.title }}</span>
+            {% if e.hub and e.family and not e.can_remove %}<span class="chip ok">family</span>{% elif e.for_child %}<span class="chip ok">his calendar</span>{% endif %}{% if e.hub and not e.can_remove and not e.twin %}<span class="chip">Family Hub</span>{% endif %}
+          {% endif %}
+          </div>
+          {% endfor %}
+          {% else %}
+          <p class="t-calm">Nothing coming up. Dates from his class newsletter land here.</p>
+          {% endif %}
+        </article>
+      </div>
+
+      <article class="card t-acts" data-cmd="Latest activity" data-keywords="recent log what happened">
+        <div class="t-head"><h2>Latest activity</h2><a class="button ghost small t-right" href="#activity" data-tab="activity">All activity &rarr;</a></div>
+        {% for a in recent_activity %}
+        <p class="t-act"><time datetime="{{ a.created_at }}">{{ a.when }}</time><span>{{ a.message }}</span></p>
+        {% else %}
+        <p class="t-calm">No activity yet.</p>
+        {% endfor %}
+      </article>
+
+      </div>
+    </section>

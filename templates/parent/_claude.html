@@ -1,0 +1,49 @@
+    <section class="tab stack setup" id="claude" hidden>
+      <p class="status-strip">
+        {% if claude.source %}<a class="chip ok" href="#claude-key">Claude is on</a>{% else %}<a class="chip warn" href="#claude-key">No API key</a>{% endif %}
+        <a class="chip" href="#claude-key">{{ claude.models.get(claude.model, claude.model) }}</a>
+        <a class="chip {{ 'danger' if claude_cap and claude_spend >= claude_cap }}" href="#claude-spend">${{ '%.2f'|format(claude_spend) }}{% if claude_cap %} of ${{ '%.2f'|format(claude_cap) }}{% endif %} this month</a>
+      </p>
+
+      <article class="card" id="claude-key" data-anchor="claude-key" data-cmd="Claude API key and model" data-keywords="api key anthropic model sonnet haiku opus">
+        <div class="s-head"><h2>API key and model</h2></div>
+        <p>Status: {% if claude.source == 'settings' %}<span class="badge ok">API key saved {{ claude.hint }}</span>
+          {% elif claude.source == '.env' %}<span class="badge ok">using the key from .env {{ claude.hint }}</span>
+          {% else %}<span class="badge warn">no API key: Claude features are off</span>{% endif %}</p>
+        <form action="/parent/claude" method="post">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="return_to" value="claude">
+          <div class="field-row">
+            <label>API key {% if claude.source %}<small>(leave blank to keep the current one)</small>{% endif %}
+              <input type="password" name="api_key" autocomplete="off" maxlength="320" placeholder="sk-ant-…"></label>
+            <label>Model
+              <select name="model">{% for m, label in claude.models.items() %}<option value="{{ m }}" {{ 'selected' if m == claude.model }}>{{ label }}</option>{% endfor %}</select></label>
+          </div>
+          <button>Save</button>
+        </form>
+        <div class="row">
+          <form action="/parent/claude/test" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="return_to" value="claude"><button class="secondary" data-cmd-action="Test the Claude API key" data-keywords="anthropic">Test key</button></form>
+          {% if claude.source == 'settings' %}
+          <form action="/parent/claude/remove-key" method="post" data-confirm="Remove the saved API key? Claude features stop until you add one again."><input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="return_to" value="claude"><button class="danger">Remove key</button></form>
+          {% endif %}
+        </div>
+        <p class="hintline">Create a key at console.anthropic.com (API Keys). Claude usage is billed to that account's API credit, not to a Claude.ai subscription.</p>
+      </article>
+
+      <article class="card" id="claude-spend" data-anchor="claude-spend" data-cmd="Monthly spending" data-keywords="spend cap budget cost dollars claude">
+        <div class="s-head"><h2>Monthly spending</h2></div>
+        <p class="spend-line"><b class="spend-big">${{ '%.2f'|format(claude_spend) }}</b> {% if claude_cap %}of ${{ '%.2f'|format(claude_cap) }} cap this month{% else %}this month (estimated), no cap{% endif %}</p>
+        {% if claude_cap %}<progress class="t-bar{{ ' danger' if claude_spend >= claude_cap }}" value="{{ [claude_spend, claude_cap]|min }}" max="{{ claude_cap }}">${{ '%.2f'|format(claude_spend) }} of ${{ '%.2f'|format(claude_cap) }}</progress>{% endif %}
+        <form action="/parent/settings" method="post" class="set-row">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="fields" value="claude_monthly_cap"><input type="hidden" name="return_to" value="claude">
+          <div class="set-text">
+            <label for="claude-cap">Monthly spending cap</label>
+            <p class="hintline">In dollars. Claude stops for the rest of the month when it's reached. 0 = no cap.</p>
+          </div>
+          <div class="set-ctl">
+            <span class="unit">$</span><input type="number" id="claude-cap" min="0" max="1000" step="0.01" name="claude_monthly_cap" value="{{ s.claude_monthly_cap }}" required class="w-xs">
+            <button class="secondary">Save</button>
+          </div>
+        </form>
+        <p class="hintline">Reading passages come only from your <a href="#approved-sites">approved sites</a> (Questions › Reading). The chats that spend it are on <a href="#home-claude">Today</a> and each subject's Questions page.</p>
+      </article>
+    </section>

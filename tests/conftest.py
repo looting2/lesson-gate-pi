@@ -1,23 +1,97 @@
+import ipaddress
 import json
 import os
 import re
+import socket
 import tempfile
+import urllib.parse
 
 # Must be set before app is imported so it never touches the real data folder.
 os.environ["LESSON_GATE_DATA"] = tempfile.mkdtemp(prefix="lesson-gate-import-")
-os.environ.update(PARENT_PASSWORD="test-password", PARENT_PIN="13579", SECRET_KEY="test-secret-key-for-sessions")
+os.environ.update(PARENT_PASSWORD="test-password", PARENT_PIN="13579", SECRET_KEY="test-secret-key-for-sessions",
+                  LESSON_GATE_DEBUG="1")  # a back("...") to a page that doesn't exist fails the test
 # Never the checkout's real gaming PC: app.py loads .env, which doesn't replace values that are already set.
 os.environ.update(STEAM_HOST_URL="", STEAM_HOST_TOKEN="", ALLOW_STEAM_LAUNCH="")
+# Nor the checkout's real Family Hub: with these empty, Lesson Gate runs on its own (the hub tests set them).
+os.environ.update(HUB_URL="", HUB_KEY="", HUB_PERSON="")
 
 import pytest
 from fastapi.testclient import TestClient
 
 import app as lesson_app
+import hub_link
 import questions as qlib
 
 SECRET_MATH = "7731"
 SECRET_SPELLING = "zebrafish"
 SAMPLE_SENTENCE = lesson_app.DEFAULT_MISSIONS["typing"][1]
+
+
+def no_network(method, url, headers, body, timeout):
+    raise AssertionError(f"a test tried to reach the network: {method} {url.split('?')[0]}")
+
+
+_LOCAL_NAMES = {"localhost", "127.0.0.1", "::1", "", None}
+
+
+def _proxy_ports() -> set:
+    """The ports of any web proxy set in the environment: reaching one is reaching the internet."""
+    ports = set()
+    for name in ("http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+        try:
+            ports.add(urllib.parse.urlsplit(os.environ.get(name, "")).port)
+        except ValueError:
+            pass
+    return ports - {None}
+
+
+@pytest.fixture(autouse=True)
+def network_guard(monkeypatch):
+    """No test reaches the internet. A test may talk to a server it started on this machine (127.0.0.1), but any
+    other address, a name lookup for one, or the web proxy fails the test, even when the code swallows the error."""
+    tried = []
+    proxies = _proxy_ports()
+    real_connect, real_connect_ex, real_lookup = socket.socket.connect, socket.socket.connect_ex, socket.getaddrinfo
+
+    def local(address) -> bool:
+        if not isinstance(address, tuple):
+            return True  # a Unix socket
+        host = address[0]
+        try:
+            loopback = ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            loopback = host in _LOCAL_NAMES
+        return loopback and address[1] not in proxies
+
+    def connect(sock, address):
+        if not local(address):
+            tried.append(f"connect to {address[0]}:{address[1]}")
+            raise OSError("a test tried to reach the network")
+        return real_connect(sock, address)
+
+    def connect_ex(sock, address):
+        if not local(address):
+            tried.append(f"connect to {address[0]}:{address[1]}")
+            return 111  # connection refused
+        return real_connect_ex(sock, address)
+
+    def lookup(host, *args, **kwargs):
+        name = host.decode() if isinstance(host, bytes) else host
+        try:
+            ipaddress.ip_address(name)
+            is_name = False
+        except (TypeError, ValueError):
+            is_name = name not in _LOCAL_NAMES
+        if is_name:
+            tried.append(f"look up {name}")
+            raise socket.gaierror(socket.EAI_NONAME, "a test tried to reach the network")
+        return real_lookup(host, *args, **kwargs)
+
+    monkeypatch.setattr(socket.socket, "connect", connect)
+    monkeypatch.setattr(socket.socket, "connect_ex", connect_ex)
+    monkeypatch.setattr(socket, "getaddrinfo", lookup)
+    yield
+    assert not tried, "a test tried to reach the network: " + ", ".join(tried)
 
 
 @pytest.fixture
@@ -29,6 +103,7 @@ def data_dir(tmp_path, monkeypatch):
     monkeypatch.setattr(lesson_app, "close_kiosk_browser", lambda: None)  # never touch real processes
     monkeypatch.setattr(lesson_app, "cancel_launch_on_pc", lambda app_id: None)  # nor a real gaming PC
     monkeypatch.setattr(lesson_app, "fetch_game_art_later", lambda app_id: None)  # nor Steam's servers
+    monkeypatch.setattr(hub_link, "transport", no_network)  # nor Family Hub (the hub tests use a FakeHub)
     return tmp_path
 
 

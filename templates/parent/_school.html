@@ -1,0 +1,168 @@
+    {# School: read the class newsletter, check what Claude found, then what's coming up (left) and your to-dos and
+       what his screen shows (right). #}
+    <section class="tab stack" id="school" hidden{% if school.week_of %} data-subtitle="Week of {{ school.week_of }}"{% endif %}>
+      <article class="card sc-read" data-cmd="Class newsletter" data-keywords="newsletter smore link teacher read">
+        <div class="t-head"><h2>Class newsletter</h2>{% if school.last_read %}<span class="t-right t-meta">Last read: {{ school.last_read }}</span>{% endif %}</div>
+        <form action="/parent/school/newsletter" method="post" class="row claude-form sc-read-form">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          <input name="url" type="url" required placeholder="Paste the Smore link: https://app.smore.com/n/..." class="grow" aria-label="Link to the Smore newsletter">
+          <button class="t-lg">Read it</button>
+        </form>
+        <p class="hintline">The Pi reads the teacher's Smore page and Claude picks out the dates, the things you need to do, and what the class is learning. You check everything before anything reaches his screen.</p>
+      </article>
+
+      {% for nl in school.reviews %}{% set f = nl.found %}
+      <article class="card review-newsletter sc-check" data-anchor="newsletter-{{ nl.id }}">
+        <div class="sc-check-head">
+          <h2>Check: {{ nl.title }}{% if f.week_of %} <small>(week of {{ f.week_of|nice_date }})</small>{% endif %}</h2>
+          <p class="rv-meta"><span class="chip warn"><span class="t-dot warn"></span>Waiting for you</span>
+            {% if f.events %}<span class="chip">{{ f.events|length }} date{{ '' if f.events|length == 1 else 's' }}</span>{% endif %}
+            {% if f.todos %}<span class="chip">{{ f.todos|length }} to-do{{ '' if f.todos|length == 1 else 's' }}</span>{% endif %}
+            {% if f.topics %}<span class="chip">{{ f.topics|length }} topic{{ '' if f.topics|length == 1 else 's' }}</span>{% endif %}
+            {% if f.spelling_words %}<span class="chip">spelling words</span>{% endif %}
+            {% if f.vocabulary %}<span class="chip">vocabulary</span>{% endif %}</p>
+          {% if f.summary %}<p class="sc-summary">{{ f.summary }}</p>{% endif %}
+        </div>
+        <form action="/parent/school/newsletter/{{ nl.id }}/save" method="post" id="nl-save-{{ nl.id }}" class="sc-check-body">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          {% if f.events %}
+          <div class="sc-part">
+          <h3>Dates ({{ f.events|length }})</h3>
+          <div class="table-wrap"><table class="review-table">
+            <colgroup><col class="sc-c-date"><col><col class="sc-c-goes"><col class="sc-c-sees"><col class="sc-c-remind"></colgroup>
+            <thead><tr><th>Date</th><th>What</th><th>Goes on</th><th>What he sees</th><th class="sc-remind">Remind me</th></tr></thead>
+            <tbody>{% for e in f.events %}
+              <tr>
+                <td data-label="Date"><b>{{ e.date_label or e.date }}</b>{% if e.time %}<br><small>{{ e.time }}</small>{% endif %}</td>
+                <td data-label="What">{{ e.emoji }} <b>{{ e.title }}</b>{% if e.on_hub %} <span class="badge">already on Family Hub</span>{% elif e.saved %} <span class="badge">already saved</span>{% endif %}{% if e.details %}<br><small>{{ e.details }}</small>{% endif %}</td>
+                <td data-label="Goes on"><select name="event{{ loop.index0 }}">
+                  <option value="both" {{ 'selected' if e.for_child and not e.saved }}>His calendar and mine</option>
+                  <option value="mine" {{ 'selected' if not e.for_child and not e.saved }}>Only mine</option>
+                  <option value="skip" {{ 'selected' if e.saved }}>Skip</option></select></td>
+                <td data-label="What he sees"><input name="event{{ loop.index0 }}_text" value="{{ e.child_text or e.title }}" maxlength="160"></td>
+                <td data-label="Remind me" class="sc-remind"><input type="checkbox" name="event{{ loop.index0 }}_remind" value="1" {{ 'checked' if school.reminders_on and (e.for_child or e.kind in ('no_school', 'early_release', 'trip', 'test')) }} aria-label="Remind me the evening before"></td>
+              </tr>{% endfor %}</tbody>
+          </table></div>
+          {% if not school.reminders_on %}<p class="hintline">Phone reminders are off. To get them, tick <b>School reminders</b> in <a href="#alerts">Phone alerts</a> (reminders you tick here then go out from then on).</p>{% endif %}
+          </div>
+          {% endif %}
+          {% if f.dates_dropped %}<p class="hintline">{{ f.dates_dropped }} date{{ '' if f.dates_dropped == 1 else 's' }} in the newsletter couldn't be placed on a calendar day and {{ 'was' if f.dates_dropped == 1 else 'were' }} left out; add {{ 'it' if f.dates_dropped == 1 else 'them' }} below by hand if needed.</p>{% endif %}
+          {% if f.todos %}
+          <div class="sc-part">
+          <h3>Your to-dos ({{ f.todos|length }})</h3>
+          <ul class="check-list">{% for todo in f.todos %}
+            <li><label><input type="checkbox" name="todo{{ loop.index0 }}" value="1" {{ '' if todo.saved else 'checked' }}> <b>{{ todo.title }}</b>{% if todo.saved %} <span class="badge">already saved</span>{% endif %}{% if todo.due_date %} <span class="badge">due {{ todo.due_date|nice_date }}</span>{% endif %}{% if todo.details %}<br><small>{{ todo.details }}</small>{% endif %}</label></li>
+          {% endfor %}</ul>
+          </div>
+          {% endif %}
+          {% if f.topics %}
+          <div class="sc-part">
+          <h3>This week in class: practice questions</h3>
+          <ul class="check-list">{% for tp in f.topics %}
+            <li><label><input type="checkbox" name="topic{{ loop.index0 }}" value="1" checked> <b>{{ tp.subject|capitalize }}</b>: {{ tp.about }}</label></li>
+          {% endfor %}</ul>
+          <label class="sc-count">Questions per subject <input type="number" name="count" min="3" max="8" value="5" class="w-xs"></label>
+          <p class="hintline">Claude drafts them after you save; they wait in <a href="#review">Review</a> for you to approve.</p>
+          </div>
+          {% endif %}
+          {% if f.spelling_words %}
+          <div class="sc-part">
+          <h3>Spelling words</h3>
+          <p class="sc-words">{{ f.spelling_words|join(', ') }}</p>
+          <label><input type="checkbox" name="spelling" value="1" checked> Add them to his spelling practice ("Hear the word" and spell it; words he already has are skipped)</label>
+          <label><input type="checkbox" name="retire_old" value="1" checked> Retire last week's list</label>
+          </div>
+          {% endif %}
+          {% if f.spelling_skipped %}<p class="hintline">Not added (not single words): {{ f.spelling_skipped|join(', ') }}. Add them by hand under Questions > This week's spelling words if you want them.</p>{% endif %}
+          {% if f.vocabulary %}
+          <div class="sc-part">
+          <h3>Vocabulary</h3>
+          <ul class="sc-vocab">{% for v in f.vocabulary %}<li><b>{{ v.word }}</b>: {{ v.meaning }} <small>"{{ v.sentence }}"</small></li>{% endfor %}</ul>
+          <label><input type="checkbox" name="vocabulary" value="1" checked> Use these as his Word of the day on the next school days (starting tomorrow)</label>
+          </div>
+          {% endif %}
+        </form>
+        <div class="sc-check-foot">
+          <button form="nl-save-{{ nl.id }}">Save</button>
+          <form action="/parent/school/newsletter/{{ nl.id }}/dismiss" method="post" class="inline" data-confirm="Dismiss this newsletter? Nothing from it is saved."><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="ghost">Dismiss this newsletter</button></form>
+          <span class="t-meta">Only what's ticked or chosen is saved.</span>
+        </div>
+      </article>
+      {% endfor %}
+
+      <div class="sc-grid">
+        <div class="sc-left">
+          <article class="card sc-upcoming" data-anchor="school-upcoming" data-cmd="Coming up" data-keywords="school dates calendar events">
+            <div class="t-head"><h2>Coming up</h2>{% if school.upcoming %}<span class="chip" data-upcoming-count>{{ school.upcoming_count }} date{{ '' if school.upcoming_count == 1 else 's' }}</span>{% endif %}</div>
+            {% if school.upcoming %}
+            <ul class="event-list sc-list{{ ' sc-hub' if school.hub_on }}">{% for e in school.upcoming %}
+              <li data-cmd="{{ e.title }}" data-cmd-kind="School date" data-keywords="{{ e.date_label }}">
+                <span class="date">{{ e.date_label }}{% if e.time_text %}<small>{{ e.time_text }}</small>{% endif %}</span>
+                <span class="what">{{ e.emoji }} {{ e.title }}{% if e.repeat %} <small>· {{ e.repeat }}</small>{% endif %}{% if e.where %} <small>· {{ e.where }}</small>{% endif %}{% if e.details %} <small>· {{ e.details }}</small>{% endif %}{% if school.hub_on and e.hub_why %}<small class="sc-why">{{ e.hub_why }}</small>{% endif %}</span>
+                <span class="sc-tags">{% set hubs_own = school.hub_on and e.hub and not e.can_remove and (e.family or not e.twin) %}{% if hubs_own and not e.for_child %}<span class="chip" title="Turn on &ldquo;Show his hub events on his screen&rdquo; on the Family Hub page to show it">not on his screen</span>{% elif hubs_own and e.family %}<span class="chip ok" title="On the whole family's calendar">family</span>{% elif e.for_child %}<span class="chip ok" title="On his calendar: {{ e.child_text }}">his calendar</span>{% else %}<span class="chip">only you</span>{% endif %}{% if e.remind and school.reminders_on %}<span class="chip" title="Phone alert the evening before" aria-label="Reminder the evening before">&#128276;</span>{% endif %}{% if school.hub_on %}{% if e.waiting %}<span class="chip warn" title="{{ e.hub_error or 'Goes to Family Hub at the next sync' }}">waiting to send</span>{% endif %}<span class="chip">from {{ e.from }}</span>{% endif %}</span>
+                {% if not school.hub_on or e.can_remove %}
+                <form action="/parent/school/items/{{ e.id }}/delete" method="post" class="inline" data-confirm="Remove {{ e.title }}? It comes off the calendar{{ ' and Family Hub' if school.hub_on }} for good."><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="ghost small sc-remove" aria-label="Remove {{ e.title }}">Remove</button></form>
+                {% else %}<span class="t-meta sc-elsewhere">Change it in Family Hub</span>{% endif %}
+              </li>{% endfor %}</ul>
+            {% else %}<p class="t-calm">No dates yet. Read a newsletter above, or add one below.</p>{% endif %}
+            {% if school.hub_on %}<p class="hintline">Family Hub keeps the school dates: this is its calendar for him and the family. Dates you save here go there within a few minutes.{% if school.hub_no_adults %} Family Hub lists no adults, so dates marked "only you" go on the whole family's calendar there.{% endif %}</p>{% endif %}
+          </article>
+
+          <article class="card sc-week" data-cmd="This week in class" data-keywords="topics spelling words vocabulary learning">
+            <div class="t-head"><h2>This week in class</h2>{% if school.latest %}<span class="t-right t-meta">from {{ school.latest.title }}{% if school.latest.week_of %} (week of {{ school.latest.week_of|nice_date }}){% endif %}</span>{% endif %}</div>
+            {% set lf = school.latest.found if school.latest else {} %}
+            {% if lf.topics or lf.spelling_words or lf.vocabulary %}
+            {% for tp in lf.topics or [] %}<p class="sc-topic"><b>{{ tp.subject|capitalize }}</b><span>{{ tp.about }}</span></p>{% endfor %}
+            {% if lf.spelling_words %}<p class="sc-topic"><b>Spelling</b><span>{{ lf.spelling_words|join(', ') }}</span></p>{% endif %}
+            {% if lf.vocabulary %}<p class="sc-topic"><b>Vocabulary</b><span>{{ lf.vocabulary|map(attribute='word')|join(', ') }}</span></p>{% endif %}
+            {% else %}<p class="t-calm">What the class is learning shows here once you save a newsletter.</p>{% endif %}
+          </article>
+        </div>
+
+        <div class="sc-right">
+          <article class="card sc-todos" data-anchor="school-todos" data-cmd="Your to-dos" data-keywords="school todo tasks forms sign">
+            {% set open_todos = school.todos|rejectattr('done_at')|list|length %}
+            <div class="t-head"><h2>Your to-dos</h2>{% if open_todos %}<span class="chip warn">{{ open_todos }} open</span>{% endif %}</div>
+            {% if school.todos %}
+            <ul class="event-list sc-list">{% for td in school.todos %}
+              <li class="{{ 'done' if td.done_at }}" data-cmd="{{ td.title }}" data-cmd-kind="School to-do">
+                <form action="/parent/school/items/{{ td.id }}/{{ 'undo' if td.done_at else 'done' }}" method="post" class="inline"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="tick" aria-label="{{ 'Not done' if td.done_at else 'Done' }}: {{ td.title }}">{{ '✓' if td.done_at else '' }}</button></form>
+                <span class="what"><b>{{ td.title }}</b>{% if td.details %}<small>{{ td.details }}</small>{% endif %}{% if td.day %}<span class="chip {{ 'warn' if td.overdue or (not td.done_at and td.when in ('Today!', 'Tomorrow')) }}">{{ 'overdue, was due' if td.overdue else 'due' }} {{ td.date_label }}</span>{% endif %}</span>
+                <form action="/parent/school/items/{{ td.id }}/delete" method="post" class="inline" data-confirm="Remove the to-do {{ td.title }} for good?"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="ghost small sc-remove" aria-label="Remove {{ td.title }}">Remove</button></form>
+              </li>{% endfor %}</ul>
+            {% else %}<p class="t-calm">Nothing to do right now.</p>{% endif %}
+          </article>
+
+          <article class="card sc-his" data-cmd="His calendar" data-keywords="what he sees school calendar">
+            <div class="t-head"><h2>His calendar</h2><span class="t-right t-meta">what he sees</span></div>
+            {% if school.his_preview %}
+            <div class="sc-kid">
+              <p class="sc-kid-over">Coming up</p>
+              <ul>{% for e in school.his_preview %}<li><span class="sc-when">{{ e.when }}</span> {{ e.emoji }} {{ e.child_text or e.title }}</li>{% endfor %}</ul>
+            </div>
+            <p class="hintline">The next two weeks on his screen. Dates marked "only you" never show there.</p>
+            {% else %}<p class="t-calm">Nothing on his calendar in the next two weeks. Dates you put on his calendar show here as he sees them.</p>{% endif %}
+          </article>
+        </div>
+      </div>
+
+      <article class="card sc-add" data-cmd="Add a date or to-do" data-keywords="school new date todo event">
+        <div class="t-head"><h2>Add a date or to-do</h2></div>
+        <form action="/parent/school/items" method="post">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          <div class="sc-add-grid">
+            <label>Type <select name="kind"><option value="event">Date</option><option value="todo">To-do</option></select></label>
+            <label>Day <input type="date" name="day"></label>
+            <label class="sc-add-wide">What <input name="title" required maxlength="120" placeholder="Picture day"></label>
+            <label>Emoji <input name="emoji" maxlength="8" placeholder="📸"></label>
+            <label class="sc-add-full">What he sees <input name="child_text" maxlength="160" placeholder="Smile for picture day!"></label>
+          </div>
+          <div class="row sc-add-foot">
+            <label><input type="checkbox" name="for_child" value="1"> On his calendar</label>
+            <label><input type="checkbox" name="remind" value="1" checked> Remind me</label>
+            <button class="secondary">Add</button>
+          </div>
+        </form>
+        <p class="hintline">Reminders go out from 6 pm the evening before, as a text or ntfy alert, when <a href="#alerts">Phone alerts</a> has "School reminders" ticked.</p>
+      </article>
+    </section>

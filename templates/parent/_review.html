@@ -1,0 +1,98 @@
+    {# Review: one inbox for everything Claude made that waits for the parent, from every subject, newest first:
+       draft sets (approve or discard) and the subject managers' retire suggestions. Today's Claude keeps its own
+       change cards on Today, so no form is ever on the page twice. #}
+    {% set review_sugs = [] %}
+    {% for k in kinds %}{% for sg in suggestions[k] %}{% set _ = review_sugs.append(sg) %}{% endfor %}{% endfor %}
+    {% set source_names = {'claude': 'From Claude', 'manager': 'From the Claude manager', 'spelling-list': "This week's spelling list",
+                           'newsletter': 'From the class newsletter'} %}
+    <section class="tab stack" id="review" hidden>
+      {% if batches or review_sugs %}
+      <div class="rv-head">
+        <p class="rv-count">
+          {% if batches %}<b>{{ batches|length }} set{{ '' if batches|length == 1 else 's' }} · {{ draft_total }} question{{ '' if draft_total == 1 else 's' }}</b> waiting{% endif %}
+          {%- if batches and review_sugs %} · {% endif %}
+          {%- if review_sugs %}<b>{{ review_sugs|length }} suggestion{{ '' if review_sugs|length == 1 else 's' }}</b> from Claude{% endif %}
+        </p>
+        <div class="row subject-pills" role="group" aria-label="Show one subject">
+          <button type="button" class="pill" data-review-filter="all">All</button>
+          {% for k in kinds if draft_counts[k] or suggestions[k] %}
+          <button type="button" class="pill" data-review-filter="{{ k }}">{{ k|capitalize }} <span class="pill-n">{{ draft_counts[k] + suggestions[k]|length }}</span></button>
+          {% endfor %}
+        </div>
+      </div>
+      {% endif %}
+
+      <article class="card review-empty empty-state"{% if batches or review_sugs %} hidden{% endif %}>
+        <svg class="icon"><use href="#i-review"/></svg>
+        <p>Nothing to review. Drafts from Claude land here.</p>
+        <a href="#questions" data-tab="questions" class="button secondary small">Questions &rarr;</a>
+      </article>
+      <p class="rv-none hintline" hidden>Nothing waiting for this subject. <a href="#review" data-tab="review">Show everything</a></p>
+
+      {% for batch_id, items in batches.items() %}
+        {% set subs = items|map(attribute='subject')|unique|list %}
+        {% set bp = batch_passages.get(batch_id) %}
+        <article class="card review-card" data-subjects="{{ subs|join(' ') }}" data-anchor="batch-{{ batch_id }}">
+          <header class="rv-card-head">
+            <div class="rv-title">
+              <h3>Draft set to review <span class="badge">{{ items|length }} question{{ '' if items|length == 1 else 's' }}</span></h3>
+              <p class="rv-meta">
+                {% for sj in subs %}<span class="chip info">{{ sj|capitalize }}</span> {% endfor %}
+                <span>{{ "Claude's passage" if bp else source_names.get(items[0].source, 'Draft') }}</span>
+              </p>
+            </div>
+            <div class="rv-actions">
+              <form action="/parent/batches/{{ batch_id }}/approve" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button>Approve all and publish</button></form>
+              <form action="/parent/batches/{{ batch_id }}/discard" method="post" data-confirm="Discard this whole draft set? Its questions are deleted."><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger-ghost">Discard set</button></form>
+            </div>
+          </header>
+          <p class="hintline">Publishing reopens today's mission for {{ subs|join(' and ') }} so your child gets the new questions.</p>
+          {% if bp %}
+            <details open class="rv-passage">
+              <summary><b>{{ bp.title }}</b> <span class="badge">{{ bp.kind|replace('_', ' ') }}</span>
+                {% if bp.source_url %}<a href="{{ bp.source_url }}" target="_blank" rel="noopener">{{ bp.source_title or bp.source_url }}</a>{% endif %}</summary>
+              <div class="passage-preview">{{ bp.body }}</div>
+              {{ story_picture_tools(bp, csrf, 'review') }}
+            </details>
+          {% endif %}
+          <div class="rv-grid">
+          {% for d in items|sort(attribute='id') %}
+            <div class="rv-q" data-anchor="q{{ d.id }}">
+              {% if d.has_visual %}<img class="q-thumb" src="/parent/questions/{{ d.id }}/visual.svg?v={{ v }}" alt="Question picture">{% endif %}
+              {% if d.image %}<img class="q-thumb" src="/parent/questions/{{ d.id }}/image?f={{ d.image }}" alt="Question picture">{% endif %}
+              <p class="rv-badges"><span class="badge">{{ d.type_label }}</span>{% if d.standard %} <span class="badge std" title="{{ d.standard }}">{{ d.standard.split(' ')[0] }}</span>{% endif %}{% if subs|length > 1 %} <span class="badge">{{ d.subject }}</span>{% endif %}</p>
+              <p class="rv-prompt">{{ d.prompt }}</p>
+              <p class="rv-facts">
+                <b>Answer:</b> {{ d.answer_text }}{% if d.wrong_text %}<br><b>Wrong choices:</b> {{ d.wrong_text }}{% endif %}
+                {% if d.hint %}<br><b>Hint:</b> {{ d.hint }}{% endif %}{% if d.explanation %}<br><b>Explanation:</b> {{ d.explanation }}{% endif %}
+                {% if d.flag %}<br><span class="error">{{ d.flag }}</span>{% endif %}
+                {% if d.evidence %}<br><b>Backed by:</b> <q>{{ d.evidence }}</q>{% endif %}
+                {% if d.source_url %}<br><b>Source:</b> <a href="{{ d.source_url }}" target="_blank" rel="noopener">{{ d.source_url }}</a>{% endif %}</p>
+              <div class="row rv-q-actions">
+                <form action="/parent/questions/{{ d.id }}/approve" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="return_to" value="review"><button class="secondary small">Approve this one</button></form>
+                <form action="/parent/questions/{{ d.id }}/delete" method="post" data-confirm="Delete this question for good? Retire keeps it out of his rounds without deleting it."><input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="return_to" value="review"><button class="danger small">Discard</button></form>
+              </div>
+              {{ picture_tools(d, csrf, 'review') }}
+            </div>
+          {% endfor %}
+          </div>
+        </article>
+      {% endfor %}
+
+      {% if review_sugs %}
+      <article class="card rv-sugs" data-subjects="{{ review_sugs|map(attribute='subject')|unique|join(' ') }}">
+        <div class="t-head"><h2>Claude's suggestions</h2><span class="hintline t-right">Nothing changes until you press Apply.</span></div>
+        {% for sg in review_sugs %}
+          <div class="suggestion" data-subjects="{{ sg.subject }}" data-anchor="suggestion-{{ sg.id }}">
+            <p><b>Suggestion:</b> retire {{ sg.prompts|length }} question{{ '' if sg.prompts|length == 1 else 's' }}. {{ sg.reason }}</p>
+            <p class="rv-meta"><span class="chip info">{{ sg.subject|capitalize }}</span> <span>from the {{ sg.subject }} Claude manager</span></p>
+            <ul>{% for pr in sg.prompts %}<li>{{ pr }}</li>{% endfor %}</ul>
+            <div class="row">
+              <form action="/parent/suggestions/{{ sg.id }}/apply" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="small">Apply</button></form>
+              <form action="/parent/suggestions/{{ sg.id }}/dismiss" method="post" data-confirm="Dismiss this suggestion? It goes away for good."><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="ghost small">Dismiss</button></form>
+            </div>
+          </div>
+        {% endfor %}
+      </article>
+      {% endif %}
+    </section>

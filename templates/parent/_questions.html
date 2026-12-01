@@ -1,0 +1,267 @@
+    {# Questions: one page per subject (#questions/math), or All. The pills switch subjects (parent.js filters on
+       data-subjects; data-not-all = only on a subject's page, never in All). #}
+    <section class="tab stack" id="questions" hidden data-subject-types='{{ subject_types|tojson }}' data-csrf="{{ csrf }}">
+      <div class="questions-bar">
+        <a href="#missions" data-tab="missions" class="button ghost small">← Missions</a>
+        <h2 id="questions-title">Questions</h2>
+      </div>
+      <div class="row subject-pills" role="group" aria-label="Subject">
+        <button type="button" class="pill" data-subject-filter="all" aria-pressed="false">All</button>
+        {% for k in kinds %}<button type="button" class="pill" data-subject-filter="{{ k }}" aria-pressed="false">{{ k|capitalize }}{% if draft_counts[k] or suggestions[k] %}<i class="pill-dot" title="waiting in Review"></i>{% endif %}</button>{% endfor %}
+      </div>
+
+      {% for k in kinds if draft_sets[k] or suggestions[k] %}
+      <p class="q-banner" data-subjects="{{ k }}" data-not-all>
+        <svg class="icon"><use href="#i-review"/></svg>
+        <span>{% if draft_sets[k] %}<b>{{ draft_sets[k] }} draft set{{ '' if draft_sets[k] == 1 else 's' }} for {{ k|capitalize }}</b> {{ 'is' if draft_sets[k] == 1 else 'are' }} waiting for you{% endif %}
+          {%- if draft_sets[k] and suggestions[k] %}, and {% endif %}
+          {%- if suggestions[k] %}{% if not draft_sets[k] %}<b>Claude</b> has {% endif %}{{ suggestions[k]|length }} idea{{ '' if suggestions[k]|length == 1 else 's' }} for what to retire{% endif %}.</span>
+        <a href="#review/{{ k }}" data-tab="review/{{ k }}" class="button secondary small">Review &rarr;</a>
+      </p>
+      {% endfor %}
+
+      {# All: one small card per subject, to see where things stand and open one #}
+      <div class="q-overview" data-subjects="all">
+        {% for k in kinds %}{% set cfg = configs|selectattr('kind', 'equalto', k)|first %}
+          {% set np = needs_practice|selectattr('subject', 'equalto', k)|list|length %}
+          <article class="card q-subject">
+            <div class="t-head"><h3>{{ cfg.title if cfg else k|capitalize }}</h3>
+              {% if cfg %}<span class="chip {{ 'ok' if cfg.active else '' }} t-right">{{ 'On' if cfg.active else 'Off' }}</span>{% endif %}</div>
+            <p class="q-stats"><span><b>{{ counts[k] }}</b> approved</span>
+              {% if np %}<span><b>{{ np }}</b> to practice</span>{% endif %}</p>
+            <p class="q-subject-foot">
+              {% set waiting = draft_counts[k] + suggestions[k]|length %}
+              {% if waiting %}<a class="chip warn" href="#review/{{ k }}" data-tab="review/{{ k }}">{{ waiting }} waiting in Review</a>{% endif %}
+              <a href="#questions/{{ k }}" class="button secondary small">Open</a></p>
+          </article>
+        {% endfor %}
+      </div>
+
+      <div class="q-layout">
+      <article class="card q-add" data-subjects="{{ kinds|join(' ') }}" data-cmd="Add questions" data-keywords="new questions write">
+        <h2>Add questions</h2>
+        <p class="hintline">Pick a way to add questions. Anything Claude writes waits in <a href="#review" data-tab="review">Review</a> until you approve it.</p>
+        <details class="add-method" data-subjects="spelling" data-open-for="spelling" data-cmd="This week's spelling words" data-keywords="spelling list words">
+          <summary>This week's spelling words</summary>
+        <p>Paste the list from school, one word per line (or separated by commas). You can add your own clue as <code>word: clue</code>.</p>
+        {% if not speech_available %}<p class="error">"Hear the word" needs espeak-ng on the Pi (sudo apt install espeak-ng). Without it, words with no clue can't be heard.</p>{% endif %}
+        <form class="claude-form" data-claude-if="use_claude" action="/parent/spelling-list" method="post">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          <label>Words <textarea name="words" rows="6" required placeholder="because&#10;friend&#10;school"></textarea></label>
+          <label><input type="checkbox" name="use_claude" value="1" {{ 'checked' if ai_enabled }}> Use Claude to write a clue sentence for each word and some typing practice (you review it first)</label>
+          <label><input type="checkbox" name="retire_old" value="1" checked> Retire previous spelling lists</label>
+          <button>Add spelling list</button>
+        </form>
+        </details>
+        <details class="add-method" data-subjects="reading" data-open-for="reading" data-cmd="Short story with questions" data-keywords="reading story write">
+          <summary>Short story with questions (like his class worksheets)</summary>
+        <p>Claude writes a new short story for a 3rd grader (150 to 280 words) and questions about it: the main idea, characters, details, a word's meaning, and the order of events. Every answer must be backed by a quote from the story. You review it before he sees it; in his round the story stays on screen above every question.</p>
+        <form class="claude-form" action="/parent/passages/story" method="post">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          <label>What it's about (optional) <input name="topic" maxlength="200" placeholder="a boy who loses his library book / a class garden"></label>
+          <label>How many questions <input type="number" name="count" min="3" max="8" value="5"></label>
+          <button>Write a story</button>
+        </form>
+        </details>
+        <details class="add-method" data-subjects="reading science" data-open-for="science" data-cmd="Passage from approved sites" data-keywords="reading science passage nonfiction fable poem">
+          <summary>Passage from approved sites</summary>
+        <p>Claude searches only the sites listed below, reads the pages, and drafts a passage with questions. Lesson Gate checks every answer against the passage and every fact against the page it came from. You review it before he sees it.</p>
+        <form class="claude-form" action="/parent/passages/sourced" method="post">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          <label class="subject-field">Subject <select name="subject"><option value="reading">Reading</option><option value="science">Science</option></select></label>
+          <label>Type of passage (reading only; science always uses facts in Claude's words)
+            <select name="mode">
+              <option value="public_domain">A real story, fable or poem (public domain, word for word)</option>
+              <option value="in_my_words">True nonfiction, in Claude's words from the science sites</option>
+            </select></label>
+          <label>Topic <input name="topic" maxlength="200" placeholder="How volcanoes erupt / a fable about kindness"></label>
+          <label>How many questions <input type="number" name="count" min="3" max="8" value="4"></label>
+          <button>Find and draft</button>
+        </form>
+        <details id="approved-sites" data-cmd="Approved sites" data-keywords="passage sites science domains public domain">
+          <summary>Approved sites</summary>
+          <form action="/parent/passages/domains" method="post">
+            <input type="hidden" name="csrf_token" value="{{ csrf }}">
+            <label>Science and nonfiction sites <textarea name="science_domains" rows="2">{{ science_domains }}</textarea></label>
+            <label>Public-domain reading sites (passages are copied word for word only from these)
+              <textarea name="public_domain_domains" rows="2">{{ public_domain_domains }}</textarea></label>
+            <button>Save sites</button>
+          </form>
+        </details>
+        </details>
+        <details class="add-method" data-subjects="reading science" data-cmd="Passage from your own text" data-keywords="reading science book paste">
+          <summary>Passage from your own text</summary>
+        <p>Paste a passage from one of his books. Claude writes questions only, and every answer must be backed by a quote from your text.</p>
+        <form class="claude-form" action="/parent/passages/own-text" method="post">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          <label class="subject-field">Subject <select name="subject"><option value="reading">Reading</option><option value="science">Science</option></select></label>
+          <label>Title <input name="title" maxlength="120"></label>
+          <label>Passage <textarea name="text" rows="6" required></textarea></label>
+          <label>How many questions <input type="number" name="count" min="3" max="8" value="4"></label>
+          <button>Create questions</button>
+        </form>
+        </details>
+        <details class="add-method" data-subjects="{{ kinds|join(' ') }}" data-open-for="math typing" data-cmd="From homework photos" data-keywords="homework photo picture upload claude">
+          <summary>From homework photos, with Claude</summary>
+          <p>Upload up to 5 photos or screenshots of homework (JPG or PNG). Claude writes <b>new</b> 3rd-grade questions on the same skills as a draft set for you to review. The photos are sent to Anthropic for this request and are not saved on the Pi.</p>
+          {% if not ai_enabled %}<p class="error">No Claude API key yet: add one in <a href="#claude">Claude key &amp; spending</a>.</p>{% endif %}
+        <form class="claude-form" action="/ai/homework" method="post" enctype="multipart/form-data">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          <label class="subject-field">Subject
+            <select name="subject">{% for k in kinds %}<option value="{{ k }}">{{ k|capitalize }}</option>{% endfor %}</select></label>
+          <label>Homework photos (optional if you add a note)
+            <input type="file" name="files" accept="image/jpeg,image/png" multiple></label>
+          <label>Note (what is he learning?)
+            <textarea name="notes" maxlength="500" placeholder="Two-digit addition with regrouping"></textarea></label>
+          <label>How many questions <input type="number" name="count" min="3" max="12" value="8"></label>
+          <button>Create draft set</button>
+        </form>
+        </details>
+        <details class="add-method" data-subjects="{{ kinds|join(' ') }}" data-cmd="This week at school (paste)" data-keywords="newsletter paste class practice">
+          <summary>This week at school (paste the class newsletter)</summary>
+        <p>Paste the teacher's newsletter or a few lines about what the class is doing this week. Claude picks out each of his subjects' topics and drafts practice questions on exactly those, for you to review. Names and personal details are left out.</p>
+        <form class="claude-form" action="/parent/school-week" method="post">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          <label>This week at school <textarea name="text" rows="8" maxlength="20000" data-grow required placeholder="This week in math we are learning to tell time to the minute. Spelling words: ..."></textarea></label>
+          <label>Questions per subject <input type="number" name="count" min="3" max="8" value="5" class="w-xs"></label>
+          <button>Draft this week's questions</button>
+        </form>
+        </details>
+        <details class="add-method" data-subjects="{{ kinds|join(' ') }}" data-cmd="Write a question yourself" data-keywords="own custom question picture">
+          <summary>Write one yourself</summary>
+        <form action="/parent/questions" method="post" enctype="multipart/form-data">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          <label class="subject-field">Subject
+            <select name="subject">{% for k in kinds %}<option value="{{ k }}">{{ k|capitalize }}</option>{% endfor %}</select></label>
+          <label>Type
+            <select name="qtype">{% for t, label in type_labels.items() %}<option value="{{ t }}">{{ label }}</option>{% endfor %}</select></label>
+          <p><small>Allowed: Math (type, choice, order, sort, set the clock, shade the fraction), Spelling (build the word, type, choice), Typing (type), Reading (choice, type, order), Science (choice, type, order, sort).</small></p>
+          <label>Question (for Build the word, a clue like "A place where you learn"; for Typing, the sentence)
+            <input name="prompt" maxlength="300" required></label>
+          <label>Correct answer (not used for Put in order)
+            <input name="answer" maxlength="200"></label>
+          <label>Wrong choices, one per line (Multiple choice, at least 2)
+            <textarea name="wrong_choices" rows="3"></textarea></label>
+          <label>Items in the correct order, one per line (Put in order, 3 to 6)
+            <textarea name="items" rows="3"></textarea></label>
+          <label>Sort into two groups: first group name <input name="group_a" maxlength="40" placeholder="Living"></label>
+          <label>Items in the first group, one per line <textarea name="items_a" rows="2"></textarea></label>
+          <label>Second group name <input name="group_b" maxlength="40" placeholder="Not living"></label>
+          <label>Items in the second group, one per line <textarea name="items_b" rows="2"></textarea></label>
+          <label>Your own picture (optional, any subject): a diagram, map or photo, shown above the question.
+            PNG, JPEG, GIF or WebP, up to 5 MB. It stays on the Pi.
+            <input type="file" name="image" accept="image/png,image/jpeg,image/gif,image/webp"></label>
+          <fieldset class="picture-fields">
+            <legend>Drawn picture (math, measurement and science, optional)</legend>
+            <label>Picture <select name="picture_type" class="w-auto">
+              <option value="">No picture</option>
+              {% for t, label in picture_labels.items() %}<option value="{{ t }}">{{ label }}</option>{% endfor %}
+            </select></label>
+            <label>Picture details <input name="picture_text" maxlength="200" data-examples='{{ picture_examples|tojson }}'></label>
+            <p class="hintline picture-example"></p>
+            <p class="hintline">For <b>Set the clock</b>, put the time in Correct answer (like 4:30). For <b>Shade the fraction</b>, put the fraction in Correct answer (like 3/4) and optionally the number of parts and the shape here:
+              <input name="parts" maxlength="2" placeholder="parts, e.g. 8" class="w-s inline-field">
+              <select name="shape" class="w-auto inline-field"><option value="bar">bar</option><option value="circle">circle</option></select></p>
+          </fieldset>
+          <label>Hint <input name="hint" maxlength="300"></label>
+          <label>Explanation <input name="explanation" maxlength="600"></label>
+          <button>Add question</button>
+        </form>
+        </details>
+      </article>
+      <div class="q-managers">
+      {% for k in kinds %}
+        <article class="card manager" data-subjects="{{ k }}" data-not-all data-cmd="Claude for {{ k|capitalize }}" data-keywords="manager chat ask {{ k }}" data-manager="{{ k }}" data-drafts="{{ draft_counts[k] }}" data-suggestions="{{ suggestions[k]|length }}">
+          <div class="t-head manager-head">
+            <h2>Claude for {{ k|capitalize }}</h2>
+            <a href="#claude" data-tab="claude" class="chip t-spend" title="Claude spend this month"><b class="spend">${{ '%.2f'|format(claude_spend) }}</b>{% if claude_cap %} of ${{ '%.2f'|format(claude_cap) }}{% endif %} this month</a>
+            <form action="/parent/manager/{{ k }}/new" method="post" class="inline new-chat t-right">
+              <input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="ghost small">New conversation</button>
+            </form>
+          </div>
+          <p class="hintline">Ask about his progress, have it draft new questions, or ask what to retire. Drafts and suggestions always wait for you in Review.</p>
+          {% if suggestions[k] %}<p class="m-waiting"><a class="chip warn" href="#review/{{ k }}" data-tab="review/{{ k }}">{{ suggestions[k]|length }} idea{{ '' if suggestions[k]|length == 1 else 's' }} to retire questions waiting in Review &rarr;</a></p>{% endif %}
+          <div class="chat-log">
+            {% for m in manager_chats[k] %}<div class="msg {{ m.role }}">{{ m.display }}</div>{% endfor %}
+          </div>
+          <div class="row quick">
+            <button type="button" class="pill" data-ask="How is he doing in {{ k }}? What does he find hardest?">How is he doing?</button>
+            <button type="button" class="pill" data-ask="Make 6 new questions that practice what he finds hardest.">New questions on weak spots</button>
+            <button type="button" class="pill" data-ask="Which questions should I retire? Suggest them.">What should I retire?</button>
+            <button type="button" class="pill" data-ask="Plan next week's {{ k }} practice for him.">Plan next week</button>
+            {% if k == 'spelling' %}<button type="button" class="pill" data-fill="Here is this week's spelling list. Make build-the-word questions with clues: ">This week's list…</button>{% endif %}
+            {% if k in passage_kinds %}<button type="button" class="pill" data-fill="Find a passage about ">Find a passage about…</button>{% endif %}
+          </div>
+          <form class="chat-form">
+            <textarea rows="3" maxlength="20000" data-grow placeholder="Ask the {{ k }} manager…"></textarea>
+            <div class="row">
+              <button type="submit">Send</button>
+              <span class="hintline t-keys">Enter sends · Shift+Enter for a new line</span>
+            </div>
+          </form>
+        </article>
+      {% endfor %}
+      </div>
+      </div>
+
+      {% if needs_practice %}
+      <article class="card" data-subjects="{{ needs_practice|map(attribute='subject')|unique|join(' ') }}" data-cmd="Needs practice" data-keywords="missed wrong struggling hard">
+        <h2>Needs practice</h2>
+        <p>Questions he missed recently. They come back in his rounds until he gets them right.</p>
+        {% set bank_ids = bank|map(attribute='id')|list %}
+        {% for n in needs_practice %}
+          <p data-subjects="{{ n.subject }}"><span class="badge">{{ n.subject }}</span> {{ n.prompt }} <b>→</b> {{ n.answer_text }}
+             <small>(missed {{ n.misses }}×, right first time {{ n.right_first }}×)</small>{% if n.id in bank_ids %} <a href="#q{{ n.id }}" class="np-link">In the question bank</a>{% endif %}</p>
+        {% endfor %}
+      </article>
+      {% endif %}
+
+      {% if passages %}
+      <article class="card" data-subjects="{{ passages|map(attribute='subject')|unique|join(' ') }}" data-cmd="Passages" data-keywords="stories reading science pictures">
+        <h2>Passages</h2>
+        {% for ps in passages %}
+          <div data-subjects="{{ ps.subject }}">
+          <p><span class="badge {{ 'ok' if ps.status == 'approved' }}">{{ ps.status }}</span> <span class="badge">{{ ps.subject }}</span>
+            <b>{{ ps.title }}</b> {% if ps.source_url %}<a href="{{ ps.source_url }}" target="_blank" rel="noopener">{{ ps.source_title or 'source' }}</a>{% endif %}</p>
+          {{ story_picture_tools(ps, csrf) }}
+          <div class="row">
+            {% if ps.status == 'approved' %}
+              <form action="/parent/passages/{{ ps.id }}/retire" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Retire</button></form>
+            {% else %}
+              <form action="/parent/passages/{{ ps.id }}/restore" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Bring back</button></form>
+            {% endif %}
+            <form action="/parent/passages/{{ ps.id }}/delete" method="post" data-confirm="Delete this passage and its questions for good?"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger">Delete</button></form>
+          </div>
+          </div>
+        {% endfor %}
+      </article>
+      {% endif %}
+
+      <article class="card" data-subjects="{{ kinds|join(' ') }}" id="question-bank" data-cmd="Question bank" data-keywords="all questions retire delete approved">
+        <h2>Question bank</h2>
+        {% for k in kinds %}
+          <details class="bank-group" data-subjects="{{ k }}" data-open-for="{{ k }}">
+            <summary>{{ k|capitalize }} ({{ counts[k] }} approved)</summary>
+            {% for d in bank if d.subject == k %}
+              <div class="bank-item" data-anchor="q{{ d.id }}" id="q{{ d.id }}">
+                {% if d.has_visual %}<img class="q-thumb" src="/parent/questions/{{ d.id }}/visual.svg?v={{ v }}" alt="Question picture">{% endif %}
+                {% if d.image %}<img class="q-thumb" src="/parent/questions/{{ d.id }}/image?f={{ d.image }}" alt="Question picture" loading="lazy">{% endif %}
+                <p><span class="badge {{ 'ok' if d.status == 'approved' }}">{{ d.status }}</span> <span class="badge">{{ d.type_label }}</span>{% if d.standard %} <span class="badge std" title="{{ d.standard }}">{{ d.standard.split(' ')[0] }}</span>{% endif %}
+                  {{ d.prompt }} <b>→</b> {{ d.answer_text }}{% if d.flag %} <span class="error">{{ d.flag }}</span>{% endif %}</p>
+                <div class="row">
+                  {% if d.status == 'approved' %}
+                    <form action="/parent/questions/{{ d.id }}/retire" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Retire</button></form>
+                  {% else %}
+                    <form action="/parent/questions/{{ d.id }}/approve" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Bring back</button></form>
+                  {% endif %}
+                  <form action="/parent/questions/{{ d.id }}/delete" method="post" data-confirm="Delete this question for good? Retire keeps it out of his rounds without deleting it."><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger">Delete</button></form>
+                </div>
+                {{ picture_tools(d, csrf) }}
+              </div>
+            {% else %}
+              <p>No questions yet.</p>
+            {% endfor %}
+          </details>
+        {% endfor %}
+      </article>
+    </section>

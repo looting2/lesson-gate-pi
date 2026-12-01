@@ -1,0 +1,125 @@
+    <section class="tab stack setup" id="kiosk" hidden>
+      {% set u = updates %}
+      <p class="status-strip">
+        <a class="chip" href="#updates">{% if u.version %}Version {{ u.version.sha }}{% else %}Unknown version{% endif %}</a>
+        {% if u.busy %}<a class="chip info" href="#updates">Updating now</a>
+        {% elif u.check.new %}<a class="chip warn" href="#updates">Update available</a>
+        {% elif u.check.at %}<a class="chip ok" href="#updates">Up to date</a>{% endif %}
+        {% if voice.engine == 'piper' %}<a class="chip ok" href="#voice">Natural voice</a>{% elif voice.engine == 'espeak' %}<a class="chip warn" href="#voice">Robot voice</a>{% else %}<a class="chip warn" href="#voice">No voice</a>{% endif %}
+        {% if maintenance.active %}<a class="chip warn" href="#maintenance">Maintenance until {{ maintenance.until }}</a>{% endif %}
+      </p>
+
+      <article class="card" id="kiosk-display" data-anchor="kiosk-display" data-cmd="Kiosk display" data-keywords="his name screen sleep display monitor">
+        <div class="s-head"><h2>Kiosk display</h2></div>
+        <form action="/parent/settings" method="post" class="set-row">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="fields" value="child_name"><input type="hidden" name="return_to" value="kiosk">
+          <div class="set-text">
+            <label for="child-name">His name on screen</label>
+            <p class="hintline">Shown on his screens, like "Good morning, {{ s.child_name }}!" on his morning checklist.</p>
+          </div>
+          <div class="set-ctl">
+            <input id="child-name" name="child_name" value="{{ s.child_name }}" maxlength="40" required class="w-m">
+            <button class="secondary">Save</button>
+          </div>
+        </form>
+        <form action="/parent/screen-sleep" method="post" class="set-row" id="screen-sleep">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          <div class="set-text">
+            <label for="sleep-minutes">Screen sleep</label>
+            <p class="hintline">The screen turns off after this long without the keyboard or mouse. 0 = never.</p>
+          </div>
+          <div class="set-ctl">
+            <input type="number" id="sleep-minutes" name="minutes" min="0" max="240" value="{{ screen_sleep }}" class="w-xs"> <span class="unit">min</span>
+            <button class="secondary">Save</button>
+          </div>
+        </form>
+        <div class="set-row">
+          <div class="set-text"><b>Night time</b><p class="hintline">When his screen plays the night videos.</p></div>
+          <div class="set-ctl"><a class="button ghost small" href="#bedtime" data-tab="bedtime">Bedtime &amp; routines &rarr;</a></div>
+        </div>
+        <details class="explain"><summary>How screen sleep works</summary>
+          <p>The Pi's screen turns off after this long without the keyboard or mouse, and comes back on with any key or mouse move. Never while a game, YouTube or a website is open, during night time, or in maintenance mode. Needs <code>swayidle</code> and <code>wlopm</code> on the Pi (<code>sudo apt install -y swayidle wlopm</code>).</p>
+        </details>
+      </article>
+
+      <article class="card" id="voice" data-anchor="voice" data-cmd="Voice" data-keywords="piper espeak speech read aloud speed">
+        <div class="s-head"><h2>Voice</h2></div>
+        <p>Status:
+          {% if voice.engine == 'piper' %}<span class="badge ok">natural voice (Piper): {{ voice.voices[voice.using].split(':')[0] }}</span>
+            {% if voice.using != voice.voice %}<span class="badge warn">{{ voice.voices[voice.voice].split(':')[0] }} is not downloaded; using {{ voice.voices[voice.using].split(':')[0] }}</span>{% endif %}
+          {% elif voice.engine == 'espeak' %}<span class="badge warn">robot voice (espeak)</span>
+          {% else %}<span class="badge warn">no voice installed</span>{% endif %}</p>
+        {% if voice.engine == 'piper' and voice.error %}
+          <p class="error">The natural voice failed the last time it was used, so the robot voice played instead.
+            Reason: <code>{{ voice.error }}</code></p>
+        {% endif %}
+        {% if not voice.piper or not voice.installed %}
+          <p class="hintline">Lesson Gate looks for Piper in <code>{{ voice.piper_path }}</code>:
+            program {{ 'found' if voice.piper else 'not found' }}, voices found: {{ voice.installed|join(', ') or 'none' }}.</p>
+          <p class="hintline">To get the natural voice, run this once on the Pi: <code>./scripts/install_piper.sh</code> (downloads about 200 MB). Until then the robot voice is used.</p>
+        {% endif %}
+        <form action="/parent/voice" method="post" class="row">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          <label>Voice <select name="voice" class="w-auto">
+            {% for voice_id, label in voice.voices.items() %}<option value="{{ voice_id }}" {{ 'selected' if voice_id == voice.voice }}>{{ label }}{% if voice_id not in voice.installed %} (not downloaded){% endif %}</option>{% endfor %}
+          </select></label>
+          <label>Speed <select name="speed" class="w-auto">
+            {% for sp, label in voice.speeds.items() %}<option value="{{ sp }}" {{ 'selected' if sp == voice.speed }}>{{ label }}</option>{% endfor %}
+          </select></label>
+          <button>Save</button>
+          <button type="button" class="secondary" id="voice-sample">Play a sample here</button>
+        </form>
+        <p class="hintline">The sample plays the voice selected above on this device, so you can compare before saving. The voice is used for "Hear the word", "Read to me" and the spoken screen-time warnings. Everything runs on the Pi; nothing is sent anywhere.</p>
+      </article>
+
+      <article class="card" id="maintenance" data-anchor="maintenance" data-cmd="Maintenance mode" data-keywords="desktop kiosk closed">
+        <div class="s-head"><h2>Maintenance mode</h2>{% if maintenance.active %}<span class="chip warn">On until {{ maintenance.until }} ({{ maintenance.minutes_left }} min left)</span>{% else %}<span class="chip">Off</span>{% endif %}</div>
+        <p class="hintline">Closes the kiosk so you can use the Pi's desktop (a game is paused and his screen goes away). It always comes back by itself, or double-click <b>Start Lesson Gate</b> on the Pi's desktop. It's also on <a href="#quick-controls">Today's quick controls</a>.</p>
+        {% if maintenance.active %}
+        <form action="/parent/maintenance/end" method="post" class="row"><input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="return_to" value="kiosk"><button>End maintenance now</button></form>
+        {% else %}
+        <form action="/parent/maintenance" method="post" class="row">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="return_to" value="kiosk">
+          <label>For <select name="minutes" class="w-auto">
+            {% for m in [15, 30, 60, 120, 240] %}<option value="{{ m }}" {{ 'selected' if m == 60 }}>{{ m }} minutes</option>{% endfor %}
+          </select></label>
+          <button class="danger-tonal">Start maintenance</button>
+        </form>
+        {% endif %}
+      </article>
+
+      <article class="card" id="updates" data-cmd="Updates" data-keywords="github version new changes"{% if updates.busy %} data-update-busy="1"{% endif %}>
+        <h2>Updates</h2>
+        <p>Running: {% if u.version %}<b>{{ u.version.subject }}</b> <small>({{ u.version.sha }}, {{ u.version.date }})</small>{% else %}unknown version{% endif %}</p>
+        {% if u.busy %}
+          <p><span class="badge">{{ 'Starting the update...' if u.waiting else 'Updating now...' }}</span> His screen may blink for a moment. This page refreshes by itself when it's done.</p>
+        {% elif u.last.state == 'done' %}
+          <p><span class="badge ok">Updated {{ u.last.when }}</span>{% if u.last.old != u.last.new %} from {{ u.last.old }} to {{ u.last.new }}{% else %} (it was already up to date){% endif %}.</p>
+          {% if u.last.reboot %}<p class="error">This update changed the kiosk. Restart the Pi to finish (button below).</p>{% endif %}
+          {% if u.last.setup %}<p class="error">This update changed the Pi's setup files. Run <code>./install_pi.sh</code> once over SSH to apply them.</p>{% endif %}
+        {% elif u.last.state == 'failed' %}
+          <p><span class="badge warn">The update on {{ u.last.when }} didn't work</span> {{ u.last.message }}</p>
+        {% elif u.last.state == 'rebooting' %}
+          <p><small>The Pi was restarted {{ u.last.when }}.</small></p>
+        {% endif %}
+        {% if u.check.error %}<p class="error">Couldn't check GitHub{% if u.check.when %} at {{ u.check.when }}{% endif %}: {{ u.check.error }}</p>
+        {% elif u.check.new %}
+          <p><b>{{ u.check.new|length }} new change{{ '' if u.check.new|length == 1 else 's' }} on GitHub</b>{% if u.check.when %} <small>(checked {{ u.check.when }})</small>{% endif %}:</p>
+          <ul class="change-list">{% for n in u.check.new[:8] %}<li>{{ n.subject }}</li>{% endfor %}{% if u.check.new|length > 8 %}<li>and {{ u.check.new|length - 8 }} more</li>{% endif %}</ul>
+        {% elif u.check.at %}<p><small>Up to date with GitHub ({{ u.branch }}), checked {{ u.check.when }}.</small></p>{% endif %}
+        {% if not u.installed %}
+          <p class="hintline">One-time setup for the Update and Restart buttons. On the Pi, run <code>./update.sh</code> as usual this once, then <code>sudo ./scripts/install_updater.sh</code>. After that, updates happen from here.</p>
+        {% endif %}
+        <div class="row">
+          <form action="/parent/update/check" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary" data-cmd-action="Check for updates" data-keywords="github version">Check for updates</button></form>
+          {% if u.installed %}
+          <form action="/parent/update/start" method="post" data-confirm="Update Lesson Gate from GitHub now? His screen may blink for a moment."><input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="action" value="update"><button {{ 'disabled' if u.busy }}>Update now</button></form>
+          <form action="/parent/update/start" method="post" data-confirm="Restart the Pi? It is back in about a minute."><input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="action" value="reboot"><button class="secondary" {{ 'disabled' if u.busy }}>Restart the Pi</button></form>
+          {% endif %}
+          {% if u.last.state %}<a class="button ghost" href="/parent/update/log" target="_blank" rel="noopener">View the update log</a>{% endif %}
+        </div>
+        <details class="explain"><summary>What an update does</summary>
+          <p>It does what <code>./update.sh</code> does: backs up the database, takes the latest version from GitHub ({{ u.branch }}), installs what it needs, and restarts Lesson Gate. If the new version doesn't start, it goes back to the one you had.</p>
+        </details>
+      </article>
+    </section>

@@ -1,4 +1,5 @@
 import json
+import re
 import sqlite3
 
 import pytest
@@ -600,6 +601,54 @@ def test_discarded_set_removed(parent, fake_claude):
     assert "Draft set to review" not in parent.get("/parent").text
 
 
+def review_section(page):
+    return page.split('<section class="tab stack" id="review"')[1].split('<section class="tab')[0]
+
+
+def test_drafts_wait_on_the_review_page_not_questions(parent, fake_claude):
+    r = upload(parent, files=[("files", ("hw.png", PNG, "image/png"))])
+    assert r.headers["location"].endswith("#review")  # Claude finished: straight to Review
+    page = parent.get("/parent").text
+    questions = page.split('id="questions"')[1].split('<section class="tab')[0]
+    assert "Draft set to review" in review_section(page) and "40 + 2 = ?" in review_section(page)
+    assert "review-card" not in questions and "Draft set to review" not in questions
+    assert 'data-review-filter="math"' in review_section(page) and 'href="#review/math"' in questions
+    # a draft's own buttons and picture tools come back to Review; the bank's come back to Questions
+    draft = review_section(page).split('data-anchor="q')[1].split('"')[0]
+    assert f'action="/parent/questions/{draft}/approve" method="post"><input type="hidden" name="csrf_token"' in page
+    assert review_section(page).count('name="return_to" value="review"') >= 3
+    def go(path, **data):
+        return parent.post(path, data={"csrf_token": csrf(parent), **data}).headers["location"]
+    assert go(f"/parent/questions/{draft}/approve", return_to="review") == "/parent#review"
+    assert go(f"/parent/questions/{draft}/image/remove", return_to="review") == "/parent#review"
+    assert go(f"/parent/questions/{draft}/delete", return_to="review") == "/parent#review"
+    assert go("/parent/questions/1/retire") == "/parent#questions"
+    assert go("/parent/questions/1/approve") == "/parent#questions"  # Bring back, in the question bank
+    assert go("/parent/questions/1/image/remove") == "/parent#questions"
+    assert go("/parent/batches/1/approve") == "/parent#review"
+    assert go("/parent/batches/1/discard") == "/parent#review"
+    assert "Nothing to review. Drafts from Claude land here." in parent.get("/parent").text
+    assert "<h2>Needs practice</h2>" not in review_section(parent.get("/parent").text)
+
+
+def test_review_holds_subject_suggestions_and_today_keeps_its_own(parent):
+    with lesson_app.database() as c:
+        for origin, reason in (("", "Mastered long ago"), ("home", "From the Today chat")):
+            c.execute("insert into manager_suggestions(subject, kind, question_ids, reason, origin, created_at) "
+                      "values('math', 'retire', '[1]', ?, ?, '2026-01-01T00:00:00')", (reason, origin))
+        subject_id, home_id = [r[0] for r in c.execute("select id from manager_suggestions order by id")]
+    page = parent.get("/parent").text
+    review = review_section(page)
+    assert "Suggestion:" in review and "Mastered long ago" in review and "From the Today chat" not in review
+    assert page.count(f'action="/parent/suggestions/{subject_id}/apply"') == 1  # on Review only
+    assert page.count(f'action="/parent/suggestions/{home_id}/apply"') == 1     # on Today only
+    assert 'data-manager="math" data-drafts="0" data-suggestions="1"' in page  # the math manager counts its own only
+    r = parent.post(f"/parent/suggestions/{subject_id}/dismiss", data={"csrf_token": csrf(parent)})
+    assert r.headers["location"] == "/parent#review"
+    r = parent.post(f"/parent/suggestions/{home_id}/dismiss", data={"csrf_token": csrf(parent)})
+    assert r.headers["location"] == "/parent#today"
+
+
 def test_homework_upload_validation(parent, fake_claude):
     assert upload(parent, subject="art").status_code == 400
     assert upload(parent, count="2").status_code == 400
@@ -638,6 +687,58 @@ def test_weekly_report_renders(parent):
     complete_all(parent)
     html = parent.get("/parent").text
     assert "Weekly Progress" in html and "3/3" in html
+
+
+def test_progress_page_holds_the_report_skills_and_times_tables(parent):
+    """The old Weekly report and Skills pages are one page now: the printable report first, then Skills (still
+    article#skills, which #skills opens) and the times-table grid."""
+    complete_all(parent)
+    html = parent.get("/parent").text
+    progress = html.split('<section class="tab stack" id="progress"')[1].split("</section>")[0]
+    for part in ("Weekly Progress", "3/3", 'id="print-report"', 'id="skills"', "Times tables", "Day by day",
+                 'href="#questions/'):
+        assert part in progress, part
+    assert progress.index("Weekly Progress") < progress.index('id="skills"') < progress.index("Times tables")
+    assert "<h2>Needs practice</h2>" not in progress  # that heading belongs to Questions only
+    assert 'id="reports"' not in html and 'id="history"' not in html  # the old pages are folded in
+
+
+def test_activity_is_grouped_by_day_with_filter_chips(parent):
+    from datetime import timedelta
+    now = _dt.fromisoformat(lesson_app.today() + "T09:15:00")
+    rows = [("Game started: Minecraft", now, "games"),
+            ("Claude drafted 5 math questions for review", now, "claude"),
+            ("Parent viewed a screenshot of the screen", now, "screenshot"),
+            ("Nintendo account connected (1 console)", now - timedelta(days=1), "switch"),
+            ("He moved 20 minutes of reward time to his Nintendo Switch", now - timedelta(days=1), "switch"),
+            ("math completed (3/3)", now - timedelta(days=1), "him"),
+            ("Morning routine done", now - timedelta(days=1), "him"),
+            ("He asked for 15 more minutes", now - timedelta(days=1), "him"),
+            ("Evening routine done (+5 minutes of reward time tomorrow!)", now - timedelta(days=1), "him"),
+            ("Reward time used up (Minecraft)", now - timedelta(days=1), "him"),
+            ("Night video turned off by him", now - timedelta(days=1), "him"),
+            ("Reward closed: Grounded Mode (Minecraft)", now - timedelta(days=1), "parent"),
+            ("Grounded Mode off", now - timedelta(days=3), "parent"),
+            ("Settings saved", now - timedelta(days=3), "parent"),
+            ("Piper voice failed; the robot voice was used instead", now - timedelta(days=3), "system")]
+    assert [lesson_app.activity_kind(m) for m, _, _ in rows] == [k for _, _, k in rows]
+    with lesson_app.database() as c:
+        c.execute("delete from activity")
+        for message, moment, _ in reversed(rows):
+            c.execute("insert into activity(message, created_at) values(?,?)", (message, moment.isoformat(timespec="seconds")))
+    page = parent.get("/parent").text.split('<section class="tab" id="activity"')[1].split("</section>")[0]
+    older = rows[-1][1]
+    heads = re.findall(r'<h3 class="a-day-head">([^<]+)</h3>', page)
+    # three days back is last year from Jan 1 to Jan 3, and then the heading names the year too
+    year = f", {older.year}" if older.year != now.year else ""
+    assert heads == ["Today", "Yesterday", f"{older:%a %b} {older.day}{year}"]
+    assert 'data-kind="games"' in page and 'data-kind="him"' in page and ">09:15</time>" in page
+    for chip in ("all", "him", "parent", "games", "switch", "claude", "screenshot"):
+        assert f'data-activity-filter="{chip}"' in page, chip
+    assert 'id="activity-search"' in page and "Activity history" in page
+    with lesson_app.database() as c:
+        c.execute("delete from activity")
+    assert "No activity yet." in parent.get("/parent").text.split('id="activity"')[1].split("</section>")[0]
 
 
 def test_old_single_question_migrates_into_bank(data_dir):
@@ -1257,8 +1358,16 @@ def sourcing(monkeypatch):
         state["goals"].append((goal, domains))
         return state["pages"]
 
+    def fetch(url, limit, timeout=15):  # the story-picture lookup: the page as research found it, no pictures
+        state["fetched"].append(url)
+        if url not in state["pages"]:
+            raise OSError("not found")
+        return state["pages"][url]["text"].encode(), url
+
+    state["fetched"] = []
     monkeypatch.setattr(lesson_app, "research_sources", research)
     monkeypatch.setattr(lesson_app, "call_claude_sourced", lambda *a: state["result"])
+    monkeypatch.setattr(lesson_app, "fetch_limited", fetch)  # never the real site (a test may set its own)
     return state
 
 
@@ -1298,6 +1407,7 @@ def test_public_domain_reading_must_be_word_for_word(parent, sourcing):
     sourcing["result"] = good
     assert sourced(parent, subject="reading", mode="public_domain", topic="").status_code == 303
     assert "gutenberg.org" in sourcing["goals"][0][1]
+    assert sourcing["fetched"] == [GUTENBERG_URL]  # its picture was looked for on the stand-in, not the real site
     sourcing["result"] = {**good, "passage": FABLE.replace("timid little Mouse", "tiny brave Mouse")}
     r = sourced(parent, subject="reading", mode="public_domain", topic="")
     assert r.status_code == 502 and "word for word" in r.text
@@ -1353,13 +1463,308 @@ def test_static_urls_carry_a_version(client):
 
 
 # ---- missions page --------------------------------------------------------
-def test_missions_page_links_to_questions_and_nav_is_clean(parent):
+def test_missions_page_links_to_questions_and_the_sidebar_has_every_page(parent):
     html = parent.get("/parent").text
     nav = html.split('<nav class="tabs">')[1].split("</nav>")[0]
-    assert 'data-tab="questions"' not in nav
+    # Questions and Review are sidebar pages now (they used to hide behind each mission's Questions button)
+    for page in ("today", "school", "questions", "review", "missions", "progress", "rewards", "games", "websites",
+                 "bedtime", "claude", "alerts", "kiosk", "activity"):
+        assert f'href="#{page}" data-tab="{page}"' in nav, page
     for kind in lesson_app.KINDS:
         assert f'data-open-questions="{kind}"' in html
     assert 'id="questions"' in html and "← Missions" in html
+    assert "Parent Control Center" in html and 'id="school"' in html
+    assert '<section class="tab stack" id="review"' in html  # Review is its own page now, not a Questions view
+
+
+def test_dashboard_theme_comes_from_the_cookie(parent):
+    v = lesson_app.templates.env.globals["v"]
+    html = parent.get("/parent").text
+    assert '<html lang="en" data-theme="auto">' in html and f"/static/parent.css?v={v}" in html
+    assert parent.get(f"/static/parent.css?v={v}").status_code == 200
+    for value, drawn in (("dark", "dark"), ("light", "light"), ("purple", "auto"), ('"><script>', "auto")):
+        parent.cookies.set("lg_theme", value)
+        assert f'<html lang="en" data-theme="{drawn}">' in parent.get("/parent").text, value
+    parent.cookies.delete("lg_theme")
+    # the child's screens keep their own look: no dashboard stylesheet or theme there
+    child = parent.get("/").text
+    assert "parent.css" not in child and "data-theme" not in child
+
+
+def test_dangerous_buttons_ask_first_in_a_dialog(parent):
+    html = parent.get("/parent").text
+    assert 'id="confirm"' in html and "confirm(" not in html and "onsubmit" not in html and "onerror" not in html
+    # a delete in the question bank carries its question (the starter bank has questions to delete)
+    assert 'action="/parent/questions/1/delete" method="post" data-confirm="Delete this question for good?' in html
+
+
+def test_every_redirect_names_a_dashboard_page():
+    """back("...") lands on /parent#<tab>; a name outside TABS would quietly drop the parent on Today."""
+    import ast
+    from pathlib import Path
+    def tabs_of(node):  # back("games") or back("today" if ... else "questions")
+        if isinstance(node, ast.IfExp):
+            return tabs_of(node.body) + tabs_of(node.orelse)
+        assert isinstance(node, ast.Constant) and isinstance(node.value, str), ast.unparse(node)
+        return [node.value]
+    tree = ast.parse(Path(lesson_app.__file__).read_text())
+    names = [tab for call in ast.walk(tree) if isinstance(call, ast.Call) and getattr(call.func, "id", None) == "back"
+             for tab in tabs_of(call.args[0])]
+    assert len(names) > 60 and "school" in names
+    assert set(names) <= lesson_app.TABS
+    # the sidebar's pages, and only those: an old page name (settings, services...) is only an alias in parent.js
+    assert lesson_app.TABS == {"today", "school", "questions", "review", "missions", "progress", "rewards", "games",
+                               "websites", "bedtime", "claude", "alerts", "hub", "kiosk", "activity"}
+    with pytest.raises(RuntimeError):  # debug mode (the tests): a forgotten old name fails loudly
+        lesson_app.back("settings")
+
+
+def test_return_to_only_names_a_dashboard_page(parent):
+    def go(path, **data):
+        r = parent.post(path, data={"csrf_token": csrf(parent), **data})
+        assert r.status_code == 303
+        return r.headers["location"]
+    assert go("/parent/time/add", minutes=15) == "/parent#today"
+    assert go("/parent/time/add", minutes=15, return_to="rewards") == "/parent#rewards"
+    for foreign in ("https://evil.example", "x", "today#x", "/parent"):
+        assert go("/parent/time/add", minutes=15, return_to=foreign) == "/parent#today"
+    assert go("/parent/rewards", action="override", return_to="rewards").endswith("#rewards")
+    assert go("/parent/rewards", action="clear_override").endswith("#today")
+    assert go("/parent/night/now", action="schedule", return_to="bedtime").endswith("#bedtime")
+    assert go("/parent/goals", name="Pizza night", cost=20, return_to="rewards").endswith("#rewards")
+    assert go("/parent/goals/1/delete", return_to="rewards").endswith("#rewards")
+    assert go("/parent/goals/1/delete").endswith("#today")
+    assert go("/parent/maintenance/end", return_to="kiosk").endswith("#kiosk")
+
+
+def parent_js_map(name):
+    """One of parent.js's small {old: 'new'} maps (ALIASES, STAND_INS, NAV_OF), read from the script itself."""
+    from pathlib import Path
+    js = (Path(lesson_app.__file__).parent / "static" / "parent.js").read_text()
+    body = re.search(r"const " + name + r" = \{(.*?)\};", js, re.S).group(1)
+    return dict(re.findall(r"(\w+): '(\w+)'", body))
+
+
+def test_old_page_names_open_the_page_that_took_over(parent):
+    """#settings, #services, #skills, #reports and #history are old links and bookmarks: each opens its new page,
+    and every link on the dashboard opens a page that exists."""
+    html = parent.get("/parent").text
+    aliases, stand_ins, nav_of = parent_js_map("ALIASES"), parent_js_map("STAND_INS"), parent_js_map("NAV_OF")
+    assert {k: aliases[k] for k in ("settings", "services", "skills", "reports", "history")} == {
+        "settings": "kiosk", "services": "websites", "skills": "progress", "reports": "progress", "history": "activity"}
+    assert "school" not in aliases  # School is a page of its own, not part of Questions
+    assert set(aliases.values()) <= lesson_app.TABS
+    sections = set(re.findall(r'<section class="tab[^"]*" id="([\w-]+)"', html))
+    assert not {"settings", "services"} & sections  # their cards moved to the setup pages
+    # every page a redirect may name is on the dashboard (or, until it's built, its stand-in is)
+    for tab in lesson_app.TABS:
+        assert tab in sections or stand_ins.get(tab) in sections, tab
+    assert sections <= lesson_app.TABS | set(stand_ins.values()) | set(nav_of)
+    # every #link and data-tab on the page opens a page, an old name for one, or something on a page
+    ids = set(re.findall(r'\bid="([\w-]+)"', html))
+    targets = set(re.findall(r'href="#([\w/-]*)"', html)) | set(re.findall(r'data-tab="([\w-]+)"', html))
+    assert {"settings", "kiosk", "rewards", "bedtime", "star-goals"} & targets
+    for target in targets:
+        name = target.split("/")[0]
+        assert name in sections or name in aliases or name in stand_ins or name in ids, target
+
+
+# ---- finding things: search, the Claude dock, breadcrumbs, status strips, "Things moved" ----------------
+NEVER_OFFERED = ("Restart the Pi", "Update now", "He's asking", "Draft set to review", "The natural voice failed")
+
+
+def test_search_is_read_from_the_page(parent):
+    """Ctrl K offers pages, cards, actions and content, all drawn on the page by the server (parent.js reads them)."""
+    add_game(parent, "Portal 2", "620")
+    add_site(parent, "Khan Kids", "https://www.khanacademy.org/")
+    parent.post("/parent/goals", data={"csrf_token": csrf(parent), "name": "<b>Pizza</b> night", "cost": 20})
+    html = parent.get("/parent").text
+    assert 'id="cmdk"' in html and 'id="cmdk-input"' in html and 'role="combobox"' in html
+    # cards, named after what they control, with other words people use for them
+    for card in ("Night time", "Daily reward time", "Phone alerts", "Browser lock", "Gaming PC", "Class newsletter",
+                 "Question bank", "Claude chat", "Updates", "Monthly spending"):
+        assert f'data-cmd="{card}"' in html, card
+    assert 'data-keywords="api key anthropic' in html and "bird ntfy" in html and "chromium allow list" in html
+    # content: games, websites and star goals, escaped like everything else
+    assert 'data-cmd="Portal 2" data-cmd-kind="Game"' in html
+    assert 'data-cmd="Khan Kids" data-cmd-kind="Website" data-keywords="https://www.khanacademy.org/"' in html
+    assert 'data-cmd="&lt;b&gt;Pizza&lt;/b&gt; night" data-cmd-kind="Star goal"' in html and "<b>Pizza</b>" not in html
+    # the old names point at pages that exist
+    assert "Old names work too: Settings, Services, Skills, Weekly report, History" in html
+    # nothing the search offers names a button the page doesn't show
+    offered = re.findall(r'data-(?:cmd|keywords|cmd-action)="([^"]*)"', html)
+    assert offered and not [o for o in offered for bad in NEVER_OFFERED if bad.lower() in o.lower()]
+
+
+def test_search_actions_press_a_real_button(parent):
+    """An action presses its own submit button (requestSubmit(button)), so a route that reads the button's name
+    gets it: Unlock and Grounded need action=..., +15/+30 need minutes=..."""
+    html = parent.get("/parent").text
+    forms = re.findall(r'<form action="([^"]+)" method="post"[^>]*>(.*?)</form>', html, re.S)
+    actions = [(action, button) for action, body in forms for button in re.findall(r"<button[^>]*data-cmd-action[^>]*>", body)]
+    labels = re.findall(r'data-cmd-action="([^"]+)"', html)
+    assert {"Add 15 minutes today", "Add 30 minutes today", "Unlock rewards for today", "Take a screenshot of his screen",
+            "Test the gaming PC connection", "Test the Claude API key", "Check for updates", "Send a test alert",
+            "Start Grounded Mode", "Print the weekly report"} <= set(labels)
+    assert len(actions) == len(labels) - 2  # all but Take a screenshot and Print, which aren't a form's buttons
+    assert len(set(labels)) == len(labels)
+    for action, button in actions:
+        if action == "/parent/rewards":
+            assert 'name="action"' in button, button
+        if action == "/parent/time/add":
+            assert 'name="minutes"' in button, button
+    # a night-time action only shows when night mode is set up, like its button
+    assert "Start night mode now" not in labels
+    parent.post("/parent/night", data={"csrf_token": csrf(parent), "enabled": "1", "start": "20:00", "end": "07:00"})
+    assert 'data-cmd-action="Start night mode now"' in parent.get("/parent").text or \
+        'data-cmd-action="Turn night mode off until the morning"' in parent.get("/parent").text
+
+
+def test_claude_dock_breadcrumbs_and_status_strips(parent):
+    html = parent.get("/parent").text
+    # one chat: the dock is empty until parent.js moves Today's chat into it
+    assert html.count('id="home-claude"') == 1 and 'id="claude-dock"' in html and 'aria-controls="claude-dock"' in html
+    dock = html.split('id="claude-dock"')[1].split("</aside>")[0]
+    assert 'class="dock-body"></div>' in dock
+    assert 'id="crumbs"' in html and 'aria-label="Breadcrumb"' in html
+    # every setup page opens with a line of what's on, and each part opens the card where it's set
+    sections = dict(re.findall(r'<section class="tab[^"]*" id="([\w-]+)"[^>]*>(.*?)</section>', html, re.S))
+    for page in ("rewards", "games", "websites", "bedtime", "claude", "alerts", "hub", "kiosk"):
+        strip = sections[page].split('<p class="status-strip">')[1].split("</p>")[0]
+        for target in re.findall(r'href="#([\w-]+)"', strip):
+            assert f'id="{target}"' in html, (page, target)
+    assert "Safe test mode" in sections["games"] and "0 of 0 games allowed" in sections["games"]
+    # cross-links to where things are set
+    assert 'href="#approved-sites"' in sections["claude"] and 'id="approved-sites"' in sections["questions"]
+    assert 'href="#quick-controls"' in sections["bedtime"] and 'id="quick-controls"' in sections["today"]
+
+
+def test_things_moved_shows_until_it_is_closed(parent):
+    html = parent.get("/parent").text
+    note = html.split('id="things-moved"')[1].split("</aside>")[0]
+    assert "Things moved" in note and "Settings" in note and "Review" in note and "Progress" in note
+    assert not [bad for bad in NEVER_OFFERED if bad in note]
+    assert set(re.findall(r'data-tab="([\w/-]+)"', note)) <= lesson_app.TABS
+    parent.cookies.set("lg_moved", "1")  # parent.js sets it when "Got it" is pressed
+    assert 'id="things-moved"' not in parent.get("/parent").text
+    parent.cookies.delete("lg_moved")
+    assert "parent.css" not in parent.get("/").text  # the child's screen never shows it
+
+
+def test_old_settings_and_services_cards_moved_to_their_pages(parent):
+    parent.post("/parent/goals", data={"csrf_token": csrf(parent), "name": "Pizza night", "cost": 20})
+    html = parent.get("/parent").text
+    def section(page):
+        return html.split(f'id="{page}"', 1)[1].split("</section>", 1)[0]
+    homes = {
+        "rewards": ['action="/parent/settings"', 'name="reward_minutes"', 'action="/parent/time-bank"',
+                    'data-anchor="goals"', 'action="/parent/goals"', "Nintendo Switch", 'action="/parent/switch/login/start"'],
+        "websites": ['/parent/services/youtube/toggle', 'name="youtube_url"', 'action="/parent/websites"',
+                     'action="/parent/browser-lock"'],
+        "games": ['/parent/services/games/toggle'],
+        "bedtime": ['action="/parent/night"', 'action="/parent/routine/morning"', 'action="/parent/routine/evening"'],
+        "claude": ['action="/parent/claude"', 'action="/parent/claude/test"', 'name="claude_monthly_cap"'],
+        "alerts": ['action="/parent/alerts"', 'action="/parent/alerts/test"'],
+        "kiosk": ['name="child_name"', 'action="/parent/screen-sleep"', 'action="/parent/voice"', 'id="voice-sample"',
+                  "<h2>Updates</h2>", 'action="/parent/update/check"'],
+        "missions": ['name="round_size"', 'name="round_pass"', 'name="typing_accuracy"', 'name="typing_strict"',
+                     'action="/parent/word-of-day"'],
+    }
+    for page, parts in homes.items():
+        for part in parts:
+            assert part in section(page), (page, part)
+    # star goals are managed on Rewards & time now; Today only answers a goal he asks for
+    assert "/parent/goals/1/delete" in section("rewards") and "Pizza night" in section("rewards")
+    assert 'action="/parent/goals"' not in section("today") and "/parent/goals/1/delete" not in section("today")
+
+
+def general_settings():
+    with lesson_app.database() as c:
+        return {key: lesson_app.get_setting(c, key, default) for key, default in lesson_app.GENERAL_SETTINGS.items()}
+
+
+def test_a_settings_card_saves_only_its_own_settings(parent):
+    def save(**data):
+        return parent.post("/parent/settings", data={"csrf_token": csrf(parent), **data})
+    full = save(child_name="Sam", typing_accuracy=80, round_size=6, round_pass=5, typing_strict="1",
+                reward_minutes=60, claude_monthly_cap=12, youtube_url="https://example.org/yt")
+    assert full.status_code == 303 and full.headers["location"] == "/parent#kiosk"
+    before = general_settings()
+    assert before == {"child_name": "Sam", "typing_accuracy": "80", "round_size": "6", "round_pass": "5",
+                      "typing_strict": "1", "reward_minutes": "60", "claude_monthly_cap": "12.00",
+                      "youtube_url": "https://example.org/yt"}
+    # each card posts only its own fields: everything else keeps its value (no quiet reset to 45 min or no cap)
+    r = save(fields="reward_minutes", reward_minutes=90, return_to="rewards")
+    assert r.status_code == 303 and r.headers["location"] == "/parent#rewards"
+    assert general_settings() == {**before, "reward_minutes": "90"}
+    assert save(fields="claude_monthly_cap", claude_monthly_cap=5, return_to="claude").headers["location"] == "/parent#claude"
+    assert save(fields="youtube_url", youtube_url="", return_to="websites").headers["location"] == "/parent#websites"
+    assert save(fields="child_name", child_name="Max", return_to="kiosk").headers["location"] == "/parent#kiosk"
+    after = {**before, "reward_minutes": "90", "claude_monthly_cap": "5.00", "youtube_url": "", "child_name": "Max"}
+    assert general_settings() == after
+    # the missions rules card: an unticked box means strict typing goes off, and only then
+    save(fields="round_size,round_pass,typing_accuracy,typing_strict", round_size=8, round_pass=6, typing_accuracy=70,
+         return_to="missions")
+    after.update(round_size="8", round_pass="6", typing_accuracy="70", typing_strict="0")
+    assert general_settings() == after
+    save(fields="reward_minutes", reward_minutes=30, typing_strict="1")  # not one of its fields: ignored
+    after["reward_minutes"] = "30"
+    assert general_settings() == after
+    # mistakes change nothing: a pass mark above the saved round size, a missing box, an unknown name, bad values
+    for bad in ({"fields": "round_pass", "round_pass": 9}, {"fields": "reward_minutes"}, {"fields": "bogus"},
+                {"fields": "reward_minutes,secret", "reward_minutes": 10}, {"fields": "child_name", "child_name": " "},
+                {"fields": "reward_minutes", "reward_minutes": 601}, {"fields": "youtube_url", "youtube_url": "ftp://x"},
+                {"child_name": "Sam"}):  # the old whole form still needs the typing accuracy
+        assert save(**bad).status_code in (400, 422), bad
+    assert general_settings() == after
+    assert save(fields="round_pass", round_pass=8).status_code == 303  # equal to the saved round size is fine
+    # a foreign return_to falls back to Kiosk & Pi
+    assert save(fields="reward_minutes", reward_minutes=30, return_to="https://evil.example").headers["location"] \
+        == "/parent#kiosk"
+
+
+def test_every_settings_card_on_the_page_keeps_the_rest(parent):
+    """Post each /parent/settings form exactly as the page draws it: nothing anywhere changes."""
+    from html.parser import HTMLParser
+    parent.post("/parent/settings", data={"csrf_token": csrf(parent), "child_name": "Sam", "typing_accuracy": 85,
+                                          "round_size": 7, "round_pass": 5, "typing_strict": "1", "reward_minutes": 75,
+                                          "claude_monthly_cap": 9, "youtube_url": "https://example.org/kids"})
+    before = general_settings()
+
+    class Forms(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.forms, self.form = [], None
+        def handle_starttag(self, tag, attrs):
+            a = dict(attrs)
+            if tag == "form" and a.get("action") == "/parent/settings":
+                self.form = {}
+            elif self.form is not None and tag == "input" and a.get("name"):
+                if a.get("type") == "checkbox" and "checked" not in a:
+                    return
+                self.form[a["name"]] = a.get("value") or ""
+        def handle_endtag(self, tag):
+            if tag == "form" and self.form is not None:
+                self.forms.append(self.form)
+                self.form = None
+    page = Forms()
+    page.feed(parent.get("/parent").text)
+    assert len(page.forms) == 5  # rules for all missions, daily reward time, YouTube, spending cap, his name
+    assert sorted(f["return_to"] for f in page.forms) == ["claude", "kiosk", "missions", "rewards", "websites"]
+    for form in page.forms:
+        assert form.get("fields"), form  # every card saves only its own fields
+        for name in form["fields"].split(","):
+            assert name == "typing_strict" or name in form, (name, form)
+        r = parent.post("/parent/settings", data=form)
+        assert r.status_code == 303 and r.headers["location"] == f"/parent#{form['return_to']}"
+        assert general_settings() == before, form["return_to"]
+
+
+def test_dashboard_carries_the_csrf_token_on_body(parent):
+    html = parent.get("/parent").text
+    token = csrf(parent)
+    assert f'data-csrf="{token}">' in html.split("<body", 1)[1].split("\n", 1)[0]
+    assert 'id="questions"' in html and f'data-csrf="{token}"' in html.split('id="questions"', 1)[1][:400]
 
 
 def test_mission_switch_toggles_active(parent):
@@ -5099,6 +5504,27 @@ def test_newsletter_is_read_and_waits_for_review(parent, smore):
     assert "Pajama Day" not in parent.get("/").text  # nothing on his screen before the parent saves
 
 
+def test_today_shows_his_status_and_what_needs_me(parent, smore, monkeypatch):
+    def today_tab():
+        page = parent.get("/parent").text
+        return page.split('id="today"')[1].split('<section class="tab')[0]
+
+    today = today_tab()
+    assert "Nothing needs you right now" in today and "45 min" in today and "No limit" not in today
+    assert 'action="/parent/time/add"' in today and 'action="/parent/maintenance"' in today
+    read_newsletter(parent)
+    today = today_tab()
+    assert "A class newsletter is ready to check" in today and "Nothing needs you" not in today
+    assert 'href="#school" data-tab="school">Check it' in today
+    assert "Coming up at school" in today and "Library Day" not in today  # only dates you've checked and saved
+    # the reward time tile: none left is "Time's up", never "No limit"
+    monkeypatch.setattr(lesson_app, "remaining_seconds", lambda c: 0)
+    assert "Time's up" in today_tab()
+    monkeypatch.setattr(lesson_app, "remaining_seconds", lambda c: None)
+    today = today_tab()
+    assert "No limit" in today and "Time's up" not in today
+
+
 def test_saving_a_newsletter_fills_his_calendar_and_my_lists(parent, smore, clock, phone):
     read_newsletter(parent)
     with lesson_app.database() as c:
@@ -5178,6 +5604,24 @@ def test_school_items_by_hand_and_to_dos(parent, smore):
         assert c.execute("select done_at from school_items where id=?", (todo,)).fetchone()[0]
     parent.post(f"/parent/school/items/{picture}/delete", data={"csrf_token": csrf(parent)})
     assert "Smile for picture day!" not in parent.get("/").text
+
+
+def test_school_page_shows_his_calendar_as_he_sees_it(parent):
+    """The School page's right column previews his screen's "Coming up": only dates on his calendar, in his words."""
+    from datetime import timedelta
+    tomorrow = (date.fromisoformat(lesson_app.today()) + timedelta(days=1)).isoformat()
+    def school_tab():
+        return parent.get("/parent").text.split('<section class="tab stack" id="school"')[1].split("</section>")[0]
+    assert "Nothing on his calendar" in school_tab() and "Last read" not in school_tab()
+    with lesson_app.database() as c:
+        c.execute("insert into school_items(kind, day, title, for_child, child_text, emoji) values"
+                  "('event', ?, 'Library Day', 1, 'Bring your books back.', '📚'),"
+                  "('event', ?, 'PTO Meeting', 0, '', '🏫')", (tomorrow, tomorrow))
+    tab = school_tab()
+    his = tab.split("<h2>His calendar</h2>")[1].split("</article>")[0]
+    assert "Tomorrow" in his and "Bring your books back." in his and "PTO" not in his
+    upcoming = tab.split("<h2>Coming up</h2>")[1].split("</article>")[0]
+    assert "PTO Meeting" in upcoming and "only you" in upcoming and "his calendar" in upcoming
 
 
 def test_home_claude_reads_a_newsletter_link(parent, smore):
@@ -5270,3 +5714,301 @@ def test_overdue_to_dos_and_calendar_edges(parent, smore):
     assert "overdue, was due Wed Nov 25" in tab
     assert parent.get("/?m=calendar&month=99999-01").status_code == 200  # nonsense months fall back to now
     assert "November 2026" in parent.get("/?m=calendar&month=1800-01").text
+
+
+# ---- dashboard polish: toasts after every change, dates, Today's lists --------------------------------------------
+def flash_after(client, token, path, **data):
+    """Post a dashboard form, then the toast the next page shows (the plain text), or None."""
+    import html as _html
+    assert client.post(path, data={"csrf_token": token, **data}).status_code == 303
+    found = re.search(r'<p class="notice flash" role="status"><span>(.*?)</span>', client.get("/parent").text, re.S)
+    return _html.unescape(found.group(1)) if found else None
+
+
+def test_quick_controls_and_settings_say_they_worked(parent):
+    token = csrf(parent)  # read once: every page view uses up the toast
+    with lesson_app.database() as c:
+        before = lesson_app.screen_time_summary(c)["remaining"]
+    assert flash_after(parent, token, "/parent/time/add", minutes=15) == f"Added 15 minutes: {before + 15} left today."
+    assert flash_after(parent, token, "/parent/time/add", minutes=30) == f"Added 30 minutes: {before + 45} left today."
+    assert parent.get("/parent").text.count('class="notice flash"') == 0  # shown once
+    assert flash_after(parent, token, "/parent/rewards", action="override") == "Rewards unlocked for today."
+    assert flash_after(parent, token, "/parent/rewards", action="clear_override") == "Today's unlock is cancelled."
+    assert flash_after(parent, token, "/parent/rewards", action="ground", days="") == \
+        "Grounded Mode is on. Rewards stay closed until you end it."
+    assert flash_after(parent, token, "/parent/rewards", action="unground") == "Grounded Mode ended."
+    assert flash_after(parent, token, "/parent/rewards", action="ground", days="1") == \
+        "Grounded Mode is on. Rewards come back tomorrow."
+    assert flash_after(parent, token, "/parent/night/now", action="start") == "Night mode is on until the morning."
+    assert flash_after(parent, token, "/parent/night/now", action="skip") == "Night mode is off until the morning."
+    assert flash_after(parent, token, "/parent/night/now", action="schedule") == "Night mode follows its schedule again."
+    assert flash_after(parent, token, "/parent/maintenance", minutes=15).startswith("Maintenance mode is on until")
+    assert flash_after(parent, token, "/parent/maintenance/end").startswith("Maintenance mode ended.")
+    # his "more time?" request: yes and no both say what happened
+    for answer, said in (("yes", "Yes sent: he has 15 more minutes."), ("no", "No sent. His screen tells him.")):
+        with lesson_app.database() as c:
+            lesson_app.set_setting(c, "time_request", json.dumps({"status": "pending", "day": lesson_app.today()}))
+        assert flash_after(parent, token, "/parent/time-request", answer=answer) == said
+    # every partial-save settings card
+    for fields, value in (("reward_minutes", "50"), ("child_name", "Sam"), ("claude_monthly_cap", "12.50"),
+                          ("typing_accuracy", "85"), ("youtube_url", "")):
+        assert flash_after(parent, token, "/parent/settings", fields=fields, **{fields: value}) == "Saved.", fields
+    with lesson_app.database() as c:
+        assert lesson_app.get_setting(c, "claude_monthly_cap") == "12.50"  # cents are kept (the box steps by 0.01)
+    assert flash_after(parent, token, "/parent/time-bank", enabled="1", cap="90") == \
+        "Weekend time bank on: saves up to 90 minutes."
+    assert flash_after(parent, token, "/parent/time-bank", cap="90") == "Weekend time bank off."
+    assert flash_after(parent, token, "/parent/goals", name="Pizza night", cost="20") == "Star goal added: Pizza night."
+    with lesson_app.database() as c:
+        goal = c.execute("select id from star_goals where name='Pizza night'").fetchone()[0]
+    assert flash_after(parent, token, f"/parent/goals/{goal}/delete") == "Star goal removed: Pizza night. His stars stay."
+    assert flash_after(parent, token, "/parent/night", enabled="1", start="20:30", end="07:00") == \
+        "Night time saved: 20:30 to 07:00."
+    assert flash_after(parent, token, "/parent/night", start="20:30", end="07:00") == "Night time is off."
+    assert flash_after(parent, token, "/parent/routine/morning", enabled="1", start="06:30", end="07:45",
+                       items="Make the bed") == "Morning routine saved."
+    assert flash_after(parent, token, "/parent/routine/evening", start="20:00", end="21:00",
+                       items="Pajamas") == "Evening routine saved. It's off for now."
+    assert flash_after(parent, token, "/parent/alerts", enabled="1", kinds="done") == "Phone alerts saved."
+    assert flash_after(parent, token, "/parent/alerts") == "Phone alerts saved. They're off for now."
+    assert flash_after(parent, token, "/parent/screen-sleep", minutes="45") == "Saved: his screen sleeps after 45 minutes."
+    assert flash_after(parent, token, "/parent/screen-sleep", minutes="0") == "Saved: his screen never sleeps."
+    assert flash_after(parent, token, "/parent/word-of-day", enabled="1") == "Word of the day on."
+    assert flash_after(parent, token, "/parent/word-of-day") == "Word of the day off."
+    assert flash_after(parent, token, "/parent/websites", name="PBS Kids", url="https://pbskids.org") == \
+        "Website added: PBS Kids."
+    with lesson_app.database() as c:
+        site = c.execute("select id from websites where name='PBS Kids'").fetchone()[0]
+    assert flash_after(parent, token, f"/parent/websites/{site}/toggle") == "PBS Kids is off on his screen."
+    assert flash_after(parent, token, f"/parent/websites/{site}/delete") == "Website removed: PBS Kids."
+    assert flash_after(parent, token, "/parent/browser-lock", enforce="1") == "Browser lock saved."
+    # toasts float over the page (fixed), so they're seen wherever the page comes back scrolled to
+    css = (Path(lesson_app.__file__).parent / "static" / "parent.css").read_text()
+    assert re.search(r"body\.parent \.toasts\{position:fixed", css)
+
+
+def test_claude_cap_box_takes_cents(parent):
+    claude = parent.get("/parent").text.split('id="claude"')[1].split("</section>")[0]
+    box = re.search(r'<input[^>]*name="claude_monthly_cap"[^>]*>', claude).group(0)
+    assert 'step="0.01"' in box and 'min="0"' in box
+
+
+def test_school_dates_read_like_the_rest_of_the_page(parent, smore):
+    assert lesson_app.nice_date("2026-12-18") == "Fri Dec 18" and lesson_app.nice_date("2027-01-05") == "Tue Jan 5, 2027"
+    assert lesson_app.nice_date("") == "" and lesson_app.nice_date("soon") == "soon"
+    page = parent.get("/parent").text
+    assert "data-subtitle" not in page.split('id="school"')[1].split(">")[0]  # nothing read yet
+    read_newsletter(parent)
+    school = parent.get("/parent").text.split('id="school"')[1].split("</section>")[0]
+    assert "(week of Mon Nov 30)" in school and "due Thu Dec 10" in school
+    assert "2026-11-30" not in school and "due 2026-12-10" not in school
+    assert school.startswith(' hidden data-subtitle="Week of Mon Nov 30"')
+    # dismissing asks first, and says it's done
+    dismiss = re.search(r'<form action="/parent/school/newsletter/\d+/dismiss"[^>]*>', school).group(0)
+    assert "data-confirm=" in dismiss
+    with lesson_app.database() as c:
+        nid = c.execute("select id from newsletters").fetchone()[0]
+    assert flash_after(parent, csrf(parent), f"/parent/school/newsletter/{nid}/dismiss") == \
+        "Newsletter dismissed. Nothing from it was saved."
+    assert "data-subtitle" not in parent.get("/parent").text.split('id="school"')[1].split(">")[0]
+
+
+def test_today_coming_up_is_one_list_by_day_and_skips_sign_ins(parent, smore):
+    with lesson_app.database() as c:
+        c.execute("delete from activity")
+        for day, kind, title in (("2026-12-09", "event", "Concert"), ("2026-12-02", "todo", "Sign the form"),
+                                 ("2026-12-04", "event", "Pajama Day"), ("2026-12-01", "event", "Library Day"),
+                                 ("2026-12-03", "todo", "Bring a snack"), ("2026-12-12", "event", "Parade")):
+            c.execute("insert into school_items(kind, day, title) values(?,?,?)", (kind, day, title))
+        lesson_app.log(c, "Settings saved")
+        lesson_app.log(c, "Parent signed in")
+    page = parent.get("/parent").text
+    today = page.split('id="today"')[1].split('<section class="tab')[0]
+    soon = today.split("Coming up at school</h2>")[1].split("</article>")[0]
+    order = re.findall(r'<span class="t-w">(?:\s*)([^<]+?)\s*</span>', soon)
+    assert order == ["Library Day", "Sign the form", "Bring a snack", "Pajama Day", "Concert"]  # by day, up to 5
+    latest = today.split("Latest activity</h2>")[1].split("</article>")[0]
+    assert "Settings saved" in latest and "Parent signed in" not in latest
+    assert "Parent signed in" in page.split('id="activity"')[1].split("</section>")[0]  # Activity still has it
+    # Needs you: no count of its own (the sidebar's badge counts what waits)
+    read_newsletter(parent)
+    needs = parent.get("/parent").text.split('id="needs-you"')[1].split("</article>")[0]
+    head = needs.split("</div>")[0]
+    assert "Waiting for you" in head and not re.search(r'class="chip[^"]*">\d+<', head)
+
+
+def test_today_right_now_follows_his_screen(parent, clock):
+    night_form(parent)  # night from 20:00; the evening routine is 20:00 to 21:00, and comes first on his screen
+    at(clock, 20, 15)
+    assert 'data-routine="evening"' in parent.get("/").text
+    tile = parent.get("/parent").text.split('class="card t-tile t-now"')[1].split("</div>")[0]
+    assert "Evening routine on his screen" in tile and "Night screen" not in tile
+    for item in lesson_app.ROUTINES["evening"]["items"]:
+        parent.post("/routine/evening/check", json={"item": item, "done": True})
+    tile = parent.get("/parent").text.split('class="card t-tile t-now"')[1].split("</div>")[0]
+    assert "Night screen" in tile
+    parent.post("/parent/maintenance", data={"csrf_token": csrf(parent), "minutes": 15})
+    tile = parent.get("/parent").text.split('class="card t-tile t-now"')[1].split("</div>")[0]
+    assert "Maintenance mode" in tile
+
+
+def test_progress_period_dates_stay_whole_and_alert_chips_are_links(parent):
+    page = parent.get("/parent").text
+    period = page.split("Report period")[1].split("</article>")[0]
+    assert period.count('<span class="p-date">') == 2
+    alerts = page.split('id="alerts"')[1].split("</section>")[0]
+    strip = alerts.split('<p class="status-strip">')[1].split("</p>")[0]
+    assert "<span class=\"chip" not in strip and strip.count('<a class="chip') >= 3
+    assert {"#phone-alerts", "#alert-method", "#alert-kinds"} <= set(re.findall(r'href="(#[\w-]+)"', strip))
+    # the Questions subject pills say which one is pressed, like Review's chips (parent.js keeps it in step)
+    questions = page.split('id="questions"')[1].split("</section>")[0]
+    assert all('aria-pressed=' in b for b in re.findall(r"<button[^>]*data-subject-filter[^>]*>", questions))
+    js = (Path(lesson_app.__file__).parent / "static" / "parent.js").read_text()
+    assert "b.setAttribute('aria-pressed', String(b.dataset.subjectFilter === subject))" in js
+
+
+# ---- review fixes: honest toasts, saves that check only what they post, confirms ------------------------------------
+def test_unlock_at_night_says_rewards_stay_closed_and_grounded_refuses_it(parent, clock):
+    night_form(parent)
+    at(clock, 21)
+    today_tab = parent.get("/parent").text.split('id="quick-controls"')[1].split("</article>")[0]
+    unlock = re.search(r'<button name="action" value="override"[^>]*>', today_tab).group(0)
+    assert " disabled" in unlock and 'aria-describedby="unlock-note"' in unlock
+    assert "Night mode keeps rewards closed until the morning" in today_tab
+    token = csrf(parent)
+    assert flash_after(parent, token, "/parent/rewards", action="override") == \
+        "Unlocked for today, but night mode keeps rewards closed until the morning."
+    with lesson_app.database() as c:
+        assert lesson_app.gate(c)["unlocked"] is False
+    parent.post("/parent/rewards", data={"csrf_token": token, "action": "clear_override"})
+    at(clock, 15)  # daytime: the button works again
+    unlock = re.search(r'<button name="action" value="override"[^>]*>', parent.get("/parent").text).group(0)
+    assert " disabled" not in unlock
+    # Grounded Mode: the button is greyed out, and the server says no too
+    parent.post("/parent/rewards", data={"csrf_token": token, "action": "ground", "days": ""})
+    r = parent.post("/parent/rewards", data={"csrf_token": token, "action": "override"})
+    assert r.status_code == 409 and "Grounded Mode keeps rewards closed" in r.json()["detail"]
+    with lesson_app.database() as c:
+        assert lesson_app.get_setting(c, "override_day") != lesson_app.today()
+    # from the dashboard it's a red message, not an error page
+    r = parent.post("/parent/rewards", data={"csrf_token": token, "action": "override"}, headers={"accept": "text/html"})
+    assert r.status_code == 303
+    assert "Grounded Mode keeps rewards closed, so unlocking waits until it ends." in parent.get("/parent").text
+
+
+def test_extra_time_says_so_when_it_is_already_at_the_maximum(parent):
+    token = csrf(parent)
+    with lesson_app.database() as c:
+        lesson_app.set_setting(c, "bonus_day", lesson_app.today())
+        lesson_app.set_setting(c, "bonus_minutes", "590")
+        assert lesson_app.add_bonus_minutes(c, 30) == 10  # only what fits under the maximum
+        assert lesson_app.add_bonus_minutes(c, 30) == 0
+        before = lesson_app.screen_time_summary(c)["remaining"]
+        c.execute("delete from activity")
+    full = "His extra time today is already at the 600-minute maximum."
+    assert flash_after(parent, token, "/parent/time/add", minutes=15) == full
+    with lesson_app.database() as c:
+        assert lesson_app.screen_time_summary(c)["remaining"] == before
+        logged = [r[0] for r in c.execute("select message from activity")]
+    assert not [m for m in logged if "Parent added" in m] and any("at the maximum" in m for m in logged)
+    # a part of it: the toast and the log say what was really added
+    with lesson_app.database() as c:
+        lesson_app.set_setting(c, "bonus_minutes", "590")
+    assert flash_after(parent, token, "/parent/time/add", minutes=30).startswith("Added 10 minutes")
+    with lesson_app.database() as c:
+        assert any("Parent added 10 minutes" in r[0] for r in c.execute("select message from activity"))
+    # his "more time?" request answered Yes at the maximum
+    with lesson_app.database() as c:
+        lesson_app.set_setting(c, "time_request", json.dumps({"status": "pending", "day": lesson_app.today()}))
+    assert flash_after(parent, token, "/parent/time-request", answer="yes") == "Yes sent. " + full
+    with lesson_app.database() as c:
+        lesson_app.set_setting(c, "bonus_minutes", "595")
+        lesson_app.set_setting(c, "time_request", json.dumps({"status": "pending", "day": lesson_app.today()}))
+    assert flash_after(parent, token, "/parent/time-request", answer="yes") == "Yes sent: he has 5 more minutes."
+
+
+def test_a_partial_save_only_checks_what_it_posts(parent):
+    token = csrf(parent)
+    with lesson_app.database() as c:  # a stored value that wouldn't pass (a blank CHILD_NAME in .env, say)
+        lesson_app.set_setting(c, "child_name", "")
+        lesson_app.set_setting(c, "claude_monthly_cap", "oops")
+    assert flash_after(parent, token, "/parent/settings", fields="reward_minutes", reward_minutes="50") == "Saved."
+    with lesson_app.database() as c:
+        assert lesson_app.get_setting(c, "reward_minutes") == "50"
+        assert lesson_app.get_setting(c, "child_name") == "" and lesson_app.get_setting(c, "claude_monthly_cap") == "oops"
+    # what it posts is still checked
+    r = parent.post("/parent/settings", data={"csrf_token": token, "fields": "reward_minutes", "reward_minutes": "601"})
+    assert r.status_code == 400
+    r = parent.post("/parent/settings", data={"csrf_token": token, "fields": "child_name", "child_name": " "})
+    assert r.status_code == 400 and "name" in r.json()["detail"]
+    # the round pair is checked together, whichever half is posted
+    with lesson_app.database() as c:
+        lesson_app.set_setting(c, "round_size", "5")
+    r = parent.post("/parent/settings", data={"csrf_token": token, "fields": "round_pass", "round_pass": "6"})
+    assert r.status_code == 400 and "pass mark" in r.json()["detail"]
+    assert flash_after(parent, token, "/parent/settings", fields="round_pass", round_pass="3") == "Saved."
+    with lesson_app.database() as c:
+        assert lesson_app.get_setting(c, "round_pass") == "3"
+    # the whole form still checks everything
+    r = parent.post("/parent/settings", data={"csrf_token": token, "child_name": "", "typing_accuracy": 90})
+    assert r.status_code == 400
+
+
+def test_saving_night_time_mentions_tonights_manual_setting(parent, clock):
+    token = csrf(parent)
+    at(clock, 15)
+    night_form(parent)
+    parent.post("/parent/night/now", data={"csrf_token": token, "action": "start"})
+    assert flash_after(parent, token, "/parent/night", start="20:00", end="07:00") == \
+        "Night time is off. Night mode you started stays on until the morning; use Follow the schedule on Today to drop it."
+    with lesson_app.database() as c:
+        assert lesson_app.in_night(c)  # still on, as the toast says
+    at(clock, 21)
+    parent.post("/parent/night/now", data={"csrf_token": token, "action": "skip"})
+    assert flash_after(parent, token, "/parent/night", enabled="1", start="20:00", end="07:00") == \
+        "Night time saved: 20:00 to 07:00. Tonight stays off until the morning; use Follow the schedule on Today to drop it."
+    parent.post("/parent/night/now", data={"csrf_token": token, "action": "schedule"})
+    assert flash_after(parent, token, "/parent/night", enabled="1", start="20:00", end="07:00") == \
+        "Night time saved: 20:00 to 07:00."
+
+
+def test_permanent_removes_and_dismissals_ask_first(parent, smore, fake_claude):
+    add_game(parent)
+    token = csrf(parent)
+    parent.post("/parent/websites", data={"csrf_token": token, "name": "PBS Kids", "url": "https://pbskids.org"})
+    parent.post("/parent/school/items", data={"csrf_token": token, "kind": "event", "day": "2026-12-04",
+                                              "title": "Picture day"})
+    parent.post("/parent/school/items", data={"csrf_token": token, "kind": "todo", "day": "", "title": "Sign the form"})
+    upload(parent, files=[("files", ("hw.png", PNG, "image/png"))])  # a draft set waiting in Review
+    html = parent.get("/parent").text
+    sections = dict(re.findall(r'<section class="tab[^"]*" id="([\w-]+)"[^>]*>(.*?)</section>', html, re.S))
+    forms = {
+        "games": r'<form action="/parent/games/\d+/delete"[^>]*>',
+        "websites": r'<form action="/parent/websites/\d+/delete"[^>]*>',
+        "school": r'<form action="/parent/school/items/\d+/delete"[^>]*>',
+        "review": r'<form action="/parent/questions/\d+/delete"[^>]*>',
+    }
+    for page, pattern in forms.items():
+        found = re.findall(pattern, sections[page])
+        assert found, page
+        assert all("data-confirm=" in form for form in found), (page, found)
+    assert len(re.findall(forms["school"], sections["school"])) == 2  # the date and the to-do
+    # Claude's suggestions: Dismiss asks first on Today and on Review (both templates)
+    for name in ("_today.html", "_review.html"):
+        template = (Path(lesson_app.__file__).parent / "templates" / "parent" / name).read_text()
+        dismiss = re.findall(r'<form action="/parent/suggestions/\{\{ \w+\.id \}\}/dismiss"[^>]*>', template)
+        assert dismiss and all("data-confirm=" in form for form in dismiss), name
+
+
+def test_palette_only_shows_grounded_mode_and_questions_need_a_known_subject(parent):
+    html = parent.get("/parent").text
+    start = re.search(r'<button[^>]*data-cmd-action="Start Grounded Mode"[^>]*>', html).group(0)
+    assert "data-cmd-reveal=" in start
+    parent.post("/parent/rewards", data={"csrf_token": csrf(parent), "action": "ground", "days": ""})
+    end = re.search(r'<button[^>]*data-cmd-action="End Grounded Mode"[^>]*>', parent.get("/parent").text).group(0)
+    assert "data-cmd-reveal=" in end
+    js = (Path(lesson_app.__file__).parent / "static" / "parent.js").read_text()
+    assert "button.hasAttribute('data-cmd-reveal')" in js
+    # an unknown subject in the address (#questions/zzz) isn't used or remembered; only the chips' subjects count
+    assert "[...questions.querySelectorAll('[data-subject-filter]')].some((b) => b.dataset.subjectFilter === s)" in js
+    assert "filterQuestions(subject, !odd)" in js

@@ -1,0 +1,85 @@
+    {# Progress: the weekly report (printable), then his skills and the times-table grid. Replaces the old Weekly
+       Report and Skills pages; #reports and #skills still open it (parent.js ALIASES), #skills at its card. #}
+    <section class="tab stack" id="progress" hidden>
+      <div class="p-report" id="weekly-progress" data-cmd="Weekly Progress" data-keywords="weekly report print scores average completed">
+        <div class="p-head">
+          <div>
+            <h2>Weekly Progress</h2>
+            <p class="p-period">Missions, scores and reward time over the last 7 days.</p>
+          </div>
+          <button type="button" id="print-report" class="secondary" data-cmd-action="Print the weekly report" data-keywords="print weekly report paper pdf">Print</button>
+        </div>
+        {% set done_pct = (100 * report.completed / report.assigned)|round|int if report.assigned else 0 %}
+        <div class="p-tiles">
+          <article class="card t-tile">
+            <p class="t-over">Completed</p>
+            <p class="t-big">{{ report.completed }}/{{ report.assigned }}</p>
+            <p class="t-meta">missions this week</p>
+            <progress class="t-bar{{ ' ok' if report.assigned and report.completed == report.assigned }}" max="100" value="{{ done_pct }}" aria-label="{{ done_pct }}% done"></progress>
+          </article>
+          <article class="card t-tile">
+            <p class="t-over">Average score</p>
+            <p class="t-big">{{ report.average }}%</p>
+            <p class="t-meta">across finished missions</p>
+          </article>
+          <article class="card t-tile">
+            <p class="t-over">Report period</p>
+            <p class="t-big p-small"><span class="p-date">{{ report.period_from }}</span> <span class="p-dash">&ndash;</span> <span class="p-date">{{ report.period_to }}</span></p>
+            <p class="t-meta">the last 7 days</p>
+          </article>
+          <article class="card t-tile">
+            <p class="t-over">Questions mastered</p>
+            <p class="t-big">{{ report.mastered }}</p>
+            <p class="t-meta">right first time, day after day</p>
+          </article>
+          <article class="card t-tile">
+            <p class="t-over">Need more practice</p>
+            <p class="t-big{{ ' p-warn' if report.struggling }}">{{ report.struggling }}</p>
+            <p class="t-meta"><a href="#questions/all">See them in Questions &rarr;</a></p>
+          </article>
+        </div>
+        <article class="card p-days" data-cmd="Day by day" data-keywords="daily scores reward minutes">
+          <div class="t-head"><h2>Day by day</h2></div>
+          <div class="table-wrap"><table>
+            <thead><tr><th>Day</th><th class="num"><span class="p-wide">Completed</span><span class="p-narrow">Done</span></th><th class="num"><span class="p-wide">Average</span><span class="p-narrow">Avg</span></th><th class="num"><span class="p-wide">Reward minutes</span><span class="p-narrow">Reward</span></th></tr></thead>
+            <tbody>
+            {% for d in report.days %}<tr><td><time datetime="{{ d.day }}">{{ d.label }}</time></td><td class="num">{{ d.completed }}/{{ d.assigned }}</td><td class="num">{{ d.average }}%</td><td class="num">{{ d.reward_minutes }}<span class="p-narrow"> min</span></td></tr>{% endfor %}
+            </tbody>
+          </table></div>
+        </article>
+      </div>
+
+      <div class="p-more">
+        <article class="card" id="skills" data-cmd="Skills" data-keywords="common core standards mastered practicing first try">
+          <div class="t-head"><h2>Skills</h2>
+            {% set by_status = skills|groupby('status') %}
+            <span class="t-right p-counts">{% for g in by_status %}<span class="chip {{ {'Mastered': 'ok', 'Needs practice': 'warn', 'Practicing': 'info'}.get(g.grouper, '') }}">{{ g.list|length }} {{ g.grouper|lower }}</span> {% endfor %}</span>
+          </div>
+          {% if skills %}
+          <div class="table-wrap p-skills"><table class="skills">
+            <thead><tr><th>Skill</th><th>Status</th><th>First try</th><th class="num">Mastered</th></tr></thead>
+            <tbody>
+            {% for s in skills %}
+              <tr>
+                <td><a href="#questions/{{ s.subject }}" class="p-skill"><b>{{ s.code }}</b></a>{% if s.about %}<br><small>{{ s.about }}</small>{% endif %}<br><small>{{ s.seen }} of {{ s.questions }} seen</small></td>
+                <td><span class="chip {{ {'Mastered': 'ok', 'Needs practice': 'warn', 'Practicing': 'info'}.get(s.status, '') }}">{{ s.status }}</span></td>
+                <td class="p-rate">{% if s.rate is not none %}<progress class="t-bar{{ ' ok' if s.rate >= 80 else (' danger' if s.rate < 60 else '') }}" max="100" value="{{ s.rate }}" aria-hidden="true"></progress><span class="tabular">{{ s.rate }}%</span><span class="p-phone"> first try</span>{% else %}<span class="p-none">-</span>{% endif %}</td>
+                <td class="num">{{ s.mastered }} of {{ s.questions }}<span class="p-phone"> mastered</span></td>
+              </tr>
+            {% endfor %}
+            </tbody>
+          </table></div>
+          {% else %}<p class="t-calm">No approved questions yet.</p>{% endif %}
+          <details class="explain"><summary>How this works</summary>
+            <p>His questions grouped by Common Core standard (or by subject), with how he does on them. "First try" is how often he gets them right the first time; "mastered" means he has got them right the first time on several days in a row. Tap a skill to open its questions.</p>
+          </details>
+        </article>
+        <article class="card p-facts" id="times-tables" data-cmd="Times tables" data-keywords="multiplication facts grid mastery">
+          <div class="t-head"><h2>Times tables</h2><span class="chip ok t-right">{{ facts.counts.known }} of 100 known</span></div>
+          {% include "_facts_grid.html" %}
+          <details class="explain"><summary>How this works</summary>
+            <p>All 100 facts from 1 × 1 to 10 × 10 (the Times Tables mission, Common Core 3.OA.C.7). A fact turns green once he has got it right the first time on two different days in a row; a missed one comes back the next day. Hover a square to see which fact it is.</p>
+          </details>
+        </article>
+      </div>
+    </section>

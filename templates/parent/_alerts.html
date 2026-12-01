@@ -1,0 +1,55 @@
+    <section class="tab stack setup" id="alerts" hidden>
+      <p class="status-strip">
+        {% if alerts.enabled %}<a class="chip ok" href="#phone-alerts">Alerts on</a>{% else %}<a class="chip" href="#phone-alerts">Alerts off</a>{% endif %}
+        <a class="chip" href="#alert-method">{{ 'Text messages (Bird)' if alerts.method == 'bird' else 'ntfy app' }}</a>
+        <a class="chip" href="#alert-kinds">{{ alerts.kinds|length }} of {{ alert_kinds|length }} kinds</a>
+        {% if 'school' in alerts.kinds %}<a class="chip" href="#school" data-tab="school">School reminders on</a>{% endif %}
+      </p>
+
+      <article class="card" id="phone-alerts" data-anchor="phone-alerts" data-cmd="Phone alerts" data-keywords="text sms bird ntfy notifications reminders">
+        <div class="s-head"><h2>Phone alerts</h2></div>
+        <p class="hintline">Lesson Gate can tell you when something needs you: by <b>text message</b> from your Bird number, or through the free <b>ntfy</b> app. Alerts never include his name.</p>
+        <form action="/parent/alerts" method="post" id="alerts-form" class="alerts-form">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="return_to" value="alerts">
+          <label class="set-row set-check"><span class="set-text"><b>Send phone alerts</b><small>Turn this off to pause every alert below.</small></span>
+            <input type="checkbox" name="enabled" value="1" {{ 'checked' if alerts.enabled }}></label>
+          <fieldset class="plain" id="alert-kinds">
+            <legend>Tell me when</legend>
+            <div class="check-grid">
+            {% for k, label in alert_kinds.items() %}
+              <label><input type="checkbox" name="kinds" value="{{ k }}" {{ 'checked' if k in alerts.kinds }}> {{ label }}</label>
+            {% endfor %}
+            </div>
+          </fieldset>
+          <fieldset class="plain" id="alert-method">
+            <legend>How to send them</legend>
+            <div class="option-cards">
+              <label class="option-card"><input type="radio" name="method" value="bird" {{ 'checked' if alerts.method == 'bird' }}> <span><b>Text messages</b><small>Through Bird (bird.com), from your Bird number</small></span></label>
+              <label class="option-card"><input type="radio" name="method" value="ntfy" {{ 'checked' if alerts.method == 'ntfy' }}> <span><b>The ntfy app</b><small>Free; alerts pass through ntfy's servers</small></span></label>
+            </div>
+          </fieldset>
+          <fieldset data-method="bird">
+            <legend>Text messages (Bird)</legend>
+            <p class="hintline">Your Bird <b>API key</b> (it starts with <code>bk_</code>) and <b>your Bird number</b>, the one texts are sent from (like +18885550123). The key stays on the Pi and is sent only to Bird.</p>
+            <label>Bird API key {% if alerts.bird_key_hint %}<small>(saved: {{ alerts.bird_key_hint }}; leave empty to keep it)</small>{% endif %}
+              <input type="password" name="bird_key" maxlength="300" autocomplete="new-password" placeholder="bk_us1_..."></label>
+            <div class="field-row">
+              <label>Your Bird number (texts come from it) <input name="bird_from" value="{{ alerts.bird_from }}" maxlength="20" placeholder="+18885550123"></label>
+              <label>Phone numbers to text (up to 5, comma-separated) <input name="phones" value="{{ alerts.phones|join(', ') }}" placeholder="+15551234567"></label>
+            </div>
+          </fieldset>
+          <fieldset data-method="ntfy">
+            <legend>ntfy app</legend>
+            <p class="hintline">Install ntfy (iPhone or Android), tap <b>Subscribe to topic</b> and enter the topic below. Alerts pass through ntfy's servers, and anyone who knows the topic could read them, so keep it private.</p>
+            {% if alerts.topic %}<p>Your topic: <code>{{ alerts.topic }}</code></p>{% endif %}
+            <label>ntfy server <input name="server" value="{{ alerts.server }}" maxlength="200"></label>
+            {% if alerts.topic %}<label><input type="checkbox" name="new_topic" value="1"> Make a new topic (the old one stops working)</label>{% endif %}
+          </fieldset>
+          <p class="hintline">Save this from the phone or computer you'll open the alerts on, so their links open this dashboard at the right address.</p>
+        </form>
+        <div class="row s-actions">
+          <button form="alerts-form">Save phone alerts</button>
+          <form action="/parent/alerts/test" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="return_to" value="alerts"><button class="secondary" data-cmd-action="Send a test alert" data-keywords="phone text sms ntfy">Send a test alert</button></form>
+        </div>
+      </article>
+    </section>

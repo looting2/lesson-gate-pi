@@ -1,1117 +1,177 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="{{ theme }}">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Parent Dashboard</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>Today · Lesson Gate</title>
   <link rel="stylesheet" href="/static/app.css?v={{ v }}">
+  <link rel="stylesheet" href="/static/parent.css?v={{ v }}">
 </head>
-<body{% if scroll_review %} data-scroll-review="1"{% endif %}>
-{% macro story_picture_tools(ps, csrf) %}
-  {% if ps.image %}<img class="q-thumb" src="/parent/passages/{{ ps.id }}/image?f={{ ps.image }}" alt="Story picture" loading="lazy">{% endif %}
-  <details class="picture-tools"><summary>{{ 'Change the story picture' if ps.image else 'Add a picture to the story' }}</summary>
-    <form action="/parent/passages/{{ ps.id }}/image" method="post" enctype="multipart/form-data" class="row">
-      <input type="hidden" name="csrf_token" value="{{ csrf }}">
-      <input type="file" name="image" accept="image/png,image/jpeg,image/gif,image/webp" required>
-      <button class="secondary">{{ 'Replace picture' if ps.image else 'Add picture' }}</button>
-    </form>
-    {% if ps.image %}<form action="/parent/passages/{{ ps.id }}/image/remove" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Remove picture</button></form>{% endif %}
-  </details>
+<body class="parent"{% if scroll_review %} data-scroll-review="1"{% endif %} data-csrf="{{ csrf }}">
+{% from "parent/_macros.html" import story_picture_tools with context %}
+{% from "parent/_macros.html" import picture_tools with context %}
+{% from "parent/_macros.html" import switch with context %}
+{% include "parent/_icons.html" %}
+{# One sidebar item: a real link (#page), so it also works without JavaScript and opens in a new tab. #}
+{# keys: other words for the page, for the search box (Ctrl K) #}
+{% macro nav_item(id, label, icon, count=0, tone='', why='', keys='') %}
+      <a href="#{{ id }}" data-tab="{{ id }}" class="nav-item" title="{{ label }}"{% if keys %} data-keywords="{{ keys }}"{% endif %}><svg class="icon"><use href="#i-{{ icon }}"/></svg><span class="nav-label">{{ label }}</span>{% if count %}<span class="count {{ tone }}" title="{{ why }}">{{ count }}</span>{% endif %}</a>
 {% endmacro %}
-{% macro picture_tools(d, csrf) %}
-  <details class="picture-tools"><summary>{{ 'Change picture' if d.image else 'Add a picture' }}</summary>
-    <form action="/parent/questions/{{ d.id }}/image" method="post" enctype="multipart/form-data" class="row">
-      <input type="hidden" name="csrf_token" value="{{ csrf }}">
-      <input type="file" name="image" accept="image/png,image/jpeg,image/gif,image/webp" required>
-      <button class="secondary">{{ 'Replace picture' if d.image else 'Add picture' }}</button>
-    </form>
-    {% if d.image %}<form action="/parent/questions/{{ d.id }}/image/remove" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Remove picture</button></form>{% endif %}
-  </details>
-{% endmacro %}
-{% macro switch(action, on, label, token) %}
-<form action="{{ action }}" method="post" class="inline">
-  <input type="hidden" name="csrf_token" value="{{ token }}">
-  <button class="switch" role="switch" aria-checked="{{ 'true' if on else 'false' }}"><span class="track"></span><span>{{ label }}</span></button>
-</form>
-{% endmacro %}
-  <header class="parent-header">
-    <h1>Parent Control Center</h1>
-    <div class="row">
-      <form action="/logout" method="post"><button>Child screen</button></form>
-      {% if not on_pi %}<form action="/logout" method="post"><input type="hidden" name="sign_out" value="1"><button class="secondary">Sign out</button></form>{% endif %}
+{# What waits for the parent, for the badges: Today = his requests and Claude's change cards, School = newsletters
+   to check, Review = Claude's drafts and retire suggestions, Kiosk & Pi = an update or restart to finish. #}
+{% set today_count = (goals|selectattr('status', 'equalto', 'asked')|list|length)
+     + (1 if time_request.status == 'pending' else 0) + home_cards|length %}
+{% set school_count = school.reviews|length %}
+{% set review_count = draft_total + (suggestions.values()|map('length')|sum) %}
+{% set kiosk_flag = updates.check.new or (updates.last.state == 'done' and (updates.last.reboot or updates.last.setup)) or screen.guard_old %}
+<div class="shell">
+  <aside class="sidebar" id="sidebar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">L</span>
+      <span class="brand-text"><b>Lesson Gate</b><small>Parent Control Center</small></span>
+      <button type="button" class="icon-btn drawer-close" aria-label="Close the menu"><svg class="icon"><use href="#i-close"/></svg></button>
     </div>
-  </header>
-  {% if default_credentials %}
-    <p class="notice">The default parent password or PIN is still in use. Change PARENT_PASSWORD and PARENT_PIN in .env and restart the service.</p>
-  {% endif %}
-  {% if flash %}<p class="notice flash" role="status">{{ flash }}</p>{% endif %}
-  {% if flash_error %}<p class="notice flash-error" role="alert">{{ flash_error }}</p>{% endif %}
   <nav class="tabs">
-    <button data-tab="today">Today</button>
-    <button data-tab="school" class="secondary">School{% if school.reviews %} <span class="badge">{{ school.reviews|length }}</span>{% endif %}</button>
-    <button data-tab="missions" class="secondary">Missions</button>
-    <button data-tab="skills" class="secondary">Skills</button>
-    <button data-tab="services" class="secondary">Services</button>
-    <button data-tab="games" class="secondary">Games</button>
-    <button data-tab="settings" class="secondary">Settings</button>
-    <button data-tab="reports" class="secondary">Weekly Report</button>
-    <button data-tab="history" class="secondary">History</button>
+    <p class="nav-group">Every day</p>
+{{ nav_item('today', 'Today', 'today', today_count, 'danger', 'waiting for your answer', 'home dashboard now needs you quick controls') }}
+{{ nav_item('school', 'School', 'school', school_count, 'warn', 'newsletters to check', 'newsletter smore class teacher calendar dates to-dos') }}
+    <p class="nav-group">Learning</p>
+{{ nav_item('questions', 'Questions', 'questions', keys='question bank add questions passages spelling homework') }}
+{{ nav_item('review', 'Review', 'review', review_count, 'warn', 'drafts and suggestions to review', 'drafts approve discard suggestions retire inbox') }}
+{{ nav_item('missions', 'Missions', 'missions', keys='subjects days schedule rounds pass mark word of the day') }}
+{{ nav_item('progress', 'Progress', 'progress', keys='weekly report skills times tables mastered scores print') }}
+    <p class="nav-group">Setup</p>
+{{ nav_item('rewards', 'Rewards & time', 'rewards', keys='screen time reward minutes daily limit time bank star goals nintendo switch') }}
+{{ nav_item('games', 'Games', 'games', keys='steam gaming pc token steam link play games') }}
+{{ nav_item('websites', 'Websites & YouTube', 'websites', keys='youtube kids sites browser lock chromium allow list') }}
+{{ nav_item('bedtime', 'Bedtime & routines', 'bedtime', keys='night time night mode sleep playlist good night morning evening routine') }}
+    <p class="nav-group">System</p>
+{{ nav_item('claude', 'Claude key & spending', 'claude', keys='api key anthropic model spend cap budget') }}
+{{ nav_item('alerts', 'Phone alerts', 'alerts', keys='text sms bird ntfy notifications reminders') }}
+{{ nav_item('hub', 'Family Hub', 'hub', '!' if hub.status == 'error' else 0, 'warn', 'Family Hub: ' ~ (hub.trouble or 'needs attention')|lower, 'family hub wall calendar sync no screen') }}
+{{ nav_item('kiosk', 'Kiosk & Pi', 'kiosk', '!' if kiosk_flag else 0, 'warn', 'an update or a restart is waiting', 'his name screen sleep voice maintenance github version') }}
+{{ nav_item('activity', 'Activity', 'activity', keys='log what happened') }}
   </nav>
-
-  <main class="parent-main">
-    <section class="tab stack" id="today">
-      {% for g in goals if g.status == 'asked' %}
-      <article class="card">
-        <p><b>He saved {{ g.cost }} stars for: {{ g.name }}</b></p>
-        <div class="row">
-          <form action="/parent/goals/{{ g.id }}/answer" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="answer" value="give"><button>Give it (spends {{ g.cost }} stars)</button></form>
-          <form action="/parent/goals/{{ g.id }}/answer" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="answer" value="later"><button class="secondary">Not yet</button></form>
-        </div>
-      </article>
-      {% endfor %}
-      {% if time_request.status == 'pending' %}
-      <article class="card">
-        <p><b>He's asking for 15 more minutes</b> of reward time.</p>
-        <div class="row">
-          <form action="/parent/time-request" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="answer" value="yes"><button>Yes, 15 more minutes</button></form>
-          <form action="/parent/time-request" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="answer" value="no"><button class="secondary">Not this time</button></form>
-        </div>
-      </article>
-      {% endif %}
-      <article class="card manager home-claude" data-manager="home" data-drafts="{{ draft_total }}" data-suggestions="{{ home_cards|length }}" id="home-claude">
-        <div class="manager-head">
-          <h2>Claude</h2>
-          <small>Claude spend this month: <b class="spend">${{ '%.2f'|format(claude_spend) }}</b>{% if claude_cap %} of ${{ '%.2f'|format(claude_cap) }}{% endif %}</small>
-        </div>
-        <p class="hintline">Ask about any subject, paste the teacher's newsletter, or ask for changes to his missions, reward time or night time. Questions it writes wait as drafts on each subject's Questions page; changes come up here as cards, and nothing changes until you press Apply.</p>
-        {% for card in home_cards %}
-          <div class="suggestion">
-            {% if card.kind == 'setting' %}
-              <p><b>Change:</b> {{ card.summary }}</p>
-            {% else %}
-              <p><b>Retire {{ card.prompts|length }} {{ card.subject }} question{{ '' if card.prompts|length == 1 else 's' }}:</b></p>
-              <ul>{% for pr in card.prompts %}<li>{{ pr }}</li>{% endfor %}</ul>
-            {% endif %}
-            {% if card.reason %}<p class="hintline">Why: {{ card.reason }}</p>{% endif %}
-            <div class="row">
-              <form action="/parent/suggestions/{{ card.id }}/apply" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button>Apply</button></form>
-              <form action="/parent/suggestions/{{ card.id }}/dismiss" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Dismiss</button></form>
-            </div>
-          </div>
+    <div class="side-foot">
+      <div class="theme-switch" role="group" aria-label="Colours">
+        {% for t, label, icon in [('auto', 'Auto', 'auto'), ('light', 'Light', 'sun'), ('dark', 'Dark', 'bedtime')] %}
+        <button type="button" data-theme-set="{{ t }}" aria-pressed="{{ 'true' if theme == t else 'false' }}" title="{{ 'Follow this device' if t == 'auto' else label }}"><svg class="icon"><use href="#i-{{ icon }}"/></svg><span>{{ label }}</span></button>
         {% endfor %}
-        <div class="chat-log">
-          {% for m in home_chat %}<div class="msg {{ m.role }}">{{ m.display }}</div>{% endfor %}
+      </div>
+      <form action="/logout" method="post"><button class="side-btn" title="Child screen"><svg class="icon"><use href="#i-child"/></svg><span>Child screen</span></button></form>
+      {% if not on_pi %}<form action="/logout" method="post"><input type="hidden" name="sign_out" value="1"><button class="side-btn" title="Sign out"><svg class="icon"><use href="#i-signout"/></svg><span>Sign out</span></button></form>{% endif %}
+    </div>
+  </aside>
+  <div class="scrim" hidden></div>
+
+  <div class="main-col">
+    <header class="topbar">
+      <button type="button" class="icon-btn menu-btn" aria-label="Menu" aria-controls="sidebar" aria-expanded="false"><svg class="icon"><use href="#i-menu"/></svg></button>
+      <div class="page-head">
+        {# where this page is: "Setup › Games", "Learning › Questions › Math" (parent.js fills it; none on Today) #}
+        <nav class="crumbs" id="crumbs" aria-label="Breadcrumb" hidden><ol></ol></nav>
+        <div class="page-title-row">
+          <h1 id="page-title" tabindex="-1">Today</h1>
+          <span class="page-date" id="page-date">{{ today_label }}</span>
         </div>
-        <div class="row quick">
-          <button type="button" class="pill" data-ask="How is he doing overall? Which subjects need the most help?">How is he doing?</button>
-          <button type="button" class="pill" data-fill="Here is this week's class newsletter. Make practice questions for each subject on what they're doing: ">Paste the newsletter…</button>
-          <button type="button" class="pill" data-ask="Look at his missions and results. What would you change in his mission schedule, and why?">Review his schedule</button>
-          <button type="button" class="pill" data-ask="Make new questions on what he finds hardest, in the subjects where he struggles most.">Practice weak spots</button>
-        </div>
-        <form class="chat-form">
-          <textarea rows="4" maxlength="20000" data-grow placeholder="Ask Claude about anything in Lesson Gate, or paste the whole newsletter…"></textarea>
-          <div class="row"><button type="submit">Send</button></div>
-        </form>
-        <form action="/parent/manager/home/new" method="post" class="inline new-chat">
-          <input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="pill">New conversation</button>
-        </form>
-      </article>
-      <article class="card">
-        <p><b>His progress:</b> &#11088; {{ progress.stars }} stars{% if progress.spent %} ({{ progress.available }} to spend){% endif %} &middot; &#128293; {{ progress.streak }}-day streak (best {{ progress.best_streak }})
-          {% if progress.trophies %}<br><small>Trophies: {{ progress.trophies|join(', ') }}</small>{% endif %}</p>
-      </article>
-      <article class="card" data-anchor="goals" id="star-goals">
-        <h2>Star goals</h2>
-        <p>Things he can save his stars for. He picks one on his screen and watches it fill; when he has enough he tells you here (and by phone alert, if "He reaches a star goal" is on), and <b>Give it</b> spends the stars. Stars: 1 per question right the first time, 5 per finished mission, 3 per finished routine, 1 per word-quiz word.</p>
-        {% if goals %}
-        <ul class="goal-rows">
-          {% for g in goals %}
-          <li><b>{{ g.name }}</b>: {{ g.cost }} stars{% if g.again %} <small>(can be earned again)</small>{% endif %}{% if goal and goal.id == g.id %} <span class="badge">his goal: {{ goal.have }} of {{ g.cost }}</span>{% endif %}{% if g.status == 'asked' %} <span class="badge ok">waiting for you</span>{% endif %}
-            <form action="/parent/goals/{{ g.id }}/delete" method="post" style="display:inline"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger small">Remove</button></form></li>
-          {% endfor %}
+      </div>
+      <button type="button" class="dock-btn" id="open-dock" aria-controls="claude-dock" aria-expanded="false" title="Ask Claude (Ctrl J)"><svg class="icon"><use href="#i-claude"/></svg><span class="dock-label">Ask Claude</span></button>
+      <button type="button" class="search-btn" id="open-search" aria-haspopup="dialog"><svg class="icon"><use href="#i-search"/></svg><span class="search-label">Search or jump to…</span><kbd>Ctrl K</kbd></button>
+    </header>
+    {% if default_credentials %}
+      <p class="notice banner" role="alert"><svg class="icon"><use href="#i-alert"/></svg><span>The default parent password or PIN is still in use. Change PARENT_PASSWORD and PARENT_PIN in .env and restart the service.</span></p>
+    {% endif %}
+    <div class="toasts">
+      {% if flash %}<p class="notice flash" role="status"><span>{{ flash }}</span><button type="button" class="toast-close" aria-label="Close"><svg class="icon"><use href="#i-close"/></svg></button></p>{% endif %}
+      {% if flash_error %}<p class="notice flash-error" role="alert"><span>{{ flash_error }}</span><button type="button" class="toast-close" aria-label="Close"><svg class="icon"><use href="#i-close"/></svg></button></p>{% endif %}
+    </div>
+
+    {% if show_moved %}
+    {# Once, for the new layout: where the old pages went. Closing it sets the lg_moved cookie (parent.js). #}
+    <aside class="moved" id="things-moved" aria-labelledby="moved-title">
+      <svg class="icon moved-ic" aria-hidden="true"><use href="#i-compass"/></svg>
+      <div class="moved-text">
+        <p class="moved-title" id="moved-title">Things moved</p>
+        <ul>
+          <li><b>Settings</b> is split up: each card is now on the page it controls, under Setup and System in the menu (like <a href="#rewards" data-tab="rewards">Rewards &amp; time</a> or <a href="#kiosk" data-tab="kiosk">Kiosk &amp; Pi</a>). <b>Services</b> is now <a href="#websites" data-tab="websites">Websites &amp; YouTube</a>.</li>
+          <li><a href="#questions" data-tab="questions">Questions</a> has its own place in the menu, and everything Claude writes waits in <a href="#review" data-tab="review">Review</a>.</li>
+          <li><b>Skills</b> and the <b>Weekly report</b> are now <a href="#progress" data-tab="progress">Progress</a>; <b>History</b> is <a href="#activity" data-tab="activity">Activity</a>.</li>
         </ul>
-        {% else %}<p><small>No goals yet. Add one below, like "Pizza night" for 150 stars.</small></p>{% endif %}
-        <form action="/parent/goals" method="post" class="row">
-          <input type="hidden" name="csrf_token" value="{{ csrf }}">
-          <input name="name" maxlength="60" required placeholder="Pizza night">
-          <label><input type="number" name="cost" min="1" max="100000" required value="150" style="width:100px"> stars</label>
-          <label><input type="checkbox" name="again" value="1" checked> Can be earned again</label>
-          <button class="secondary">Add goal</button>
-        </form>
-      </article>
-      {% for r in routines if r.enabled %}
-      <article class="card">
-        <p><b>{{ r.title }}</b> ({{ r.start }} to {{ r.end }}):
-          {% if r.complete %}<span class="badge ok">all done{% if r.finished_at %} at {{ r.finished_at }}{% endif %}</span>
-          {% else %}{{ r.done|length }} of {{ r["items"]|length }} done{% if r.open %} <span class="badge">on his screen now</span>{% endif %}{% endif %}
-          {% if r.done and not r.complete %}<br><small>Done: {{ r.done|join(', ') }}</small>{% endif %}</p>
-      </article>
-      {% endfor %}
-      {% if night.on or night.enabled %}
-      <article class="card">
-        <p>{% if night.on %}<span class="badge">Night mode is on</span> until {{ night.end }}{% if not night.playable %} (no playlist set: a calm "Good night" screen){% endif %}.
-           {% else %}Night mode starts at {{ night.start }} and ends at {{ night.end }}.{% endif %}</p>
-        <div class="row">
-          {% if night.on %}
-            <form action="/parent/night/now" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="action" value="skip"><button class="secondary">Turn off until the morning</button></form>
-          {% else %}
-            <form action="/parent/night/now" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="action" value="start"><button class="secondary">Start night mode now</button></form>
-          {% endif %}
-          <form action="/parent/night/now" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="action" value="schedule"><button class="secondary">Follow the schedule</button></form>
-        </div>
-      </article>
-      {% endif %}
-      <div class="grid">
-        {% for c in configs if c.active %}
-          {% set m = status.get(c.kind) %}
-          <article class="card">
-            <small>{{ c.kind }}{% if not c.required %} (optional){% endif %}</small>
-            <h3>{{ m.status if m else 'pending' }}</h3>
-            <p>{{ '%.0f'|format(m.score if m else 0) }}%</p>
-            {% if todays_passages.get(c.kind) %}<p><small>Today's {{ 'story' if c.kind == 'reading' else 'Learn card' }}: <b>{{ todays_passages[c.kind] }}</b></small></p>{% endif %}
-            <form action="/parent/mission/{{ c.kind }}/reset" method="post">
-              <input type="hidden" name="csrf_token" value="{{ csrf }}">
-              <button class="secondary">Reopen</button>
-            </form>
-          </article>
-        {% endfor %}
+        <p class="moved-tip">Can't find something? Use <b>Search</b> at the top<span class="moved-key"> (<kbd>Ctrl K</kbd>)</span> and type its old name.</p>
       </div>
-      <article class="card">
-        <div class="switch-row">
-          <h2>Maintenance mode</h2>
-          {% if maintenance.active %}<span class="badge warn">On until {{ maintenance.until }} ({{ maintenance.minutes_left }} min left)</span>{% endif %}
-        </div>
-        {% if maintenance.active %}
-          <p>The kiosk is closed so you can use the Pi's desktop. It returns by itself at {{ maintenance.until }}, or double-click <b>Start Lesson Gate</b> on the Pi's desktop.</p>
-          <form action="/parent/maintenance/end" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button>End maintenance now</button></form>
-        {% else %}
-          <p>Close the kiosk so you can use the Pi's desktop (headphones, settings, updates). It always comes back by itself after the time you choose.</p>
-          <form action="/parent/maintenance" method="post" class="row">
-            <input type="hidden" name="csrf_token" value="{{ csrf }}">
-            <label>For <select name="minutes" style="width:auto">
-              {% for m in [15, 30, 60, 120, 240] %}<option value="{{ m }}" {{ 'selected' if m == 60 }}>{{ m }} minutes</option>{% endfor %}
-            </select></label>
-            <button class="danger">Start maintenance mode</button>
-          </form>
-        {% endif %}
-      </article>
-      <article class="card" id="screen-card">
-        <div class="switch-row">
-          <h2>Screen</h2>
-          <button type="button" id="take-screenshot">Take screenshot</button>
-        </div>
-        <p class="hintline" id="screen-status">See what is on his monitor right now. Screenshots are not saved on the Pi.</p>
-        <img id="screen-image" alt="Screenshot of the Lesson Gate monitor" hidden>
-        <a id="screen-save" class="button secondary" download hidden>Save image</a>
-      </article>
-      <article class="card">
-        <h2>Screen time</h2>
-        <p>Used today: <b>{{ screen.used }} min</b>.
-          {% if screen.remaining is none %}No daily limit is set.{% else %}Left today: <b>{{ screen.remaining }} min</b>.{% endif %}
-          {% if screen.session %}Now: <span class="badge ok">{{ screen.session.label }}</span>{% endif %}</p>
-        {% if not screen.guard_ok %}
-          <p class="error">The screen-time guard on the Pi has not checked in recently (last: {{ screen.guard_seen }}). Reward time is not being counted. Reboot the Pi or check scripts/kiosk.sh.</p>
-        {% elif screen.guard_old %}
-          <p class="error">The Pi is still running the screen-time guard from before the last update, so games don't return to Lesson Gate yet. Restart the Pi (sudo reboot) to finish the update.</p>
-        {% endif %}
-        <form action="/parent/time/add" method="post" class="row">
-          <input type="hidden" name="csrf_token" value="{{ csrf }}">
-          <button name="minutes" value="15">Add 15 minutes today</button>
-          <button name="minutes" value="30" class="secondary">Add 30 minutes</button>
-        </form>
-      </article>
-      <article class="card">
-        <h2>Rewards</h2>
-        <p>
-          Missions complete: <span class="badge {{ 'ok' if state.complete }}">{{ 'yes' if state.complete else 'no' }}</span>
-          Grounded Mode: <span class="badge {{ 'warn' if state.locked }}">{% if state.locked %}on{% if state.grounded_until %}, rewards back {{ state.rewards_back }}{% endif %}{% else %}off{% endif %}</span>
-          Unlock for today: <span class="badge">{{ 'on' if state.override else 'off' }}</span>
-          Child sees rewards: <span class="badge {{ 'ok' if state.unlocked }}">{{ 'yes' if state.unlocked else 'no' }}</span>
-        </p>
-        <p class="hintline">Grounded Mode: he can still do his missions and practice, but rewards stay closed, even if you unlock for today. His screen shows a small "Grounded" note so he knows why.</p>
-        {% if state.locked %}
-        <form action="/parent/rewards" method="post" class="row">
-          <input type="hidden" name="csrf_token" value="{{ csrf }}">
-          <button name="action" value="unground">End Grounded Mode</button>
-        </form>
-        {% else %}
-        <form action="/parent/rewards" method="post" class="row">
-          <input type="hidden" name="csrf_token" value="{{ csrf }}">
-          <label>How long <select name="days" style="width:auto">{% for k, label in grounded_days.items() %}<option value="{{ k }}">{{ label }}</option>{% endfor %}</select></label>
-          <button name="action" value="ground" class="danger">Start Grounded Mode</button>
-        </form>
-        {% endif %}
-        <form action="/parent/rewards" method="post" class="row">
-          <input type="hidden" name="csrf_token" value="{{ csrf }}">
-          {% if state.override %}<button name="action" value="clear_override" class="secondary">Cancel today's unlock</button>
-          {% else %}<button name="action" value="override" class="secondary">Unlock for today</button>{% endif %}
-        </form>
-      </article>
-    </section>
+      <button type="button" class="small" id="moved-ok">Got it</button>
+    </aside>
+    {% endif %}
+    <main class="parent-main">
+{% include "parent/_today.html" %}
 
-    <section class="tab stack" id="missions" hidden>
-      <p>Turn missions on or off, choose their days, and open each subject's questions.</p>
-      {% for c in configs %}
-        {% set days = c.days or '0123456' %}
-        <article class="card mission-row">
-          <div class="mission-main">
-            <h3>{{ c.title }}{% if c.title|lower != c.kind %} <small>({{ c.kind }})</small>{% endif %}</h3>
-            <p class="meta">
-              <span class="badge">{% if days == '0123456' %}Every day{% elif days == '01234' %}Weekdays{% else %}{% for d, n in day_names if d in days %}{{ n }}{{ ', ' if not loop.last }}{% endfor %}{% endif %}</span>
-              <span class="badge">{{ 'Required' if c.required else 'Optional' }}</span>
-              <span class="badge">{% if c.round_size and c.round_pass %}{{ c.round_size }} questions, {{ c.round_pass }} right to pass{% else %}{{ s.round_size }} questions, {{ s.round_pass }} right to pass (general){% endif %}</span>
-              <span class="badge {{ 'ok' if counts[c.kind] }}">{{ counts[c.kind] }} question{{ '' if counts[c.kind] == 1 else 's' }}</span>
-              {% if draft_counts.get(c.kind) %}<span class="badge warn">{{ draft_counts[c.kind] }} waiting for review</span>{% endif %}
-            </p>
-          </div>
-          <div class="mission-actions">
-            {{ switch('/parent/mission/%s/toggle' % c.kind, c.active, 'On' if c.active else 'Off', csrf) }}
-            <button type="button" data-open-questions="{{ c.kind }}">Questions</button>
-          </div>
-          <details class="mission-edit">
-            <summary>Edit</summary>
-            <form action="/parent/mission/{{ c.kind }}" method="post">
-              <input type="hidden" name="csrf_token" value="{{ csrf }}">
-              {% if c.active %}<input type="hidden" name="active" value="1">{% endif %}
-              <label>Title <input name="title" value="{{ c.title }}" maxlength="40" required></label>
-              <label><input type="checkbox" name="required" value="1" {{ 'checked' if c.required }}> Required for rewards</label>
-              <input type="hidden" name="rules_present" value="1">
-              <div class="row">
-                <label>Questions per round <input type="number" name="round_size" min="1" max="20" value="{{ c.round_size or '' }}" placeholder="{{ s.round_size }}" style="width:90px"></label>
-                <label>Right answers needed <input type="number" name="round_pass" min="1" max="20" value="{{ c.round_pass or '' }}" placeholder="{{ s.round_pass }}" style="width:90px"></label>
-              </div>
-              <p class="hintline">For example 10 questions per round and 8 right answers needed. Leave both empty to use the general setting (Settings tab: {{ s.round_size }} questions, {{ s.round_pass }} right). Leave "right answers needed" empty to keep the same share ({{ s.round_pass }} of {{ s.round_size }}).</p>
-              <input type="hidden" name="days_present" value="1">
-              <div class="day-pills">
-                {% for d, name in day_names %}
-                  <label class="day-pill"><input type="checkbox" name="days" value="{{ d }}" {{ 'checked' if d in days }}><span>{{ name }}</span></label>
-                {% endfor %}
-              </div>
-              <button>Save</button>
-            </form>
-          </details>
-        </article>
-      {% endfor %}
-    </section>
+{% include "parent/_school.html" %}
 
-    <section class="tab stack" id="skills" hidden>
-      <article class="card">
-        <h2>Skills</h2>
-        <p>His questions grouped by Common Core standard (or by subject), with how he does on them. "First try" is how often he gets them right the first time; "mastered" means he has got them right the first time on several days in a row.</p>
-        {% if skills %}
-        <div class="table-wrap"><table class="skills">
-          <thead><tr><th>Status</th><th>Skill</th><th>Questions</th><th>First try</th><th>Mastered</th></tr></thead>
-          <tbody>
-          {% for s in skills %}
-            <tr>
-              <td><span class="badge {{ {'Mastered': 'ok', 'Needs practice': 'warn'}.get(s.status, '') }}">{{ s.status }}</span></td>
-              <td><b>{{ s.code }}</b>{% if s.about %}<br><small>{{ s.about }}</small>{% endif %}</td>
-              <td>{{ s.seen }} of {{ s.questions }} seen</td>
-              <td>{{ s.rate ~ '%' if s.rate is not none else '-' }}</td>
-              <td>{{ s.mastered }} of {{ s.questions }}</td>
-            </tr>
-          {% endfor %}
-          </tbody>
-        </table></div>
-        {% else %}<p>No approved questions yet.</p>{% endif %}
-      </article>
-      <article class="card">
-        <h2>Times tables</h2>
-        <p>All 100 facts from 1 × 1 to 10 × 10 (the Times Tables mission, Common Core 3.OA.C.7). A fact turns green once he has got it right the first time on two different days in a row; a missed one comes back the next day. Hover a square to see which fact it is.</p>
-        {% include "_facts_grid.html" %}
-      </article>
-    </section>
+{% include "parent/_questions.html" %}
 
-    <section class="tab stack" id="services" hidden>
-      <article class="card">
-        <h2>Reward services</h2>
-        <p>Switch each service on or off. Only services that are on appear after the missions are done.</p>
-        <div class="stack">
-          <div class="switch-row"><b>Play Games</b> {{ switch('/parent/services/games/toggle', games_on, 'On' if games_on else 'Off', csrf) }}</div>
-          <div class="switch-row"><b>YouTube Kids</b> {{ switch('/parent/services/youtube/toggle', youtube_on, 'On' if youtube_on else 'Off', csrf) }}</div>
-        </div>
-      </article>
-      <article class="card">
-        <h2>Browser lock</h2>
-        {% if not browser.installed %}
-          <p class="error">Not active: the policy file {{ browser.path }} is missing or not writable. On the Pi run ./scripts/install_kiosk.sh once.</p>
-        {% endif %}
-        <p>Chromium only opens the addresses below. Before missions are done, or once time is up, only Lesson Gate itself is allowed.</p>
-        <form action="/parent/browser-lock" method="post">
-          <input type="hidden" name="csrf_token" value="{{ csrf }}">
-          <label><input type="checkbox" name="enforce" value="1" {{ 'checked' if browser.enforce }}> Block every site that is not allowed</label>
-          <label><input type="checkbox" name="google_signin" value="1" {{ 'checked' if browser.google_signin }}> Allow Google sign-in pages (needed when YouTube asks you to sign in again)</label>
-          <label>Extra allowed addresses (space or one per line; e.g. a login site one of the websites needs)
-            <textarea name="extra_hosts" rows="2">{{ browser.extra_hosts }}</textarea></label>
-          <button>Save browser lock</button>
-        </form>
-        <p><b>Allowed right now:</b> {{ browser.now|join(', ') }}</p>
-        <p><b>Allowed while rewards are open:</b> {{ browser.rewards|join(', ') }}</p>
-      </article>
-      <article class="card">
-        <h2>Allowed websites</h2>
-        <p>Each website you add becomes a tile for your child. The child can browse that site once it opens, so add sites you trust.</p>
-        <form action="/parent/websites" method="post" class="row">
-          <input type="hidden" name="csrf_token" value="{{ csrf }}">
-          <label>Name <input name="name" maxlength="30" required placeholder="Khan Academy Kids"></label>
-          <label>Address <input name="url" maxlength="500" required placeholder="https://www.khanacademy.org/"></label>
-          <label>Allow
-            <select name="scope"><option value="domain">The whole site (all its sub-sites)</option><option value="host">Only this exact address</option></select></label>
-          <button>Add website</button>
-        </form>
-      </article>
-      {% for w in websites %}
-        <article class="card">
-          <div class="switch-row">
-            <div><h3>{{ w.name }}</h3><p>{{ w.url }}</p></div>
-            <div class="row">
-              {{ switch('/parent/websites/%d/toggle' % w.id, w.enabled, 'Allowed', csrf) }}
-              <form action="/parent/websites/{{ w.id }}/delete" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger">Remove</button></form>
-            </div>
-          </div>
-        </article>
-      {% else %}
-        <p>No websites added yet.</p>
-      {% endfor %}
-    </section>
+{% include "parent/_review.html" %}
 
-    <section class="tab stack" id="games" hidden>
-      <article class="card">
-        <div class="switch-row">
-          <h2>Gaming PC</h2>
-          {{ switch('/parent/gaming-pc/toggle', pc.enabled, 'Game launching on' if pc.enabled else 'Game launching off (safe test mode)', csrf) }}
-        </div>
-        <p>The PC that runs Steam. Run <code>scripts/steam_host_helper.py</code> on it with the same token, and keep it on your home network.</p>
-        <p>Status: {% if pc.configured %}<span class="badge ok">address and token saved</span>{% else %}<span class="badge warn">not set up</span>{% endif %}
-          {% if not pc.steamlink_installed %}<span class="badge warn">Steam Link not found on the Pi</span>{% endif %}</p>
-        {% if new_token %}
-          <div class="suggestion">
-            <p><b>New token</b> (shown only once). On the gaming PC, set <code>STEAM_HOST_TOKEN</code> to:</p>
-            <p><code class="token">{{ new_token }}</code></p>
-          </div>
-        {% endif %}
-        <form action="/parent/gaming-pc" method="post">
-          <input type="hidden" name="csrf_token" value="{{ csrf }}">
-          <label>PC address <input name="url" value="{{ pc.url }}" maxlength="300" placeholder="http://192.168.1.50:8765"></label>
-          <label>Token {% if pc.has_token %}(saved {{ pc.token_hint }}; leave blank to keep it){% endif %}
-            <input type="password" name="token" autocomplete="off" maxlength="200"></label>
-          <div class="row">
-            <button>Save</button>
-          </div>
-        </form>
-        <div class="row" style="margin-top:10px">
-          <form action="/parent/gaming-pc/test" method="post" class="pc-test-form"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Test connection</button></form>
-          <form action="/parent/gaming-pc/new-token" method="post" onsubmit="return confirm('Make a new token? The PC will need the new one.')"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Generate a new token</button></form>
-        </div>
-        {% if pc_test %}
-          <p class="test-result {{ 'ok' if pc_test.ok else 'bad' }}" role="status" id="pc-test-result">{{ pc_test.message }} <small>({{ pc_test.at }})</small></p>
-        {% endif %}
-        <div class="switch-row" style="margin-top:12px">
-          <b>Back to Lesson Gate when the game closes</b>
-          {{ switch('/parent/gaming-pc/exit-return/toggle', pc.exit_return, 'On' if pc.exit_return else 'Off (he closes Steam Link himself)', csrf) }}
-        </div>
-        <p class="hintline">Closes Steam Link about 15 seconds after the game ends on the PC, so his reward screen comes back. Needs helper version 3 on the PC (Test connection shows the version).</p>
-        <div class="switch-row" style="margin-top:12px">
-          <b>Start streaming automatically</b>
-          {{ switch('/parent/gaming-pc/autostart/toggle', pc.autostart, 'On' if pc.autostart else 'Off (he presses Start Playing)', csrf) }}
-        </div>
-        <form action="/parent/gaming-pc/autostart" method="post" class="row">
-          <input type="hidden" name="csrf_token" value="{{ csrf }}">
-          <label>Press Start Playing after <input type="number" name="delay" min="3" max="30" value="{{ pc.autostart_delay }}" style="width:90px"> seconds</label>
-          <button class="secondary">Save delay</button>
-        </form>
-        {% if pc.autostart and not pc.keyboard_ok %}<p class="error">To press Start Playing, Lesson Gate needs a one-time setup on the Pi: <code>cd ~/lesson-gate-pi && sudo ./scripts/allow_virtual_keyboard.sh</code></p>{% endif %}
-        <p><small>Steam Link command on the Pi: <code>{{ pc.steamlink_command }}</code> (set in .env for safety).
-          <a href="/parent/steamlink-log" target="_blank" rel="noopener">View Steam Link log</a></small></p>
-      </article>
-      <article class="card">
-        <h2>Allowed games</h2>
-        <p>Only enabled games appear for your child, and only after the missions are done.</p>
-        <form action="/parent/games" method="post" class="row">
-          <input type="hidden" name="csrf_token" value="{{ csrf }}">
-          <label>Game name <input name="name" maxlength="60" required></label>
-          <label>Steam App ID or store link <input name="app_id" maxlength="200" required placeholder="440 or https://store.steampowered.com/app/440/"></label>
-          <label>Pause key when time runs out
-            <select name="pause_key">{% for k, label in pause_keys.items() %}<option value="{{ k }}" {{ 'selected' if k == 'esc' }}>{{ label }}</option>{% endfor %}</select></label>
-          <button>Add game</button>
-        </form>
-      </article>
-      {% for g in games %}
-        <article class="card">
-          <img src="/game-art/{{ g.id }}" alt="" width="184" height="86" style="border-radius:8px;object-fit:cover" onerror="this.remove()">
-          <h3>{{ g.name }} <span class="badge {{ 'ok' if g.enabled }}">{{ 'on' if g.enabled else 'off' }}</span></h3>
-          <p>Steam App ID {{ g.app_id }}</p>
-          <form action="/parent/games/{{ g.id }}/pause-key" method="post" class="row">
-            <input type="hidden" name="csrf_token" value="{{ csrf }}">
-            <label>Pause key when time runs out
-              <select name="pause_key">{% for k, label in pause_keys.items() %}<option value="{{ k }}" {{ 'selected' if k == (g.pause_key or '') }}>{{ label }}</option>{% endfor %}</select></label>
-            <button class="secondary">Save</button>
-          </form>
-          <div class="row">
-            {{ switch('/parent/games/%d/toggle' % g.id, g.enabled, 'Allowed', csrf) }}
-            <form action="/parent/games/{{ g.id }}/delete" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}">
-              <button class="danger">Remove</button></form>
-          </div>
-        </article>
-      {% else %}
-        <p>No games yet.</p>
-      {% endfor %}
-    </section>
+{% include "parent/_missions.html" %}
 
-    <section class="tab stack" id="questions" hidden data-subject-types='{{ subject_types|tojson }}' data-csrf="{{ csrf }}">
-      <div class="questions-bar">
-        <button type="button" class="secondary" data-tab="missions">← Missions</button>
-        <h2 id="questions-title">Questions</h2>
-        <div class="row subject-pills">
-          <button type="button" class="pill" data-subject-filter="all">All</button>
-          {% for k in kinds %}<button type="button" class="pill" data-subject-filter="{{ k }}">{{ k|capitalize }}</button>{% endfor %}
-        </div>
-      </div>
+{% include "parent/_progress.html" %}
 
-      {% for k in kinds %}
-        <article class="card manager" data-subjects="{{ k }}" data-manager="{{ k }}" data-drafts="{{ draft_counts[k] }}" data-suggestions="{{ suggestions[k]|length }}">
-          <div class="manager-head">
-            <h2>Claude manager</h2>
-            <small>Claude spend this month: <b class="spend">${{ '%.2f'|format(claude_spend) }}</b>{% if claude_cap %} of ${{ '%.2f'|format(claude_cap) }}{% endif %}</small>
-          </div>
-          <p class="hintline">Ask about his progress, have it draft new questions, or ask what to retire. Drafts and suggestions always wait for you.</p>
-          {% for sg in suggestions[k] %}
-            <div class="suggestion">
-              <p><b>Suggestion:</b> retire {{ sg.prompts|length }} question{{ '' if sg.prompts|length == 1 else 's' }}. {{ sg.reason }}</p>
-              <ul>{% for pr in sg.prompts %}<li>{{ pr }}</li>{% endfor %}</ul>
-              <div class="row">
-                <form action="/parent/suggestions/{{ sg.id }}/apply" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button>Apply</button></form>
-                <form action="/parent/suggestions/{{ sg.id }}/dismiss" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Dismiss</button></form>
-              </div>
-            </div>
-          {% endfor %}
-          <div class="chat-log">
-            {% for m in manager_chats[k] %}<div class="msg {{ m.role }}">{{ m.display }}</div>{% endfor %}
-          </div>
-          <div class="row quick">
-            <button type="button" class="pill" data-ask="How is he doing in {{ k }}? What does he find hardest?">How is he doing?</button>
-            <button type="button" class="pill" data-ask="Make 6 new questions that practice what he finds hardest.">New questions on weak spots</button>
-            <button type="button" class="pill" data-ask="Which questions should I retire? Suggest them.">What should I retire?</button>
-            <button type="button" class="pill" data-ask="Plan next week's {{ k }} practice for him.">Plan next week</button>
-            {% if k == 'spelling' %}<button type="button" class="pill" data-fill="Here is this week's spelling list. Make build-the-word questions with clues: ">This week's list…</button>{% endif %}
-            {% if k in passage_kinds %}<button type="button" class="pill" data-fill="Find a passage about ">Find a passage about…</button>{% endif %}
-          </div>
-          <form class="chat-form">
-            <textarea rows="3" maxlength="20000" data-grow placeholder="Ask the {{ k }} manager…"></textarea>
-            <div class="row">
-              <button type="submit">Send</button>
-            </div>
-          </form>
-          <form action="/parent/manager/{{ k }}/new" method="post" class="inline new-chat">
-            <input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="pill">New conversation</button>
-          </form>
-        </article>
-      {% endfor %}
+{% include "parent/_rewards.html" %}
 
-      {% for batch_id, items in batches.items() %}
-        <article class="card review-card" data-subjects="{{ items|map(attribute='subject')|unique|join(' ') }}">
-          <h3>Draft set to review <span class="badge">{{ items|length }} questions</span></h3>
-          <p>Publishing reopens today's mission for {{ items|map(attribute='subject')|unique|join(' and ') }} so your child gets the new questions.</p>
-          <div class="row">
-            <form action="/parent/batches/{{ batch_id }}/approve" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button>Approve all and publish</button></form>
-            <form action="/parent/batches/{{ batch_id }}/discard" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Discard set</button></form>
-          </div>
-          {% set bp = batch_passages.get(batch_id) %}
-          {% if bp %}
-            <details open>
-              <summary><b>{{ bp.title }}</b> <span class="badge">{{ bp.kind|replace('_', ' ') }}</span>
-                {% if bp.source_url %}<a href="{{ bp.source_url }}" target="_blank" rel="noopener">{{ bp.source_title or bp.source_url }}</a>{% endif %}</summary>
-              <div class="passage-preview">{{ bp.body }}</div>
-              {{ story_picture_tools(bp, csrf) }}
-            </details>
-          {% endif %}
-          {% for d in items %}
-            <hr>
-            {% if d.has_visual %}<img class="q-thumb" src="/parent/questions/{{ d.id }}/visual.svg?v={{ v }}" alt="Question picture">{% endif %}
-            {% if d.image %}<img class="q-thumb" src="/parent/questions/{{ d.id }}/image?f={{ d.image }}" alt="Question picture">{% endif %}
-            <p><span class="badge">{{ d.type_label }}</span>{% if d.standard %} <span class="badge std">{{ d.standard.split(' ')[0] }}</span>{% endif %} {{ d.prompt }}<br>
-              <b>Answer:</b> {{ d.answer_text }}{% if d.wrong_text %}<br><b>Wrong choices:</b> {{ d.wrong_text }}{% endif %}
-              {% if d.hint %}<br><b>Hint:</b> {{ d.hint }}{% endif %}{% if d.explanation %}<br><b>Explanation:</b> {{ d.explanation }}{% endif %}
-              {% if d.flag %}<br><span class="error">{{ d.flag }}</span>{% endif %}
-              {% if d.evidence %}<br><b>Backed by:</b> <q>{{ d.evidence }}</q>{% endif %}
-              {% if d.source_url %}<br><b>Source:</b> <a href="{{ d.source_url }}" target="_blank" rel="noopener">{{ d.source_url }}</a>{% endif %}</p>
-            <div class="row">
-              <form action="/parent/questions/{{ d.id }}/approve" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Approve this one</button></form>
-              <form action="/parent/questions/{{ d.id }}/delete" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger">Discard</button></form>
-            </div>
-            {{ picture_tools(d, csrf) }}
-          {% endfor %}
-        </article>
-      {% endfor %}
+{% include "parent/_games.html" %}
 
-      <article class="card" data-subjects="{{ kinds|join(' ') }}">
-        <h2>Add questions</h2>
-        <details class="add-method" data-subjects="spelling" data-open-for="spelling">
-          <summary>This week's spelling words</summary>
-        <p>Paste the list from school, one word per line (or separated by commas). You can add your own clue as <code>word: clue</code>.</p>
-        {% if not speech_available %}<p class="error">"Hear the word" needs espeak-ng on the Pi (sudo apt install espeak-ng). Without it, words with no clue can't be heard.</p>{% endif %}
-        <form class="claude-form" data-claude-if="use_claude" action="/parent/spelling-list" method="post">
-          <input type="hidden" name="csrf_token" value="{{ csrf }}">
-          <label>Words <textarea name="words" rows="6" required placeholder="because&#10;friend&#10;school"></textarea></label>
-          <label><input type="checkbox" name="use_claude" value="1" {{ 'checked' if ai_enabled }}> Use Claude to write a clue sentence for each word and some typing practice (you review it first)</label>
-          <label><input type="checkbox" name="retire_old" value="1" checked> Retire previous spelling lists</label>
-          <button>Add spelling list</button>
-        </form>
-        </details>
-        <details class="add-method" data-subjects="reading" data-open-for="reading">
-          <summary>Short story with questions (like his class worksheets)</summary>
-        <p>Claude writes a new short story for a 3rd grader (150 to 280 words) and questions about it: the main idea, characters, details, a word's meaning, and the order of events. Every answer must be backed by a quote from the story. You review it before he sees it; in his round the story stays on screen above every question.</p>
-        <form class="claude-form" action="/parent/passages/story" method="post">
-          <input type="hidden" name="csrf_token" value="{{ csrf }}">
-          <label>What it's about (optional) <input name="topic" maxlength="200" placeholder="a boy who loses his library book / a class garden"></label>
-          <label>How many questions <input type="number" name="count" min="3" max="8" value="5"></label>
-          <button>Write a story</button>
-        </form>
-        </details>
-        <details class="add-method" data-subjects="reading science" data-open-for="science">
-          <summary>Passage from approved sites</summary>
-        <p>Claude searches only the sites listed below, reads the pages, and drafts a passage with questions. Lesson Gate checks every answer against the passage and every fact against the page it came from. You review it before he sees it.</p>
-        <form class="claude-form" action="/parent/passages/sourced" method="post">
-          <input type="hidden" name="csrf_token" value="{{ csrf }}">
-          <label class="subject-field">Subject <select name="subject"><option value="reading">Reading</option><option value="science">Science</option></select></label>
-          <label>Type of passage (reading only; science always uses facts in Claude's words)
-            <select name="mode">
-              <option value="public_domain">A real story, fable or poem (public domain, word for word)</option>
-              <option value="in_my_words">True nonfiction, in Claude's words from the science sites</option>
-            </select></label>
-          <label>Topic <input name="topic" maxlength="200" placeholder="How volcanoes erupt / a fable about kindness"></label>
-          <label>How many questions <input type="number" name="count" min="3" max="8" value="4"></label>
-          <button>Find and draft</button>
-        </form>
-        <details>
-          <summary>Approved sites</summary>
-          <form action="/parent/passages/domains" method="post">
-            <input type="hidden" name="csrf_token" value="{{ csrf }}">
-            <label>Science and nonfiction sites <textarea name="science_domains" rows="2">{{ science_domains }}</textarea></label>
-            <label>Public-domain reading sites (passages are copied word for word only from these)
-              <textarea name="public_domain_domains" rows="2">{{ public_domain_domains }}</textarea></label>
-            <button>Save sites</button>
-          </form>
-        </details>
-        </details>
-        <details class="add-method" data-subjects="reading science">
-          <summary>Passage from your own text</summary>
-        <p>Paste a passage from one of his books. Claude writes questions only, and every answer must be backed by a quote from your text.</p>
-        <form class="claude-form" action="/parent/passages/own-text" method="post">
-          <input type="hidden" name="csrf_token" value="{{ csrf }}">
-          <label class="subject-field">Subject <select name="subject"><option value="reading">Reading</option><option value="science">Science</option></select></label>
-          <label>Title <input name="title" maxlength="120"></label>
-          <label>Passage <textarea name="text" rows="6" required></textarea></label>
-          <label>How many questions <input type="number" name="count" min="3" max="8" value="4"></label>
-          <button>Create questions</button>
-        </form>
-        </details>
-        <details class="add-method" data-subjects="{{ kinds|join(' ') }}" data-open-for="math typing">
-          <summary>From homework photos, with Claude</summary>
-          <p>Upload up to 5 photos or screenshots of homework (JPG or PNG). Claude writes <b>new</b> 3rd-grade questions on the same skills as a draft set for you to review. The photos are sent to Anthropic for this request and are not saved on the Pi.</p>
-          {% if not ai_enabled %}<p class="error">No Claude API key yet: add one in Settings > Claude.</p>{% endif %}
-        <form class="claude-form" action="/ai/homework" method="post" enctype="multipart/form-data">
-          <input type="hidden" name="csrf_token" value="{{ csrf }}">
-          <label class="subject-field">Subject
-            <select name="subject">{% for k in kinds %}<option value="{{ k }}">{{ k|capitalize }}</option>{% endfor %}</select></label>
-          <label>Homework photos (optional if you add a note)
-            <input type="file" name="files" accept="image/jpeg,image/png" multiple></label>
-          <label>Note (what is he learning?)
-            <textarea name="notes" maxlength="500" placeholder="Two-digit addition with regrouping"></textarea></label>
-          <label>How many questions <input type="number" name="count" min="3" max="12" value="8"></label>
-          <button>Create draft set</button>
-        </form>
-        </details>
-        <details class="add-method" data-subjects="{{ kinds|join(' ') }}">
-          <summary>This week at school (paste the class newsletter)</summary>
-        <p>Paste the teacher's newsletter or a few lines about what the class is doing this week. Claude picks out each of his subjects' topics and drafts practice questions on exactly those, for you to review. Names and personal details are left out.</p>
-        <form class="claude-form" action="/parent/school-week" method="post">
-          <input type="hidden" name="csrf_token" value="{{ csrf }}">
-          <label>This week at school <textarea name="text" rows="8" maxlength="20000" data-grow required placeholder="This week in math we are learning to tell time to the minute. Spelling words: ..."></textarea></label>
-          <label>Questions per subject <input type="number" name="count" min="3" max="8" value="5" style="width:90px"></label>
-          <button>Draft this week's questions</button>
-        </form>
-        </details>
-        <details class="add-method" data-subjects="{{ kinds|join(' ') }}">
-          <summary>Write one yourself</summary>
-        <form action="/parent/questions" method="post" enctype="multipart/form-data">
-          <input type="hidden" name="csrf_token" value="{{ csrf }}">
-          <label class="subject-field">Subject
-            <select name="subject">{% for k in kinds %}<option value="{{ k }}">{{ k|capitalize }}</option>{% endfor %}</select></label>
-          <label>Type
-            <select name="qtype">{% for t, label in type_labels.items() %}<option value="{{ t }}">{{ label }}</option>{% endfor %}</select></label>
-          <p><small>Allowed: Math (type, choice, order, sort, set the clock, shade the fraction), Spelling (build the word, type, choice), Typing (type), Reading (choice, type, order), Science (choice, type, order, sort).</small></p>
-          <label>Question (for Build the word, a clue like "A place where you learn"; for Typing, the sentence)
-            <input name="prompt" maxlength="300" required></label>
-          <label>Correct answer (not used for Put in order)
-            <input name="answer" maxlength="200"></label>
-          <label>Wrong choices, one per line (Multiple choice, at least 2)
-            <textarea name="wrong_choices" rows="3"></textarea></label>
-          <label>Items in the correct order, one per line (Put in order, 3 to 6)
-            <textarea name="items" rows="3"></textarea></label>
-          <label>Sort into two groups: first group name <input name="group_a" maxlength="40" placeholder="Living"></label>
-          <label>Items in the first group, one per line <textarea name="items_a" rows="2"></textarea></label>
-          <label>Second group name <input name="group_b" maxlength="40" placeholder="Not living"></label>
-          <label>Items in the second group, one per line <textarea name="items_b" rows="2"></textarea></label>
-          <label>Your own picture (optional, any subject): a diagram, map or photo, shown above the question.
-            PNG, JPEG, GIF or WebP, up to 5 MB. It stays on the Pi.
-            <input type="file" name="image" accept="image/png,image/jpeg,image/gif,image/webp"></label>
-          <fieldset class="picture-fields">
-            <legend>Drawn picture (math, measurement and science, optional)</legend>
-            <label>Picture <select name="picture_type" style="width:auto">
-              <option value="">No picture</option>
-              {% for t, label in picture_labels.items() %}<option value="{{ t }}">{{ label }}</option>{% endfor %}
-            </select></label>
-            <label>Picture details <input name="picture_text" maxlength="200" data-examples='{{ picture_examples|tojson }}'></label>
-            <p class="hintline picture-example"></p>
-            <p class="hintline">For <b>Set the clock</b>, put the time in Correct answer (like 4:30). For <b>Shade the fraction</b>, put the fraction in Correct answer (like 3/4) and optionally the number of parts and the shape here:
-              <input name="parts" maxlength="2" placeholder="parts, e.g. 8" style="width:140px;display:inline-block">
-              <select name="shape" style="width:auto;display:inline-block"><option value="bar">bar</option><option value="circle">circle</option></select></p>
-          </fieldset>
-          <label>Hint <input name="hint" maxlength="300"></label>
-          <label>Explanation <input name="explanation" maxlength="600"></label>
-          <button>Add question</button>
-        </form>
-        </details>
-      </article>
+{% include "parent/_websites.html" %}
 
-      {% if needs_practice %}
-      <article class="card" data-subjects="{{ needs_practice|map(attribute='subject')|unique|join(' ') }}">
-        <h2>Needs practice</h2>
-        <p>Questions he missed recently. They come back in his rounds until he gets them right.</p>
-        {% for n in needs_practice %}
-          <p data-subjects="{{ n.subject }}"><span class="badge">{{ n.subject }}</span> {{ n.prompt }} <b>→</b> {{ n.answer_text }}
-             <small>(missed {{ n.misses }}×, right first time {{ n.right_first }}×)</small></p>
-        {% endfor %}
-      </article>
-      {% endif %}
+{% include "parent/_bedtime.html" %}
 
-      {% if passages %}
-      <article class="card" data-subjects="{{ passages|map(attribute='subject')|unique|join(' ') }}">
-        <h2>Passages</h2>
-        {% for ps in passages %}
-          <div data-subjects="{{ ps.subject }}">
-          <p><span class="badge {{ 'ok' if ps.status == 'approved' }}">{{ ps.status }}</span> <span class="badge">{{ ps.subject }}</span>
-            <b>{{ ps.title }}</b> {% if ps.source_url %}<a href="{{ ps.source_url }}" target="_blank" rel="noopener">{{ ps.source_title or 'source' }}</a>{% endif %}</p>
-          {{ story_picture_tools(ps, csrf) }}
-          <div class="row">
-            {% if ps.status == 'approved' %}
-              <form action="/parent/passages/{{ ps.id }}/retire" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Retire</button></form>
-            {% else %}
-              <form action="/parent/passages/{{ ps.id }}/restore" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Bring back</button></form>
-            {% endif %}
-            <form action="/parent/passages/{{ ps.id }}/delete" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger">Delete</button></form>
-          </div>
-          </div>
-        {% endfor %}
-      </article>
-      {% endif %}
+{% include "parent/_claude.html" %}
 
-      <article class="card" data-subjects="{{ kinds|join(' ') }}">
-        <h2>Question bank</h2>
-        {% for k in kinds %}
-          <details class="bank-group" data-subjects="{{ k }}" data-open-for="{{ k }}">
-            <summary>{{ k|capitalize }} ({{ counts[k] }} approved)</summary>
-            {% for d in bank if d.subject == k %}
-              <div class="bank-item" data-anchor="q{{ d.id }}">
-                {% if d.has_visual %}<img class="q-thumb" src="/parent/questions/{{ d.id }}/visual.svg?v={{ v }}" alt="Question picture">{% endif %}
-                {% if d.image %}<img class="q-thumb" src="/parent/questions/{{ d.id }}/image?f={{ d.image }}" alt="Question picture" loading="lazy">{% endif %}
-                <p><span class="badge {{ 'ok' if d.status == 'approved' }}">{{ d.status }}</span> <span class="badge">{{ d.type_label }}</span>{% if d.standard %} <span class="badge std" title="{{ d.standard }}">{{ d.standard.split(' ')[0] }}</span>{% endif %}
-                  {{ d.prompt }} <b>→</b> {{ d.answer_text }}{% if d.flag %} <span class="error">{{ d.flag }}</span>{% endif %}</p>
-                <div class="row">
-                  {% if d.status == 'approved' %}
-                    <form action="/parent/questions/{{ d.id }}/retire" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Retire</button></form>
-                  {% else %}
-                    <form action="/parent/questions/{{ d.id }}/approve" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Bring back</button></form>
-                  {% endif %}
-                  <form action="/parent/questions/{{ d.id }}/delete" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger">Delete</button></form>
-                </div>
-                {{ picture_tools(d, csrf) }}
-              </div>
-            {% else %}
-              <p>No questions yet.</p>
-            {% endfor %}
-          </details>
-        {% endfor %}
-      </article>
-    </section>
+{% include "parent/_alerts.html" %}
 
-    <section class="tab stack" id="settings" hidden>
-      <article class="card">
-        <h2>Night time</h2>
-        <p>At bedtime Lesson Gate closes rewards (a game is paused and Steam Link closes, with "It's bedtime"), and his screen plays the playlist below full screen until the morning. The browser can then open only the video player, not the rest of YouTube.</p>
-        <form action="/parent/night" method="post">
-          <input type="hidden" name="csrf_token" value="{{ csrf }}">
-          <label><input type="checkbox" name="enabled" value="1" {{ 'checked' if night.enabled }}> Night mode on a schedule</label>
-          <div class="row">
-            <label>Starts at <input type="time" name="start" value="{{ night.start }}" required style="width:auto"></label>
-            <label>Ends at <input type="time" name="end" value="{{ night.end }}" required style="width:auto"></label>
-          </div>
-          <label>Videos, one YouTube link per line (a playlist link works too)
-            <textarea name="playlist" rows="5" placeholder="https://www.youtube.com/watch?v=...&#10;https://youtu.be/...&#10;https://www.youtube.com/playlist?list=...">{{ night.playlist }}</textarea></label>
-          <p class="hintline">Each night it picks one at random and plays it with sound; when a video ends, another one from your list plays, in a new random order every night, round and round until the morning. If the night picks a playlist line, that playlist plays. Without links, his screen shows a calm "Good night" screen.</p>
-          <button>Save night time</button>
-        </form>
-      </article>
-      <article class="card">
-        <h2>Morning and evening routines</h2>
-        <p>During these times his screen shows a checklist, and he taps each task when it's done. When everything is ticked his usual screen comes back (in the evening, the night screen if it's night time). Ticks reset every day.</p>
-        {% for r in routines %}
-          <form action="/parent/routine/{{ r.name }}" method="post" class="routine-form">
-            <input type="hidden" name="csrf_token" value="{{ csrf }}">
-            <h3>{{ r.title }}</h3>
-            <label><input type="checkbox" name="enabled" value="1" {{ 'checked' if r.enabled }}> On</label>
-            <div class="row">
-              <label>From <input type="time" name="start" value="{{ r.start }}" required style="width:auto"></label>
-              <label>To <input type="time" name="end" value="{{ r.end }}" required style="width:auto"></label>
-            </div>
-            <label>Tasks, one per line (up to 12) <textarea name="items" rows="5">{{ r["items"]|join('\n') }}</textarea></label>
-            <label>Bonus reward minutes for finishing it (0 = none; {{ 'today' if r.name == 'morning' else 'added to tomorrow' }})
-              <input type="number" name="reward" min="0" max="60" value="{{ r.reward }}" style="width:90px"></label>
-            <button class="secondary">Save {{ r.title|lower }}</button>
-          </form>
-        {% endfor %}
-      </article>
-      <article class="card">
-        <h2>Phone alerts</h2>
-        <p>Lesson Gate can tell you when something needs you: by <b>text message</b> from your Bird number, or through the free <b>ntfy</b> app. Alerts never include his name.</p>
-        <form action="/parent/alerts" method="post">
-          <input type="hidden" name="csrf_token" value="{{ csrf }}">
-          <label><input type="checkbox" name="enabled" value="1" {{ 'checked' if alerts.enabled }}> Send phone alerts</label>
-          {% for k, label in alert_kinds.items() %}
-            <label><input type="checkbox" name="kinds" value="{{ k }}" {{ 'checked' if k in alerts.kinds }}> {{ label }}</label>
-          {% endfor %}
-          <fieldset>
-            <legend>How to send them</legend>
-            <label><input type="radio" name="method" value="bird" {{ 'checked' if alerts.method == 'bird' }}> Text messages through Bird (bird.com)</label>
-            <label><input type="radio" name="method" value="ntfy" {{ 'checked' if alerts.method == 'ntfy' }}> The ntfy app</label>
-          </fieldset>
-          <fieldset>
-            <legend>Text messages (Bird)</legend>
-            <p class="hintline">Your Bird <b>API key</b> (it starts with <code>bk_</code>) and <b>your Bird number</b>, the one texts are sent from (like +18885550123). The key stays on the Pi and is sent only to Bird.</p>
-            <label>Bird API key {% if alerts.bird_key_hint %}<small>(saved: {{ alerts.bird_key_hint }}; leave empty to keep it)</small>{% endif %}
-              <input type="password" name="bird_key" maxlength="300" autocomplete="new-password" placeholder="bk_us1_..."></label>
-            <label>Your Bird number (texts come from it) <input name="bird_from" value="{{ alerts.bird_from }}" maxlength="20" placeholder="+18885550123"></label>
-            <label>Phone numbers to text (up to 5, comma-separated) <input name="phones" value="{{ alerts.phones|join(', ') }}" placeholder="+15551234567"></label>
-          </fieldset>
-          <fieldset>
-            <legend>ntfy app</legend>
-            <p class="hintline">Install ntfy (iPhone or Android), tap <b>Subscribe to topic</b> and enter the topic below. Alerts pass through ntfy's servers, and anyone who knows the topic could read them, so keep it private.</p>
-            {% if alerts.topic %}<p>Your topic: <code>{{ alerts.topic }}</code></p>{% endif %}
-            <label>ntfy server <input name="server" value="{{ alerts.server }}" maxlength="200"></label>
-            {% if alerts.topic %}<label><input type="checkbox" name="new_topic" value="1"> Make a new topic (the old one stops working)</label>{% endif %}
-          </fieldset>
-          <p class="hintline">Save this from the phone or computer you'll open the alerts on, so their links open this dashboard at the right address.</p>
-          <button>Save phone alerts</button>
-        </form>
-        <form action="/parent/alerts/test" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Send a test alert</button></form>
-      </article>
-      <article class="card">
-        <h2>Nintendo Switch</h2>
-        <p>His Switch keeps its own daily allotment from Nintendo's app; Lesson Gate never changes it. When his rewards are open, his reward screen gets a <b>Nintendo Switch</b> tile: he picks how much of his reward time to move there (15, 30 or 60 minutes, or all he has left) and Lesson Gate adds it as extra play time on the Switch for today, the same as "extend play time" in Nintendo's app, and takes it out of his reward time. Grounded Mode, night time and time's up just hide the tile. It uses Nintendo Switch Parental Controls (set up in Nintendo's phone app first) through an <b>unofficial</b> connection, the one Home Assistant uses: Nintendo doesn't support it and it can stop working until it's updated. The extra time reaches the Switch when it's online.</p>
-        {% if not nintendo.connected %}
-          <ol>
-            <li><form action="/parent/switch/login/start" method="post" style="display:inline"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Start Nintendo sign-in</button></form></li>
-            {% if nintendo.login_started and nintendo.login_url %}
-            <li>Open <a href="{{ nintendo.login_url }}" target="_blank" rel="noopener noreferrer">this Nintendo sign-in link</a> on a computer, sign in with the account that manages his Switch, then right-click the red <b>Select this person</b> button and copy its link (it starts with <code>npf54789befb391a838://auth</code>).</li>
-            <li><form action="/parent/switch/login/finish" method="post" class="row"><input type="hidden" name="csrf_token" value="{{ csrf }}">
-              <input name="link" required placeholder="npf54789befb391a838://auth#session_state=..." autocomplete="off">
-              <button>Connect</button></form></li>
-            {% endif %}
-          </ol>
-        {% else %}
-          <form action="/parent/switch/settings" method="post">
-            <input type="hidden" name="csrf_token" value="{{ csrf }}">
-            <label><input type="checkbox" name="enabled" value="1" {{ 'checked' if nintendo.enabled }}> Show the Nintendo Switch tile on his reward screen</label>
-            <label>His Switch <select name="device">{% for d in nintendo.devices %}<option value="{{ d.id }}" {{ 'selected' if d.id == nintendo.device }}>{{ d.name }} ({{ d.model }})</option>{% endfor %}</select></label>
-            <label>Time zone <input name="timezone" value="{{ nintendo.timezone }}" maxlength="60" style="width:220px"></label>
-            <button>Save</button>
-          </form>
-          {% if nintendo.status %}<p><small>Last check {{ nintendo.status.when }}: {% if nintendo.status.error %}<span class="error">{{ nintendo.status.error }}</span>{% else %}played today: {{ nintendo.status.played }} min; its own limit: {{ 'none' if nintendo.status.limit is none else nintendo.status.limit ~ ' min' }}; extra time today: {{ nintendo.status.extra or 0 }} min{% endif %}</small></p>{% endif %}
-          <div class="row">
-            <form action="/parent/switch/check" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Check the Switch now</button></form>
-            <form action="/parent/switch/disconnect" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger">Disconnect</button></form>
-          </div>
-        {% endif %}
-      </article>
-      <article class="card" id="updates"{% if updates.busy %} data-update-busy="1"{% endif %}>
-        <h2>Updates</h2>
-        {% set u = updates %}
-        <p>Running: {% if u.version %}<b>{{ u.version.subject }}</b> <small>({{ u.version.sha }}, {{ u.version.date }})</small>{% else %}unknown version{% endif %}</p>
-        {% if u.busy %}
-          <p><span class="badge">{{ 'Starting the update...' if u.waiting else 'Updating now...' }}</span> His screen may blink for a moment. This page refreshes by itself when it's done.</p>
-        {% elif u.last.state == 'done' %}
-          <p><span class="badge ok">Updated {{ u.last.when }}</span>{% if u.last.old != u.last.new %} from {{ u.last.old }} to {{ u.last.new }}{% else %} (it was already up to date){% endif %}.</p>
-          {% if u.last.reboot %}<p class="error">This update changed the kiosk. Restart the Pi to finish (button below).</p>{% endif %}
-          {% if u.last.setup %}<p class="error">This update changed the Pi's setup files. Run <code>./install_pi.sh</code> once over SSH to apply them.</p>{% endif %}
-        {% elif u.last.state == 'failed' %}
-          <p><span class="badge warn">The update on {{ u.last.when }} didn't work</span> {{ u.last.message }}</p>
-        {% elif u.last.state == 'rebooting' %}
-          <p><small>The Pi was restarted {{ u.last.when }}.</small></p>
-        {% endif %}
-        {% if u.check.error %}<p class="error">Couldn't check GitHub{% if u.check.when %} at {{ u.check.when }}{% endif %}: {{ u.check.error }}</p>
-        {% elif u.check.new %}
-          <p><b>{{ u.check.new|length }} new change{{ '' if u.check.new|length == 1 else 's' }} on GitHub</b>{% if u.check.when %} <small>(checked {{ u.check.when }})</small>{% endif %}:</p>
-          <ul>{% for n in u.check.new[:8] %}<li>{{ n.subject }}</li>{% endfor %}{% if u.check.new|length > 8 %}<li>and {{ u.check.new|length - 8 }} more</li>{% endif %}</ul>
-        {% elif u.check.at %}<p><small>Up to date with GitHub ({{ u.branch }}), checked {{ u.check.when }}.</small></p>{% endif %}
-        {% if not u.installed %}
-          <p class="hintline">One-time setup for the Update and Restart buttons. On the Pi, run <code>./update.sh</code> as usual this once, then <code>sudo ./scripts/install_updater.sh</code>. After that, updates happen from here.</p>
-        {% endif %}
-        <div class="row">
-          <form action="/parent/update/check" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Check for updates</button></form>
-          {% if u.installed %}
-          <form action="/parent/update/start" method="post" onsubmit="return confirm('Update Lesson Gate from GitHub now? His screen may blink for a moment.')"><input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="action" value="update"><button {{ 'disabled' if u.busy }}>Update now</button></form>
-          <form action="/parent/update/start" method="post" onsubmit="return confirm('Restart the Pi? It is back in about a minute.')"><input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="action" value="reboot"><button class="secondary" {{ 'disabled' if u.busy }}>Restart the Pi</button></form>
-          {% endif %}
-          {% if u.last.state %}<a class="button secondary" href="/parent/update/log" target="_blank" rel="noopener">View the update log</a>{% endif %}
-        </div>
-        <p class="hintline">Update now does what <code>./update.sh</code> does: backs up the database, takes the latest version from GitHub ({{ u.branch }}), installs what it needs, and restarts Lesson Gate. If the new version doesn't start, it goes back to the one you had.</p>
-      </article>
-      <article class="card">
-        <h2>Weekend time bank</h2>
-        <p>Reward minutes he doesn't use on a school day (Monday to Friday) are saved for the weekend: Saturday gets everything saved that week, and Sunday gets whatever Saturday didn't use. Only days his rewards were open count (not grounded days, or days his missions weren't finished). The bank starts again every Monday. Needs a daily reward limit.</p>
-        <form action="/parent/time-bank" method="post" class="row">
-          <input type="hidden" name="csrf_token" value="{{ csrf }}">
-          <label><input type="checkbox" name="enabled" value="1" {{ 'checked' if time_bank.enabled }}> Save unused school-day minutes for the weekend</label>
-          <label>Save at most <input type="number" name="cap" min="0" max="600" value="{{ time_bank.cap }}" style="width:90px"> minutes</label>
-          <button class="secondary">Save</button>
-        </form>
-        {% if time_bank.enabled %}<p><small>Saved this week so far: {{ time_bank.saved }} minutes{% if time_bank.weekend %}; left to use today: {{ time_bank.left }}{% endif %}.</small></p>{% endif %}
-      </article>
-      <article class="card">
-        <h2>Word of the day</h2>
-        <p>A new vocabulary word on his screen every day (from a built-in list of 50 useful 3rd-grade words), with what it means, an example sentence and a <b>Hear it</b> button. From Friday to Sunday a word quiz asks what that week's Monday-to-Thursday words mean: one star for each right answer. Today's word: <b>{{ word_today.word }}</b> ({{ word_today.meaning }}).</p>
-        <form action="/parent/word-of-day" method="post" class="row">
-          <input type="hidden" name="csrf_token" value="{{ csrf }}">
-          <label><input type="checkbox" name="enabled" value="1" {{ 'checked' if word_of_day }}> Show the word of the day</label>
-          <button class="secondary">Save</button>
-        </form>
-      </article>
-      <article class="card">
-        <h2>Screen sleep</h2>
-        <p>The Pi's screen turns off after this long without the keyboard or mouse, and comes back on with any key or mouse move. Never while a game, YouTube or a website is open, during night time, or in maintenance mode. Needs <code>swayidle</code> and <code>wlopm</code> on the Pi (<code>sudo apt install -y swayidle wlopm</code>).</p>
-        <form action="/parent/screen-sleep" method="post" class="row">
-          <input type="hidden" name="csrf_token" value="{{ csrf }}">
-          <label>Sleep after <input type="number" name="minutes" min="0" max="240" value="{{ screen_sleep }}" style="width:90px"> minutes (0 = never)</label>
-          <button class="secondary">Save</button>
-        </form>
-      </article>
-      <article class="card">
-        <h2>Voice</h2>
-        <p>Status:
-          {% if voice.engine == 'piper' %}<span class="badge ok">natural voice (Piper): {{ voice.voices[voice.using].split(':')[0] }}</span>
-            {% if voice.using != voice.voice %}<span class="badge warn">{{ voice.voices[voice.voice].split(':')[0] }} is not downloaded; using {{ voice.voices[voice.using].split(':')[0] }}</span>{% endif %}
-          {% elif voice.engine == 'espeak' %}<span class="badge warn">robot voice (espeak)</span>
-          {% else %}<span class="badge warn">no voice installed</span>{% endif %}</p>
-        {% if voice.engine == 'piper' and voice.error %}
-          <p class="error">The natural voice failed the last time it was used, so the robot voice played instead.
-            Reason: <code>{{ voice.error }}</code></p>
-        {% endif %}
-        {% if not voice.piper or not voice.installed %}
-          <p class="hintline">Lesson Gate looks for Piper in <code>{{ voice.piper_path }}</code>:
-            program {{ 'found' if voice.piper else 'not found' }}, voices found: {{ voice.installed|join(', ') or 'none' }}.</p>
-          <p class="hintline">To get the natural voice, run this once on the Pi: <code>./scripts/install_piper.sh</code> (downloads about 200 MB). Until then the robot voice is used.</p>
-        {% endif %}
-        <p class="hintline">Used for "Hear the word", "Read to me" and the spoken screen-time warnings. Everything runs on the Pi; nothing is sent anywhere.</p>
-        <form action="/parent/voice" method="post" class="row">
-          <input type="hidden" name="csrf_token" value="{{ csrf }}">
-          <label>Voice <select name="voice" style="width:auto">
-            {% for v, label in voice.voices.items() %}<option value="{{ v }}" {{ 'selected' if v == voice.voice }}>{{ label }}{% if v not in voice.installed %} (not downloaded){% endif %}</option>{% endfor %}
-          </select></label>
-          <label>Speed <select name="speed" style="width:auto">
-            {% for sp, label in voice.speeds.items() %}<option value="{{ sp }}" {{ 'selected' if sp == voice.speed }}>{{ label }}</option>{% endfor %}
-          </select></label>
-          <button>Save</button>
-        </form>
-        <p><button type="button" class="secondary" id="voice-sample">Play a sample here</button>
-          <small>(plays the voice selected above on this device, so you can compare before saving)</small></p>
-      </article>
-      <article class="card">
-        <h2>Claude</h2>
-        <p>Status: {% if claude.source == 'settings' %}<span class="badge ok">API key saved {{ claude.hint }}</span>
-          {% elif claude.source == '.env' %}<span class="badge ok">using the key from .env {{ claude.hint }}</span>
-          {% else %}<span class="badge warn">no API key: Claude features are off</span>{% endif %}
-          · Spend this month: <b>${{ '%.2f'|format(claude_spend) }}</b>{% if claude_cap %} of ${{ '%.2f'|format(claude_cap) }} cap{% endif %}</p>
-        <p class="hintline">Create a key at console.anthropic.com (API Keys). Claude usage is billed to that account's API credit, not to a Claude.ai subscription.</p>
-        <form action="/parent/claude" method="post">
-          <input type="hidden" name="csrf_token" value="{{ csrf }}">
-          <label>API key {% if claude.source %}(leave blank to keep the current one){% endif %}
-            <input type="password" name="api_key" autocomplete="off" maxlength="320" placeholder="sk-ant-…"></label>
-          <label>Model
-            <select name="model">{% for m, label in claude.models.items() %}<option value="{{ m }}" {{ 'selected' if m == claude.model }}>{{ label }}</option>{% endfor %}</select></label>
-          <button>Save</button>
-        </form>
-        <div class="row" style="margin-top:10px">
-          <form action="/parent/claude/test" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Test key</button></form>
-          {% if claude.source == 'settings' %}
-          <form action="/parent/claude/remove-key" method="post" onsubmit="return confirm('Remove the saved API key?')"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger">Remove key</button></form>
-          {% endif %}
-        </div>
-      </article>
+{% include "parent/_hub.html" %}
 
-      <article class="card">
-        <h2>Settings</h2>
-        <form action="/parent/settings" method="post">
-          <input type="hidden" name="csrf_token" value="{{ csrf }}">
-          <label>Child display name <input name="child_name" value="{{ s.child_name }}" maxlength="40" required></label>
-          <label>Typing accuracy to pass (%) <input type="number" min="1" max="100" name="typing_accuracy" value="{{ s.typing_accuracy }}"></label>
-          <label><input type="checkbox" name="typing_strict" value="1" {{ 'checked' if s.typing_strict }}> Typing: he must fix a mistake before he can keep typing</label>
-          <label>Claude monthly cap in dollars (0 = no cap). Spend so far this month: ${{ '%.2f'|format(claude_spend) }} (estimated)
-            <input type="number" min="0" max="1000" step="1" name="claude_monthly_cap" value="{{ s.claude_monthly_cap }}"></label>
-          <label>Reward minutes per day, shared by games, YouTube and websites (0 = no limit)
-            <input type="number" min="0" max="600" name="reward_minutes" value="{{ s.reward_minutes }}"></label>
-          <label>Questions per round (missions without their own number) <input type="number" min="1" max="10" name="round_size" value="{{ s.round_size }}"></label>
-          <label>Correct answers needed to pass (the same) <input type="number" min="1" max="10" name="round_pass" value="{{ s.round_pass }}"></label>
-          <label>YouTube destination (blank uses {{ youtube_effective }})
-            <input name="youtube_url" value="{{ s.youtube_url }}" maxlength="500" placeholder="https://families.youtube.com/"></label>
-          <button>Save</button>
-        </form>
-      </article>
-    </section>
+{% include "parent/_kiosk.html" %}
 
-    <section class="tab stack" id="school" hidden>
-      <article class="card">
-        <h2>Class newsletter</h2>
-        <p>Paste the link to the teacher's Smore newsletter. The Pi reads the page and Claude picks out the dates, the things you need to do, and what the class is learning. You check everything before anything reaches his screen.</p>
-        <form action="/parent/school/newsletter" method="post" class="row claude-form">
-          <input type="hidden" name="csrf_token" value="{{ csrf }}">
-          <input name="url" type="url" required placeholder="https://app.smore.com/n/..." style="flex:1;min-width:260px">
-          <button>Read it</button>
-        </form>
-      </article>
+{% include "parent/_activity.html" %}
+    </main>
+  </div>
+</div>
 
-      {% for nl in school.reviews %}{% set f = nl.found %}
-      <article class="card review-newsletter" data-anchor="newsletter-{{ nl.id }}">
-        <h2>Check: {{ nl.title }}{% if f.week_of %} <small>(week of {{ f.week_of }})</small>{% endif %}</h2>
-        {% if f.summary %}<p>{{ f.summary }}</p>{% endif %}
-        <form action="/parent/school/newsletter/{{ nl.id }}/save" method="post">
-          <input type="hidden" name="csrf_token" value="{{ csrf }}">
-          {% if f.events %}
-          <h3>Dates ({{ f.events|length }})</h3>
-          <div class="table-wrap"><table class="review-table">
-            <thead><tr><th>Date</th><th>What</th><th>Goes on</th><th>What he sees</th><th>Remind me</th></tr></thead>
-            <tbody>{% for e in f.events %}
-              <tr>
-                <td data-label="Date">{{ e.date_label or e.date }}{% if e.time %}<br><small>{{ e.time }}</small>{% endif %}</td>
-                <td data-label="What">{{ e.emoji }} <b>{{ e.title }}</b>{% if e.saved %} <span class="badge">already saved</span>{% endif %}{% if e.details %}<br><small>{{ e.details }}</small>{% endif %}</td>
-                <td data-label="Goes on"><select name="event{{ loop.index0 }}">
-                  <option value="both" {{ 'selected' if e.for_child and not e.saved }}>His calendar and mine</option>
-                  <option value="mine" {{ 'selected' if not e.for_child and not e.saved }}>Only mine</option>
-                  <option value="skip" {{ 'selected' if e.saved }}>Skip</option></select></td>
-                <td data-label="What he sees"><input name="event{{ loop.index0 }}_text" value="{{ e.child_text or e.title }}" maxlength="160"></td>
-                <td data-label="Remind me"><input type="checkbox" name="event{{ loop.index0 }}_remind" value="1" {{ 'checked' if school.reminders_on and (e.for_child or e.kind in ('no_school', 'early_release', 'trip', 'test')) }} aria-label="Remind me the evening before"></td>
-              </tr>{% endfor %}</tbody>
-          </table></div>
-          {% if not school.reminders_on %}<p class="hintline">Phone reminders are off. To get them, tick <b>School reminders</b> in Settings > Phone alerts (reminders you tick here then go out from then on).</p>{% endif %}
-          {% endif %}
-          {% if f.dates_dropped %}<p class="hintline">{{ f.dates_dropped }} date{{ '' if f.dates_dropped == 1 else 's' }} in the newsletter couldn't be placed on a calendar day and {{ 'was' if f.dates_dropped == 1 else 'were' }} left out; add {{ 'it' if f.dates_dropped == 1 else 'them' }} below by hand if needed.</p>{% endif %}
-          {% if f.todos %}
-          <h3>Your to-dos ({{ f.todos|length }})</h3>
-          <ul class="check-list">{% for todo in f.todos %}
-            <li><label><input type="checkbox" name="todo{{ loop.index0 }}" value="1" {{ '' if todo.saved else 'checked' }}> <b>{{ todo.title }}</b>{% if todo.saved %} <span class="badge">already saved</span>{% endif %}{% if todo.due_date %} <span class="badge">due {{ todo.due_date }}</span>{% endif %}{% if todo.details %}<br><small>{{ todo.details }}</small>{% endif %}</label></li>
-          {% endfor %}</ul>
-          {% endif %}
-          {% if f.topics %}
-          <h3>This week in class: practice questions</h3>
-          <ul class="check-list">{% for tp in f.topics %}
-            <li><label><input type="checkbox" name="topic{{ loop.index0 }}" value="1" checked> <b>{{ tp.subject|capitalize }}</b>: {{ tp.about }}</label></li>
-          {% endfor %}</ul>
-          <label>Questions per subject <input type="number" name="count" min="3" max="8" value="5" style="width:80px"></label>
-          <p class="hintline">Claude drafts them after you save; they wait on each subject's Questions page for you to approve.</p>
-          {% endif %}
-          {% if f.spelling_words %}
-          <h3>Spelling words</h3>
-          <p>{{ f.spelling_words|join(', ') }}</p>
-          <label><input type="checkbox" name="spelling" value="1" checked> Add them to his spelling practice ("Hear the word" and spell it; words he already has are skipped)</label>
-          <label><input type="checkbox" name="retire_old" value="1" checked> Retire last week's list</label>
-          {% endif %}
-          {% if f.spelling_skipped %}<p class="hintline">Not added (not single words): {{ f.spelling_skipped|join(', ') }}. Add them by hand under Questions > This week's spelling words if you want them.</p>{% endif %}
-          {% if f.vocabulary %}
-          <h3>Vocabulary</h3>
-          <ul>{% for v in f.vocabulary %}<li><b>{{ v.word }}</b>: {{ v.meaning }} <small>"{{ v.sentence }}"</small></li>{% endfor %}</ul>
-          <label><input type="checkbox" name="vocabulary" value="1" checked> Use these as his Word of the day on the next school days (starting tomorrow)</label>
-          {% endif %}
-          <div class="row" style="margin-top:12px"><button>Save</button></div>
-        </form>
-        <form action="/parent/school/newsletter/{{ nl.id }}/dismiss" method="post" class="inline"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Dismiss this newsletter</button></form>
-      </article>
-      {% endfor %}
+{# Claude on any page: Ctrl/Cmd+J (or Ask Claude) slides Today's chat in here; it goes back when Today opens. #}
+<aside class="dock" id="claude-dock" aria-label="Claude" hidden>
+  <div class="dock-head">
+    <span class="dock-title"><svg class="icon"><use href="#i-claude"/></svg>Ask Claude <kbd>Ctrl J</kbd></span>
+    <button type="button" class="icon-btn" id="close-dock" aria-label="Close Claude"><svg class="icon"><use href="#i-close"/></svg></button>
+  </div>
+  <div class="dock-body"></div>
+</aside>
 
-      <div class="school-grid">
-        <article class="card" data-anchor="school-upcoming">
-          <h2>Coming up</h2>
-          {% if school.upcoming %}
-          <ul class="event-list">{% for e in school.upcoming %}
-            <li>
-              <span class="date">{{ e.date_label }}{% if e.time_text %} · {{ e.time_text }}{% endif %}</span>
-              <span class="what">{{ e.emoji }} {{ e.title }}{% if e.for_child %} <span class="badge ok" title="On his calendar: {{ e.child_text }}">his calendar</span>{% endif %}{% if e.remind and school.reminders_on %} <span class="badge" title="Phone alert the evening before">&#128276;</span>{% endif %}</span>
-              <form action="/parent/school/items/{{ e.id }}/delete" method="post" class="inline"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger small" aria-label="Remove {{ e.title }}">Remove</button></form>
-            </li>{% endfor %}</ul>
-          {% else %}<p class="hintline">No dates yet. Read a newsletter above, or add one below.</p>{% endif %}
-        </article>
-        <article class="card" data-anchor="school-todos">
-          <h2>Your to-dos</h2>
-          {% if school.todos %}
-          <ul class="event-list">{% for td in school.todos %}
-            <li class="{{ 'done' if td.done_at }}">
-              <form action="/parent/school/items/{{ td.id }}/{{ 'undo' if td.done_at else 'done' }}" method="post" class="inline"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="tick" aria-label="{{ 'Not done' if td.done_at else 'Done' }}: {{ td.title }}">{{ '✓' if td.done_at else '' }}</button></form>
-              <span class="what">{{ td.title }}{% if td.day %} <span class="badge {{ 'warn' if td.overdue or (not td.done_at and td.when in ('Today!', 'Tomorrow')) }}">{{ 'overdue, was due' if td.overdue else 'due' }} {{ td.date_label }}</span>{% endif %}</span>
-              <form action="/parent/school/items/{{ td.id }}/delete" method="post" class="inline"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger small" aria-label="Remove {{ td.title }}">Remove</button></form>
-            </li>{% endfor %}</ul>
-          {% else %}<p class="hintline">Nothing to do right now.</p>{% endif %}
-        </article>
-      </div>
+<nav class="bottombar" aria-label="Main pages">
+  <a href="#today" data-tab="today"><svg class="icon"><use href="#i-today"/></svg><span>Today</span>{% if today_count %}<i class="dot danger"></i>{% endif %}</a>
+  <a href="#questions" data-tab="questions"><svg class="icon"><use href="#i-questions"/></svg><span>Questions</span></a>
+  <a href="#review" data-tab="review"><svg class="icon"><use href="#i-review"/></svg><span>Review</span>{% if review_count %}<i class="dot warn"></i>{% endif %}</a>
+  <button type="button" class="more-btn" aria-controls="sidebar"><svg class="icon"><use href="#i-more"/></svg><span>More</span>{% if school_count or kiosk_flag or hub.status == 'error' %}<i class="dot warn"></i>{% endif %}</button>
+</nav>
 
-      {% if school.latest and school.latest.found.topics %}
-      <article class="card">
-        <h2>This week in class</h2>
-        <p class="hintline">From {{ school.latest.title }}{% if school.latest.week_of %} (week of {{ school.latest.week_of }}){% endif %}.</p>
-        <ul>{% for tp in school.latest.found.topics %}<li><b>{{ tp.subject|capitalize }}</b>: {{ tp.about }}</li>{% endfor %}</ul>
-      </article>
-      {% endif %}
+<dialog id="confirm" class="dialog" aria-labelledby="confirm-text">
+  <form method="dialog">
+    <p id="confirm-text"></p>
+    <div class="dialog-actions">
+      <button value="cancel" class="ghost">Cancel</button>
+      <button value="ok" class="danger" id="confirm-ok">OK</button>
+    </div>
+  </form>
+</dialog>
 
-      <article class="card">
-        <h2>Add a date or to-do</h2>
-        <form action="/parent/school/items" method="post" class="row">
-          <input type="hidden" name="csrf_token" value="{{ csrf }}">
-          <select name="kind" style="width:auto"><option value="event">Date</option><option value="todo">To-do</option></select>
-          <input type="date" name="day" style="width:auto">
-          <input name="title" required maxlength="120" placeholder="Picture day">
-          <input name="emoji" maxlength="8" placeholder="📸" style="width:70px">
-          <label><input type="checkbox" name="for_child" value="1"> On his calendar</label>
-          <input name="child_text" maxlength="160" placeholder="What he sees: Smile for picture day!">
-          <label><input type="checkbox" name="remind" value="1" checked> Remind me</label>
-          <button class="secondary">Add</button>
-        </form>
-        <p class="hintline">Reminders go out from 6 pm the evening before, as a text or ntfy alert, when Settings > Phone alerts has "School reminders" ticked.</p>
-      </article>
-    </section>
-
-    <section class="tab stack" id="reports" hidden>
-      <h2>Weekly Progress</h2>
-      <div class="grid">
-        <article class="card"><h3>{{ report.completed }}/{{ report.assigned }}</h3><p>Completed</p></article>
-        <article class="card"><h3>{{ report.average }}%</h3><p>Average score</p></article>
-        <article class="card"><h3>{{ report.period }}</h3><p>Report period</p></article>
-        <article class="card"><h3>{{ report.mastered }}</h3><p>Questions mastered</p></article>
-        <article class="card"><h3>{{ report.struggling }}</h3><p>Need more practice</p></article>
-      </div>
-      <article class="card">
-        <table>
-          <tr><th>Day</th><th>Completed</th><th>Average</th><th>Reward minutes</th></tr>
-          {% for d in report.days %}<tr><td>{{ d.day }}</td><td>{{ d.completed }}/{{ d.assigned }}</td><td>{{ d.average }}%</td><td>{{ d.reward_minutes }}</td></tr>{% endfor %}
-        </table>
-      </article>
-      <button id="print-report">Print</button>
-    </section>
-
-    <section class="tab" id="history" hidden>
-      <article class="card">
-        <h2>Activity history</h2>
-        {% for a in activity %}<p>{{ a.message }} <small>{{ a.created_at }}</small></p>{% else %}<p>No activity yet.</p>{% endfor %}
-      </article>
-    </section>
-  </main>
+{# Search (Ctrl/Cmd+K, / or the Search button): pages, cards, a few safe actions and what's in them (games, websites,
+   star goals, school dates, questions), all read from this page by parent.js. Last row: ask Claude. #}
+<dialog id="cmdk" class="dialog search-dialog" aria-label="Search or jump to">
+  <form method="dialog" class="search-form">
+    <label class="search-field"><svg class="icon"><use href="#i-search"/></svg><span class="visually-hidden">Search or jump to</span><input type="text" id="cmdk-input" placeholder="Search pages, settings, games, questions…" autocomplete="off" spellcheck="false" role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls="cmdk-list"><kbd class="search-esc">Esc</kbd></label>
+    <ul id="cmdk-list" class="search-list" role="listbox" aria-label="Results"></ul>
+    <p class="hintline search-keys"><span><kbd>&uarr;</kbd><kbd>&darr;</kbd> choose</span><span><kbd>Enter</kbd> open</span><span>Old names work too: Settings, Services, Skills, Weekly report, History</span></p>
+  </form>
+</dialog>
   <script src="/static/parent.js?v={{ v }}"></script>
 </body>
 </html>

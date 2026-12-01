@@ -1,0 +1,98 @@
+    <section class="tab stack" id="games" hidden>
+      {% set allowed_games = games|selectattr('enabled')|list %}
+      <p class="status-strip">
+        <a class="chip {{ 'ok' if games_on }}" href="#play-games-tile">Play Games tile {{ 'on' if games_on else 'off' }}</a>
+        <a class="chip {{ 'ok' if pc.enabled else 'warn' }}" href="#gaming-pc">{{ 'Game launching on' if pc.enabled else 'Safe test mode' }}</a>
+        <a class="chip {{ 'ok' if pc.configured else 'warn' }}" href="#gaming-pc">{{ 'PC set up' if pc.configured else 'PC not set up' }}</a>
+        <a class="chip" href="#allowed-games">{{ allowed_games|length }} of {{ games|length }} game{{ '' if games|length == 1 else 's' }} allowed</a>
+      </p>
+      <article class="card" id="play-games-tile" data-anchor="play-games-tile" data-cmd="Play Games tile" data-keywords="games tile reward screen">
+        <div class="set-row set-row-flush">
+          <div class="set-text">
+            <b>Play Games tile</b>
+            <p class="hintline">On his reward screen once his missions are done. Only the allowed games below are in it. YouTube and websites have their own tiles on <a href="#websites" data-tab="websites">Websites &amp; YouTube</a>; his daily limit is on <a href="#daily-time">Rewards &amp; time</a>.</p>
+          </div>
+          <div class="set-ctl">{{ switch('/parent/services/games/toggle', games_on, 'On' if games_on else 'Off', csrf) }}</div>
+        </div>
+      </article>
+      <article class="card" id="gaming-pc" data-anchor="gaming-pc" data-cmd="Gaming PC" data-keywords="steam token steam link helper address autostart start playing launching">
+        <div class="switch-row">
+          <h2>Gaming PC</h2>
+          {{ switch('/parent/gaming-pc/toggle', pc.enabled, 'Game launching on' if pc.enabled else 'Game launching off (safe test mode)', csrf) }}
+        </div>
+        <p>The PC that runs Steam. Run <code>scripts/steam_host_helper.py</code> on it with the same token, and keep it on your home network.</p>
+        <p>Status: {% if pc.configured %}<span class="badge ok">address and token saved</span>{% else %}<span class="badge warn">not set up</span>{% endif %}
+          {% if not pc.steamlink_installed %}<span class="badge warn">Steam Link not found on the Pi</span>{% endif %}</p>
+        {% if new_token %}
+          <div class="suggestion">
+            <p><b>New token</b> (shown only once). On the gaming PC, set <code>STEAM_HOST_TOKEN</code> to:</p>
+            <p><code class="token">{{ new_token }}</code></p>
+          </div>
+        {% endif %}
+        <form action="/parent/gaming-pc" method="post">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          <label>PC address <input name="url" value="{{ pc.url }}" maxlength="300" placeholder="http://192.168.1.50:8765"></label>
+          <label>Token {% if pc.has_token %}(saved {{ pc.token_hint }}; leave blank to keep it){% endif %}
+            <input type="password" name="token" autocomplete="off" maxlength="200"></label>
+          <div class="row">
+            <button>Save</button>
+          </div>
+        </form>
+        <div class="row">
+          <form action="/parent/gaming-pc/test" method="post" class="pc-test-form"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary" data-cmd-action="Test the gaming PC connection" data-keywords="steam helper">Test connection</button></form>
+          <form action="/parent/gaming-pc/new-token" method="post" data-confirm="Make a new token? The PC will need the new one."><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Generate a new token</button></form>
+        </div>
+        {% if pc_test %}
+          <p class="test-result {{ 'ok' if pc_test.ok else 'bad' }}" role="status" id="pc-test-result">{{ pc_test.message }} <small>({{ pc_test.at }})</small></p>
+        {% endif %}
+        <div class="switch-row">
+          <b>Back to Lesson Gate when the game closes</b>
+          {{ switch('/parent/gaming-pc/exit-return/toggle', pc.exit_return, 'On' if pc.exit_return else 'Off (he closes Steam Link himself)', csrf) }}
+        </div>
+        <p class="hintline">Closes Steam Link about 15 seconds after the game ends on the PC, so his reward screen comes back. Needs helper version 3 on the PC (Test connection shows the version).</p>
+        <div class="switch-row">
+          <b>Start streaming automatically</b>
+          {{ switch('/parent/gaming-pc/autostart/toggle', pc.autostart, 'On' if pc.autostart else 'Off (he presses Start Playing)', csrf) }}
+        </div>
+        <form action="/parent/gaming-pc/autostart" method="post" class="row">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          <label>Press Start Playing after <input type="number" name="delay" min="3" max="30" value="{{ pc.autostart_delay }}" class="w-xs"> seconds</label>
+          <button class="secondary">Save delay</button>
+        </form>
+        {% if pc.autostart and not pc.keyboard_ok %}<p class="error">To press Start Playing, Lesson Gate needs a one-time setup on the Pi: <code>cd ~/lesson-gate-pi && sudo ./scripts/allow_virtual_keyboard.sh</code></p>{% endif %}
+        <p><small>Steam Link command on the Pi: <code>{{ pc.steamlink_command }}</code> (set in .env for safety).
+          <a href="/parent/steamlink-log" target="_blank" rel="noopener">View Steam Link log</a></small></p>
+      </article>
+      <article class="card" id="allowed-games" data-anchor="allowed-games" data-cmd="Allowed games" data-keywords="add game steam app id pause key">
+        <h2>Allowed games</h2>
+        <p>Only enabled games appear for your child, and only after the missions are done.</p>
+        <form action="/parent/games" method="post" class="row">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          <label>Game name <input name="name" maxlength="60" required></label>
+          <label>Steam App ID or store link <input name="app_id" maxlength="200" required placeholder="440 or https://store.steampowered.com/app/440/"></label>
+          <label>Pause key when time runs out
+            <select name="pause_key">{% for k, label in pause_keys.items() %}<option value="{{ k }}" {{ 'selected' if k == 'esc' }}>{{ label }}</option>{% endfor %}</select></label>
+          <button>Add game</button>
+        </form>
+      </article>
+      {% for g in games %}
+        <article class="card" data-cmd="{{ g.name }}" data-cmd-kind="Game" data-keywords="steam {{ g.app_id }}">
+          <img src="/game-art/{{ g.id }}" alt="" width="184" height="86" class="game-art" data-hide-on-error>
+          <h3>{{ g.name }} <span class="badge {{ 'ok' if g.enabled }}">{{ 'on' if g.enabled else 'off' }}</span></h3>
+          <p>Steam App ID {{ g.app_id }}</p>
+          <form action="/parent/games/{{ g.id }}/pause-key" method="post" class="row">
+            <input type="hidden" name="csrf_token" value="{{ csrf }}">
+            <label>Pause key when time runs out
+              <select name="pause_key">{% for k, label in pause_keys.items() %}<option value="{{ k }}" {{ 'selected' if k == (g.pause_key or '') }}>{{ label }}</option>{% endfor %}</select></label>
+            <button class="secondary">Save</button>
+          </form>
+          <div class="row">
+            {{ switch('/parent/games/%d/toggle' % g.id, g.enabled, 'Allowed', csrf) }}
+            <form action="/parent/games/{{ g.id }}/delete" method="post" data-confirm="Remove {{ g.name }}? Its settings are deleted."><input type="hidden" name="csrf_token" value="{{ csrf }}">
+              <button class="danger">Remove</button></form>
+          </div>
+        </article>
+      {% else %}
+        <p>No games yet.</p>
+      {% endfor %}
+    </section>

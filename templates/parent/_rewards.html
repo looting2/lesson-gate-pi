@@ -1,0 +1,109 @@
+    <section class="tab stack setup" id="rewards" hidden>
+      {% set daily = s.reward_minutes|int %}
+      <p class="status-strip">
+        <a class="chip {{ 'info' if daily else '' }}" href="#daily-time">{% if daily %}Daily limit {{ daily }} min{% else %}No daily limit{% endif %}</a>
+        <span class="chip">{{ screen.used }} min used today</span>
+        {% if time_bank.enabled %}<a class="chip ok" href="#time-bank">Weekend bank: {{ time_bank.saved }} min saved</a>{% else %}<a class="chip" href="#time-bank">Weekend bank off</a>{% endif %}
+        {% if goals %}<a class="chip" href="#star-goals">{{ goals|length }} star goal{{ '' if goals|length == 1 else 's' }}</a>{% endif %}
+        <a class="chip {{ 'ok' if nintendo.connected }}" href="#nintendo">Switch {{ 'connected' if nintendo.connected else 'not connected' }}</a>
+      </p>
+
+      <article class="card" id="daily-time" data-anchor="daily-time" data-cmd="Daily reward time" data-keywords="screen time limit minutes per day">
+        <div class="s-head"><h2>Daily reward time</h2></div>
+        <form action="/parent/settings" method="post" class="set-row">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="fields" value="reward_minutes"><input type="hidden" name="return_to" value="rewards">
+          <div class="set-text">
+            <label for="reward-minutes">Reward minutes per day</label>
+            <p class="hintline">Shared by games, YouTube and websites. 0 = no limit.</p>
+          </div>
+          <div class="set-ctl">
+            <input type="number" id="reward-minutes" min="0" max="600" name="reward_minutes" value="{{ s.reward_minutes }}" required class="w-xs"> <span class="unit">min</span>
+            <button class="secondary">Save</button>
+          </div>
+        </form>
+      </article>
+
+      <article class="card" id="time-bank" data-anchor="time-bank" data-cmd="Weekend time bank" data-keywords="save minutes saturday sunday">
+        <div class="s-head"><h2>Weekend time bank</h2>
+          {% if time_bank.enabled %}<span class="chip ok">On</span>{% else %}<span class="chip">Off</span>{% endif %}</div>
+        {% if time_bank.enabled and not daily %}<p class="s-warn"><svg class="icon"><use href="#i-alert"/></svg><span>Needs a daily limit: <a href="#daily-time">set it above</a>. With no limit there is nothing to save.</span></p>{% endif %}
+        <form action="/parent/time-bank" method="post" class="row">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="return_to" value="rewards">
+          <label><input type="checkbox" name="enabled" value="1" {{ 'checked' if time_bank.enabled }}> Save unused school-day minutes for the weekend</label>
+          <label>Save at most <input type="number" name="cap" min="0" max="600" value="{{ time_bank.cap }}" class="w-xs"> minutes</label>
+          <button class="secondary">Save</button>
+        </form>
+        {% if time_bank.enabled %}<p><small>Saved this week so far: {{ time_bank.saved }} minutes{% if time_bank.weekend %}; left to use today: {{ time_bank.left }}{% endif %}.</small></p>{% endif %}
+        <details class="explain"><summary>How the time bank works</summary>
+          <p>Reward minutes he doesn't use on a school day (Monday to Friday) are saved for the weekend: Saturday gets everything saved that week, and Sunday gets whatever Saturday didn't use. Only days his rewards were open count (not grounded days, or days his missions weren't finished). The bank starts again every Monday. Needs a daily reward limit.</p>
+        </details>
+      </article>
+
+      <article class="card" data-anchor="goals" id="star-goals" data-cmd="Star goals" data-keywords="stars save prize streak trophies">
+        <div class="s-head"><h2>Star goals</h2><span class="chip">&#11088; {{ progress.available }} to spend</span></div>
+        {% if goals %}
+        <ul class="goal-rows">
+          {% for g in goals %}
+          {% set have = [progress.available, g.cost]|min %}
+          <li data-cmd="{{ g.name }}" data-cmd-kind="Star goal">
+            <div class="goal-main">
+              <p class="goal-name"><b>{{ g.name }}</b> <span class="goal-cost">{{ g.cost }} stars</span>{% if g.again %} <small>(can be earned again)</small>{% endif %}
+                {% if goal and goal.id == g.id %} <span class="badge">his goal: {{ goal.have }} of {{ g.cost }}</span>{% endif %}{% if g.status == 'asked' %} <a class="badge ok" href="#today" data-tab="today">waiting for you</a>{% endif %}</p>
+              <progress class="t-bar{{ ' ok' if have >= g.cost }}" value="{{ have }}" max="{{ g.cost }}">{{ have }} of {{ g.cost }}</progress>
+            </div>
+            <form action="/parent/goals/{{ g.id }}/delete" method="post" class="inline" data-confirm="Remove the goal &quot;{{ g.name }}&quot;? His stars stay."><input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="return_to" value="rewards"><button class="danger small">Remove</button></form>
+          </li>
+          {% endfor %}
+        </ul>
+        {% else %}<p class="t-calm">No goals yet. Add one below, like "Pizza night" for 150 stars.</p>{% endif %}
+        <form action="/parent/goals" method="post" class="row goal-add">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="return_to" value="rewards">
+          <label class="grow">Goal <input name="name" maxlength="60" required placeholder="Pizza night"></label>
+          <label>Stars <input type="number" name="cost" min="1" max="100000" required value="150" class="w-xs"></label>
+          <label><input type="checkbox" name="again" value="1" checked> Can be earned again</label>
+          <button class="secondary">Add goal</button>
+        </form>
+        <details class="explain"><summary>How he earns stars</summary>
+          <p>Things he can save his stars for. He picks one on his screen and watches it fill; when he has enough he tells you on Today (and by phone alert, if "He reaches a star goal" is on), and <b>Give it</b> spends the stars. Stars: 1 per question right the first time, 5 per finished mission, 3 per finished routine, 1 per word-quiz word.</p>
+        </details>
+      </article>
+
+      <article class="card" id="nintendo" data-anchor="nintendo" data-cmd="Nintendo Switch" data-keywords="switch parental controls tile play time">
+        <div class="s-head"><h2>Nintendo Switch</h2>
+          {% if nintendo.connected %}<span class="chip ok">Connected</span>{% if nintendo.enabled %}<span class="chip info">Tile on</span>{% else %}<span class="chip">Tile off</span>{% endif %}{% else %}<span class="chip">Not connected</span>{% endif %}</div>
+        <p class="hintline">A <b>Nintendo Switch</b> tile on his reward screen moves some of his reward time to his Switch as extra play time for today.</p>
+        {% if not nintendo.connected %}
+          <ol class="steps">
+            <li><span class="step-n">1</span><div><form action="/parent/switch/login/start" method="post" class="inline"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Start Nintendo sign-in</button></form></div></li>
+            {% if nintendo.login_started and nintendo.login_url %}
+            <li><span class="step-n">2</span><div>Open <a href="{{ nintendo.login_url }}" target="_blank" rel="noopener noreferrer">this Nintendo sign-in link</a> on a computer, sign in with the account that manages his Switch, then right-click the red <b>Select this person</b> button and copy its link (it starts with <code>npf54789befb391a838://auth</code>).</div></li>
+            <li><span class="step-n">3</span><div><form action="/parent/switch/login/finish" method="post" class="row"><input type="hidden" name="csrf_token" value="{{ csrf }}">
+              <input name="link" required placeholder="npf54789befb391a838://auth#session_state=..." autocomplete="off" aria-label="The link you copied">
+              <button>Connect</button></form></div></li>
+            {% else %}
+            <li class="step-later"><span class="step-n">2</span><div>Sign in with Nintendo, then copy a link back</div></li>
+            <li class="step-later"><span class="step-n">3</span><div>Paste it here and connect</div></li>
+            {% endif %}
+          </ol>
+        {% else %}
+          <form action="/parent/switch/settings" method="post">
+            <input type="hidden" name="csrf_token" value="{{ csrf }}">
+            <label><input type="checkbox" name="enabled" value="1" {{ 'checked' if nintendo.enabled }}> Show the Nintendo Switch tile on his reward screen</label>
+            <div class="field-row">
+              <label>His Switch <select name="device">{% for d in nintendo.devices %}<option value="{{ d.id }}" {{ 'selected' if d.id == nintendo.device }}>{{ d.name }} ({{ d.model }})</option>{% endfor %}</select></label>
+              <label>Time zone <input name="timezone" value="{{ nintendo.timezone }}" maxlength="60"></label>
+            </div>
+            <button>Save</button>
+          </form>
+          {% if nintendo.status %}<p class="s-status"><small>Last check {{ nintendo.status.when }}: {% if nintendo.status.error %}<span class="error">{{ nintendo.status.error }}</span>{% else %}played today: {{ nintendo.status.played }} min; its own limit: {{ 'none' if nintendo.status.limit is none else nintendo.status.limit ~ ' min' }}; extra time today: {{ nintendo.status.extra or 0 }} min{% endif %}</small></p>{% endif %}
+          <div class="row">
+            <form action="/parent/switch/check" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary" data-cmd-action="Check the Switch now" data-keywords="nintendo">Check the Switch now</button></form>
+            <form action="/parent/switch/disconnect" method="post" data-confirm="Disconnect his Switch? The Nintendo Switch tile goes away until you sign in again."><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger">Disconnect</button></form>
+          </div>
+        {% endif %}
+        <details class="explain"><summary>How the Switch tile works</summary>
+          <p>His Switch keeps its own daily allotment from Nintendo's app; Lesson Gate never changes it. When his rewards are open, his reward screen gets a <b>Nintendo Switch</b> tile: he picks how much of his reward time to move there (15, 30 or 60 minutes, or all he has left) and Lesson Gate adds it as extra play time on the Switch for today, the same as "extend play time" in Nintendo's app, and takes it out of his reward time. Grounded Mode, night time and time's up just hide the tile.</p>
+          <p>It uses Nintendo Switch Parental Controls (set up in Nintendo's phone app first) through an <b>unofficial</b> connection, the one Home Assistant uses: Nintendo doesn't support it and it can stop working until it's updated. The extra time reaches the Switch when it's online.</p>
+        </details>
+      </article>
+    </section>

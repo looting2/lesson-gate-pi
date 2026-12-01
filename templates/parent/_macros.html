@@ -1,0 +1,29 @@
+{# Parent dashboard macros, imported with context at the top of parent.html (the section partials use them). #}
+{# return_to: the page to come back to when it isn't Questions (the picture tools on Review's draft sets) #}
+{% macro story_picture_tools(ps, csrf, return_to='') %}
+  {% if ps.image %}<img class="q-thumb" src="/parent/passages/{{ ps.id }}/image?f={{ ps.image }}" alt="Story picture" loading="lazy">{% endif %}
+  <details class="picture-tools" data-remember="story-picture-{{ ps.id }}"><summary>{{ 'Change the story picture' if ps.image else 'Add a picture to the story' }}</summary>
+    <form action="/parent/passages/{{ ps.id }}/image" method="post" enctype="multipart/form-data" class="row">
+      <input type="hidden" name="csrf_token" value="{{ csrf }}">{% if return_to %}<input type="hidden" name="return_to" value="{{ return_to }}">{% endif %}
+      <input type="file" name="image" accept="image/png,image/jpeg,image/gif,image/webp" required>
+      <button class="secondary">{{ 'Replace picture' if ps.image else 'Add picture' }}</button>
+    </form>
+    {% if ps.image %}<form action="/parent/passages/{{ ps.id }}/image/remove" method="post" data-confirm="Remove this picture?"><input type="hidden" name="csrf_token" value="{{ csrf }}">{% if return_to %}<input type="hidden" name="return_to" value="{{ return_to }}">{% endif %}<button class="secondary">Remove picture</button></form>{% endif %}
+  </details>
+{% endmacro %}
+{% macro picture_tools(d, csrf, return_to='') %}
+  <details class="picture-tools" data-remember="picture-{{ d.id }}"><summary>{{ 'Change picture' if d.image else 'Add a picture' }}</summary>
+    <form action="/parent/questions/{{ d.id }}/image" method="post" enctype="multipart/form-data" class="row">
+      <input type="hidden" name="csrf_token" value="{{ csrf }}">{% if return_to %}<input type="hidden" name="return_to" value="{{ return_to }}">{% endif %}
+      <input type="file" name="image" accept="image/png,image/jpeg,image/gif,image/webp" required>
+      <button class="secondary">{{ 'Replace picture' if d.image else 'Add picture' }}</button>
+    </form>
+    {% if d.image %}<form action="/parent/questions/{{ d.id }}/image/remove" method="post" data-confirm="Remove this picture?"><input type="hidden" name="csrf_token" value="{{ csrf }}">{% if return_to %}<input type="hidden" name="return_to" value="{{ return_to }}">{% endif %}<button class="secondary">Remove picture</button></form>{% endif %}
+  </details>
+{% endmacro %}
+{% macro switch(action, on, label, token) %}
+<form action="{{ action }}" method="post" class="inline">
+  <input type="hidden" name="csrf_token" value="{{ token }}">
+  <button class="switch" role="switch" aria-checked="{{ 'true' if on else 'false' }}"><span class="track"></span><span>{{ label }}</span></button>
+</form>
+{% endmacro %}
