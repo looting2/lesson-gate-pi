@@ -20,6 +20,12 @@
       <span>Your missions still count, but rewards like games and videos are off {% if state.rewards_back %}today. They come back {{ state.rewards_back }}.{% else %}for now. A parent will turn them back on.{% endif %}</span>
     </div>
     {% endif %}
+    {% if state.hub_block and not state.locked and not state.unlocked %}
+    <div class="grounded-chip hub-chip" role="note">
+      <strong>No screen time today</strong>
+      <span>Because of {{ state.hub_block }}. Your missions still count!</span>
+    </div>
+    {% endif %}
     <a class="parent-link" href="/parent">Parent</a>
   </header>
 

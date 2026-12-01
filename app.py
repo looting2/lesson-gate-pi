@@ -35,6 +35,7 @@ from starlette.middleware.sessions import SessionMiddleware
 import questions as qlib
 import sources
 import facts_bank
+import hub_link
 import school
 import words_bank
 import measurement_bank
@@ -331,7 +332,9 @@ def gate(c) -> dict:
     locked = get_setting(c, "rewards_locked") == "1" and (not until or today() <= until)
     override = get_setting(c, "override_day") == today()
     night = in_night(c)
-    unlocked = (not locked) and (not night) and (complete or override)
+    # Family Hub: an event today marked "No screen-time rewards" (a parent's "Unlock for today" still wins)
+    hub_block = get_setting(c, "hub_block_reason", "") if get_setting(c, "hub_block_day") == today() else ""
+    unlocked = (not locked) and (not night) and (complete or override) and (override or not hub_block)
     if unlocked:
         note_rewards_open(c)
     return {
@@ -342,6 +345,7 @@ def gate(c) -> dict:
         "grounded_until": until if locked else "",
         "rewards_back": rewards_back(until) if locked else "",
         "override": override,
+        "hub_block": hub_block,  # why rewards are off today because of the family calendar ("" = not)
         "unlocked": unlocked,
     }
 
@@ -5685,6 +5689,46 @@ def school_reminder_loop() -> None:
 @app.on_event("startup")
 def start_school_reminders() -> None:
     threading.Thread(target=school_reminder_loop, daemon=True, name="school-reminders").start()
+
+
+# --------------------------------------------------------------------------
+# Family Hub: report today's missions to the wall planner and follow "No screen-time rewards" events.
+# Configured with HUB_URL, HUB_KEY and HUB_PERSON in .env (see hub_link.py).
+# --------------------------------------------------------------------------
+def hub_sync_once(opener=None) -> dict:
+    cfg = hub_link.config()
+    if not cfg:
+        return {"configured": False}
+    with database() as c:
+        payload = hub_link.status_payload(gate(c))
+    day = today()
+    try:
+        rules = hub_link.sync(cfg, payload, day, opener)
+    except Exception as error:  # noqa: BLE001 - the hub being down must never break Lesson Gate
+        result = {"configured": True, "at": now_ts(), "error": f"{type(error).__name__}: {error}"[:200]}
+    else:
+        with database() as c:
+            set_setting(c, "hub_block_day", day if rules["no_rewards"] else "")
+            set_setting(c, "hub_block_reason", ", ".join(rules["reasons"]) or ("an event" if rules["no_rewards"] else ""))
+        result = {"configured": True, "at": now_ts(), "error": "", "no_rewards": rules["no_rewards"]}
+    with database() as c:
+        set_setting(c, "hub_sync", json.dumps(result))
+    return result
+
+
+def hub_sync_loop() -> None:
+    while True:
+        try:
+            hub_sync_once()
+        except Exception:  # noqa: BLE001 - try again later
+            pass
+        time.sleep(300)
+
+
+@app.on_event("startup")
+def start_hub_sync() -> None:
+    if hub_link.config():
+        threading.Thread(target=hub_sync_loop, daemon=True, name="hub-sync").start()
 
 
 # --------------------------------------------------------------------------

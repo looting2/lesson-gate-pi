@@ -5270,3 +5270,82 @@ def test_overdue_to_dos_and_calendar_edges(parent, smore):
     assert "overdue, was due Wed Nov 25" in tab
     assert parent.get("/?m=calendar&month=99999-01").status_code == 200  # nonsense months fall back to now
     assert "November 2026" in parent.get("/?m=calendar&month=1800-01").text
+
+
+# ---------- Family Hub link ----------
+import io  # noqa: E402
+
+import hub_link  # noqa: E402
+
+
+class FakeHub:
+    """Stands in for urllib's opener: records requests and answers like Family Hub."""
+
+    def __init__(self, rules):
+        self.rules, self.requests = rules, []
+
+    class Response(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    def __call__(self, req, timeout=10):
+        self.requests.append((req.get_method(), req.full_url, json.loads(req.data) if req.data else None,
+                              req.headers.get("Authorization")))
+        body = self.rules if "screen-rules" in req.full_url else {"ok": True}
+        return self.Response(json.dumps(body).encode())
+
+
+def hub_env(monkeypatch):
+    monkeypatch.setenv("HUB_URL", "http://hub.test:8085/")
+    monkeypatch.setenv("HUB_KEY", "lessongate-key-0123456789")
+    monkeypatch.setenv("HUB_PERSON", "tyler")
+
+
+def test_hub_link_off_without_settings(data_dir, monkeypatch):
+    for k in ("HUB_URL", "HUB_KEY", "HUB_PERSON"):
+        monkeypatch.delenv(k, raising=False)
+    assert hub_link.config() is None
+    assert lesson_app.hub_sync_once() == {"configured": False}
+
+
+def test_hub_link_reports_and_blocks_rewards(parent, monkeypatch):
+    hub_env(monkeypatch)
+    hub = FakeHub({"no_rewards": True, "reasons": ["Winter concert"]})
+    complete_all(parent)
+    assert tiles(parent.get("/").text) > 0
+    result = lesson_app.hub_sync_once(opener=hub)
+    assert result["no_rewards"] is True and result["error"] == ""
+    method, url, body, auth = hub.requests[0]
+    assert (method, url) == ("POST", "http://hub.test:8085/api/status/tyler")
+    assert body["complete"] is True and body["missions_done"] == body["missions_total"] and body["rewards_open"] is True
+    assert auth == "Bearer lessongate-key-0123456789"
+    assert hub.requests[1][1].startswith("http://hub.test:8085/api/screen-rules?person=tyler&date=")
+    page = parent.get("/").text
+    assert tiles(page) == 0 and "No screen time today" in page and "Winter concert" in page
+    assert parent.get("/youtube-kids").status_code == 403
+    parent.post("/parent/rewards", data={"action": "override", "csrf_token": csrf(parent)})
+    assert tiles(parent.get("/").text) > 0  # a parent's "Unlock for today" wins over the calendar
+    lesson_app.hub_sync_once(opener=FakeHub({"no_rewards": False, "reasons": []}))
+    with lesson_app.database() as c:
+        assert lesson_app.gate(c)["hub_block"] == ""
+
+
+def test_hub_block_only_counts_for_its_day(data_dir, monkeypatch):
+    with lesson_app.database() as c:
+        lesson_app.set_setting(c, "hub_block_day", "2000-01-01")
+        lesson_app.set_setting(c, "hub_block_reason", "Old event")
+        assert lesson_app.gate(c)["hub_block"] == ""
+
+
+def test_hub_down_changes_nothing(data_dir, monkeypatch):
+    hub_env(monkeypatch)
+
+    def down(req, timeout=10):
+        raise OSError("no route to host")
+    result = lesson_app.hub_sync_once(opener=down)
+    assert "OSError" in result["error"]
+    with lesson_app.database() as c:
+        assert lesson_app.gate(c)["hub_block"] == ""
