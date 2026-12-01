@@ -12,6 +12,7 @@ beyond those two words.
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -107,12 +108,12 @@ def update() -> None:
                      "Lesson Gate didn't start after the update. Look at the log.")
         log("The new version didn't start")
         return
-    run(["./update.sh", "--stop-guard"])  # the kiosk restarts the screen-time guard with the new code
     changed = git("diff", "--name-only", old, new).splitlines() if new != old else []
-    write_status(state="done", old=old[:7], new=new[:7], running=True,
+    write_status(state="done", old=old[:7], new=new[:7], running=True,   # recorded before the last step
                  reboot=any(f in REBOOT_FILES for f in changed),
                  setup=any(f in SETUP_FILES for f in changed))
     log(f"Updated to {new[:7]}" if new != old else "Already up to date")
+    run(["./update.sh", "--stop-guard"])  # the kiosk restarts the screen-time guard with the new code
 
 
 def main() -> None:
@@ -128,6 +129,13 @@ def main() -> None:
         log("Restarting the Pi")
         systemctl("reboot")
     elif action == "update":
+        def stopped(signum, _frame):  # systemd stopping it part-way: leave a result, never "running"
+            log(f"Stopped part-way (signal {signum})")
+            write_status(state="failed", running=None,
+                         message="The update was stopped part-way. Look at the log, then try again.")
+            sys.exit(1)
+        signal.signal(signal.SIGTERM, stopped)
+        signal.signal(signal.SIGHUP, stopped)
         try:
             update()
         except Exception as error:  # noqa: BLE001 - always leave a status behind

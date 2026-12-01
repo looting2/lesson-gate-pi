@@ -5141,6 +5141,8 @@ def updates(monkeypatch, tmp_path):
 
     monkeypatch.setattr(lesson_app, "git_output", git)
     monkeypatch.setattr(lesson_app, "_version", {})
+    state["alive"] = None  # can't ask systemd (like a PC): the files decide, as before
+    monkeypatch.setattr(lesson_app, "updater_running", lambda: state["alive"])
     state["folder"] = folder
     return state
 
@@ -6118,3 +6120,71 @@ def test_the_night_screen_works_with_a_mouse(parent, clock):
     shield = re.search(r"\.shield \{[^}]*\}", page).group(0)
     assert "cursor: none" not in shield and "body.idle .shield { cursor: none; }" in page
     assert "addEventListener('pointermove'" in page and "classList.remove('idle')" in page
+
+
+def test_a_stopped_updater_never_leaves_the_card_stuck(parent, updates):
+    """On the Pi the updater was stopped part-way: its status said "running" and the card showed "Updating now..."
+    with both buttons greyed out. Now the card asks whether the updater is still running."""
+    import json as _json
+    import os as _os
+    updates["folder"].mkdir()
+    status = updates["folder"] / "update-status.json"
+    status.write_text(_json.dumps({"state": "running", "old": "abc1234", "at": lesson_app.now_ts() - 300}))
+    updates["alive"] = True  # still working: wait for it
+    assert parent.get("/parent/update/status").json()["busy"] is True
+    updates["alive"] = None  # can't tell: as before, trust the status
+    assert parent.get("/parent/update/status").json()["busy"] is True
+    updates["alive"] = False  # it's gone: say so, and the buttons work again
+    assert parent.get("/parent/update/status").json() == {"busy": False, "state": "stopped",
+                                                          "at": _json.loads(status.read_text())["at"]}
+    page = parent.get("/parent").text
+    assert "stopped before it finished" in page and 'data-update-busy="1"' not in page
+    assert parent.post("/parent/update/start", data={"csrf_token": csrf(parent), "action": "update"}).status_code == 303
+    # a fresh "running" (the updater only just started) isn't called stopped
+    status.write_text(_json.dumps({"state": "running", "old": "abc1234", "at": lesson_app.now_ts()}))
+    (updates["folder"] / "update-request").unlink()
+    assert parent.get("/parent/update/status").json()["busy"] is True
+    # a request nobody picks up: waited for 2 minutes, then the card says the updater didn't start
+    status.write_text(_json.dumps({"state": "done", "old": "a", "new": "b", "at": lesson_app.now_ts()}))
+    request = updates["folder"] / "update-request"
+    request.write_text("update")
+    assert parent.get("/parent/update/status").json()["busy"] is True
+    old = lesson_app.now_ts() - 300
+    _os.utime(request, (old, old))
+    assert parent.get("/parent/update/status").json()["busy"] is False
+    assert "The updater didn't start" in parent.get("/parent").text
+    updates["alive"] = True  # it's running after all: wait
+    assert parent.get("/parent/update/status").json()["busy"] is True
+
+
+def test_the_updater_records_done_before_its_last_step_and_a_stop(tmp_path, monkeypatch):
+    clone, publish = make_repo(tmp_path)
+    updater, calls = load_updater(tmp_path, monkeypatch, clone)
+    monkeypatch.setattr(updater, "answering", lambda: True)
+    seen = []
+    real_run = updater.run
+
+    def run(args, timeout=1800):
+        if "--stop-guard" in args:  # the last step: the result is already recorded
+            seen.append(json.loads(updater.STATUS.read_text())["state"])
+        return real_run(args, timeout)
+    monkeypatch.setattr(updater, "run", run)
+    publish("v2", {"app.txt": "v2\n"})
+    updater.REQUEST.parent.mkdir(parents=True)
+    updater.REQUEST.write_text("update")
+    updater.main()
+    assert seen == ["done"]
+    # stopped part-way by systemd (SIGTERM): it leaves "failed", never "running"
+    import signal as _signal
+
+    def update():
+        updater.write_status(state="running", old="abc1234")
+        _signal.raise_signal(_signal.SIGTERM)
+    monkeypatch.setattr(updater, "update", update)
+    updater.REQUEST.write_text("update")
+    with pytest.raises(SystemExit):
+        updater.main()
+    status = json.loads(updater.STATUS.read_text())
+    assert status["state"] == "failed" and "stopped part-way" in status["message"]
+    _signal.signal(_signal.SIGTERM, _signal.SIG_DFL)
+    _signal.signal(_signal.SIGHUP, _signal.SIG_DFL)

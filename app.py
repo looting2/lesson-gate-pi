@@ -3186,6 +3186,23 @@ def updater_installed() -> bool:
     return UPDATER_UNIT.exists()
 
 
+UPDATE_START_GRACE = 120  # seconds the updater has to pick up a request before the card stops waiting for it
+
+
+def updater_running():
+    """Is the updater's service (lesson-gate-update.service) running right now? True / False, or None when
+    systemd can't be asked (not a Pi, or no systemctl). Asking needs no password."""
+    systemctl = shutil.which("systemctl")
+    if not systemctl:
+        return None
+    try:
+        state = subprocess.run([systemctl, "is-active", "lesson-gate-update.service"], capture_output=True,
+                               text=True, timeout=5).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return state in ("active", "activating", "reloading")
+
+
 def git_output(*args: str, timeout: float = 30) -> str:
     """Run git in the app folder. Raises RuntimeError with git's own words when it fails."""
     try:
@@ -3253,8 +3270,24 @@ def update_status(c=None) -> dict:
         last = {}
     if not isinstance(last, dict):
         last = {}
-    waiting = (update_dir() / "update-request").exists()
-    busy = waiting or (last.get("state") == "running" and now_ts() - float(last.get("at") or 0) < UPDATE_RUN_LIMIT)
+    request = update_dir() / "update-request"
+    waiting = request.exists()
+    running = last.get("state") == "running" and now_ts() - float(last.get("at") or 0) < UPDATE_RUN_LIMIT
+    stuck = ""
+    if waiting or running:
+        alive = updater_running()  # None: can't tell, so trust the files as before
+        try:
+            asked = request.stat().st_mtime if waiting else 0.0
+        except OSError:
+            asked, waiting = 0.0, False
+        if waiting and alive is False and now_ts() - asked > UPDATE_START_GRACE:
+            stuck = "start"     # the request sat there and the updater never picked it up
+            waiting = False
+        if running and alive is False and now_ts() - float(last.get("at") or 0) > 20:
+            stuck = "stopped"   # it said "running" but isn't any more: it was stopped part-way
+            running = False
+            last["state"] = "stopped"
+    busy = waiting or running
     if last.get("at"):
         last["when"] = datetime.fromtimestamp(float(last["at"])).strftime("%a %b %d, %H:%M")
     try:
@@ -3264,7 +3297,7 @@ def update_status(c=None) -> dict:
     if check.get("at"):
         check["when"] = datetime.fromtimestamp(float(check["at"])).strftime("%H:%M")
     return {"installed": updater_installed(), "version": current_version(), "check": check, "last": last,
-            "busy": busy, "waiting": waiting, "branch": update_branch()}
+            "busy": busy, "waiting": waiting, "stuck": stuck, "branch": update_branch()}
 
 
 def request_update(action: str) -> None:
