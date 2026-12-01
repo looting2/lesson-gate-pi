@@ -1039,3 +1039,10 @@ body.parent .dock .home-claude .chat-log:empty{display:block}
   body.parent .p-tiles .t-tile:nth-child(3){grid-column:auto;order:0}
   body.parent .table-wrap{overflow:visible}
 }
+/* Family Hub: connect from the page (address + key), and the Sync / Disconnect row */
+body.parent #hub-connection > .s-actions{display:flex;flex-wrap:wrap;gap:10px}
+body.parent .hub-connect label{margin-top:12px}
+body.parent .hub-connect input[type=url],body.parent .hub-connect input[type=password]{display:block;width:100%;max-width:440px;margin-top:6px}
+body.parent .hub-connect .hintline{margin:4px 0 0}
+body.parent details.hub-change{margin-top:16px;border-top:1px solid var(--border);padding-top:12px}
+body.parent details.hub-change > summary{cursor:pointer;color:var(--primary);font-weight:600}

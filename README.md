@@ -180,16 +180,14 @@ This uses **pynintendoparental**, the unofficial library behind Home Assistant's
 ## Family Hub
 Family Hub is the family's calendar and wall screen (a separate app). Connected, Lesson Gate shows his day on the wall and follows the hub's no-screen days. Connected, it also keeps the school dates and shows his hub events on his screen. Without it, Lesson Gate works exactly as on its own: nothing is sent anywhere, and every hub switch does nothing.
 
-Setup:
-1. In Family Hub's `.env`, find the **lessongate** key in `HUB_API_KEYS` (`lessongate:<key>`), or add one there and restart the hub.
-2. Add three lines to Lesson Gate's `.env`, then `sudo systemctl restart lesson-gate`:
-   ```
-   HUB_URL=http://192.168.1.20:8089
-   HUB_KEY=the-lessongate-key
-   HUB_PERSON=tyler
-   ```
-   HUB_URL is the hub's address (http or https, no user name or password in it); HUB_PERSON is his name as the hub's links show it.
-3. Open Parent > **Family Hub** and press **Sync now**. Under **Who he is on Family Hub**, choose him from the hub's people if HUB_PERSON isn't right (that choice wins over `.env`; changing it starts the hub's copy fresh).
+Setup (no SSH needed):
+1. In Family Hub's settings, find the **lessongate** key: on Pelican, Startup > **API Keys** (`lessongate:<key>`; in a Docker setup, `HUB_API_KEYS` in its `.env`). If there isn't one, add `,lessongate:<a long random key>` there and restart the hub.
+2. Open Parent > **Family Hub**, enter the hub's address (the one you open it at at home, e.g. `http://10.168.0.223:8085`) and paste the key, then press **Connect**. Lesson Gate checks them with the hub first and saves nothing if the hub doesn't answer or turns the key down. The key is kept in a file only Lesson Gate can read (`data/hub_api_key`, like the Claude key), never in the database, and never shown again.
+3. If he's the only child on the hub he's chosen for you; otherwise choose him under **Who he is on Family Hub**.
+
+**Change the address or key** re-checks and saves them (a new address always needs the key again, so the saved key never goes to another machine). **Disconnect** forgets both; his screen goes back to Lesson Gate's own dates and your school dates stay.
+
+`.env` still works instead: `HUB_URL`, `HUB_KEY` and `HUB_PERSON`, then `sudo systemctl restart lesson-gate`. What you save on the Family Hub page wins over `.env`.
 
 Lesson Gate syncs every 5 minutes, soon after his missions or your changes, and when you press **Sync now**. The page shows Connected, Not set up or Can't reach (with what went wrong), when it last synced, and today's no-screen rule. The key is sent only to the hub, in a header; it is never shown, logged or put in a link, and redirects are refused so it can't be sent anywhere else.
 

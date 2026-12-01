@@ -172,7 +172,7 @@ def call(base: str, key: str, method: str, path: str, *, query: dict = None, bod
         raise HubError("Family Hub answered with a redirect, so nothing was sent. Set HUB_URL to the hub's exact "
                        "address (http or https, as the hub uses).", status)
     if status == 401 or status == 403:
-        raise HubError("Family Hub didn't accept the key. Check HUB_KEY in .env (the lessongate key).", status)
+        raise HubError("Family Hub didn't accept the key. Check it's the lessongate key from the hub's API keys.", status)
     try:
         payload = json.loads(raw.decode("utf-8")) if raw else None
     except (UnicodeDecodeError, ValueError, RecursionError):  # RecursionError: JSON nested thousands deep

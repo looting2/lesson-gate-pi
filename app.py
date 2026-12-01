@@ -2600,6 +2600,7 @@ def parent(request: Request):
             "ai_enabled": bool(anthropic_key()),
             "claude": claude_settings_summary(c),
             "hub": hub_summary(c),
+            "hub_typed_url": request.session.pop("hub_typed_url", ""),
             "theme": parent_theme(request),
             # the one-time "Things moved" note about the new layout, until it is closed (lg_moved, set by parent.js)
             "show_moved": request.cookies.get("lg_moved") != "1",
@@ -6077,10 +6078,26 @@ _hub_kick = threading.Event()
 _hub_lock = threading.Lock()
 
 
+def hub_key_file() -> Path:
+    """The Family Hub key saved on the Family Hub page: a file only the app's user can read, like the Claude key
+    (never in the settings table, so never in a database backup or a page)."""
+    return data_dir() / "hub_api_key"
+
+
+def hub_saved_key() -> str:
+    try:
+        return hub_key_file().read_text().strip()
+    except OSError:
+        return ""
+
+
 def hub_config(c) -> dict:
-    """Family Hub settings: the address and key from .env, and who he is there (chosen on the Family Hub page,
-    else HUB_PERSON). 'configured' needs a usable address and a key; 'problem' says what is wrong in .env."""
-    raw, key = os.getenv("HUB_URL", "").strip(), os.getenv("HUB_KEY", "").strip()
+    """Family Hub settings: the address and key saved on the Family Hub page, else HUB_URL and HUB_KEY in .env, and
+    who he is there (chosen on the Family Hub page, else HUB_PERSON). 'configured' needs a usable address and a key;
+    'problem' says what is wrong."""
+    saved_url, saved_key = get_setting(c, "hub_url", "").strip(), hub_saved_key()
+    raw = saved_url or os.getenv("HUB_URL", "").strip()
+    key = saved_key or os.getenv("HUB_KEY", "").strip()
     url = problem = ""
     if raw:
         try:
@@ -6094,7 +6111,9 @@ def hub_config(c) -> dict:
     chosen = get_setting(c, "hub_person", "")
     person = chosen if hub_link.valid_person(chosen) else env_person
     return {"url": url, "key": key, "person": person, "env_person": env_person, "problem": problem,
-            "url_set": bool(raw), "key_set": bool(key), "configured": bool(url and key)}
+            "url_set": bool(raw), "key_set": bool(key), "configured": bool(url and key),
+            "url_from": "page" if saved_url else (".env" if raw else ""),
+            "key_from": "page" if saved_key else (".env" if key else "")}
 
 
 def hub_switch(c, name: str) -> bool:
@@ -6676,8 +6695,8 @@ HUB_TROUBLE_WORDS = {"reach": "Can't reach", "key": "Key not accepted", "other":
 
 def hub_kick() -> None:
     """Something changed that the hub shows (his missions, his rewards, a parent's change): sync soon."""
-    if os.getenv("HUB_URL", "").strip() and os.getenv("HUB_KEY", "").strip():
-        _hub_kick.set()
+    if hub_saved_key() or (os.getenv("HUB_URL", "").strip() and os.getenv("HUB_KEY", "").strip()):
+        _hub_kick.set()  # (a key saved on the Family Hub page only exists once it's connected there)
 
 
 def hub_sync_loop() -> None:
@@ -6726,6 +6745,7 @@ def hub_summary(c) -> dict:
     return {
         "configured": cfg["configured"], "status": status, "problem": cfg["problem"], "url": cfg["url"],
         "url_set": cfg["url_set"], "key_set": cfg["key_set"], "person": cfg["person"],
+        "url_from": cfg["url_from"], "key_from": cfg["key_from"],
         "person_name": names.get(cfg["person"], cfg["person"]), "env_person": cfg["env_person"],
         "people": people, "person_known": not people or cfg["person"] in names,
         "error": error, "last_sync": hub_clock(sync_at), "last_ok": hub_clock(ok_at),
@@ -6755,7 +6775,7 @@ def hub_clock(stamp: str) -> str:
 def hub_sync_now(request: Request):
     with database() as c:
         if not hub_config(c)["configured"]:
-            request.session["flash_error"] = "Family Hub isn't set up yet: add HUB_URL and HUB_KEY to .env."
+            request.session["flash_error"] = "Family Hub isn't connected yet: enter its address and key above."
             return back("hub")
         report = hub_sync(c, wait=1)  # never keep the page waiting behind a sync that's stuck on a slow hub
     if report.get("busy"):
@@ -6771,7 +6791,7 @@ def hub_retry(request: Request):
     """Send the waiting school dates again now, the ones the hub turned down too."""
     with database() as c:
         if not hub_config(c)["configured"]:
-            request.session["flash_error"] = "Family Hub isn't set up yet: add HUB_URL and HUB_KEY to .env."
+            request.session["flash_error"] = "Family Hub isn't connected yet: enter its address and key above."
             return back("hub")
         c.execute("update school_items set hub_state='pending', hub_error='' where hub_state='error'")
         report = hub_sync(c, wait=1)
@@ -6783,6 +6803,80 @@ def hub_retry(request: Request):
     request.session["flash_error"] = (report["errors"][0] if report["errors"] else
                                       f"{left} date{'' if left == 1 else 's'} still waiting: see why below.")
     return back("hub")
+
+
+HUB_KEY_RE = re.compile(r"[\x21-\x7e]{8,300}")  # one line of printable characters, no spaces
+
+
+@app.post("/parent/hub/connect", dependencies=[Depends(parent_post)])
+def hub_connect(request: Request, url: str = Form(""), key: str = Form("")):
+    """Connect Family Hub from the Family Hub page: the address and the lessongate key. Saved only once the hub
+    answers with that key. A new address always needs the key typed again, so a saved key never goes to another
+    machine without the parent entering it."""
+    key = key.strip()
+    request.session["hub_typed_url"] = url.strip()[:300]  # kept in the form if something's wrong (never the key)
+    try:
+        base = hub_link.base_url(url)
+    except hub_link.HubError as exc:
+        request.session["flash_error"] = str(exc)
+        return back("hub")
+    with database() as c:
+        cfg = hub_config(c)
+    if not key:
+        if base != cfg["url"] or not cfg["key"]:
+            request.session["flash_error"] = "Paste the Lesson Gate key too (the part after lessongate: in Family Hub's API keys)."
+            return back("hub")
+        key = cfg["key"]  # the same address again: check it with the key already in use
+    elif not HUB_KEY_RE.fullmatch(key):
+        request.session["flash_error"] = "That key doesn't look right: paste only the part after lessongate:, with no spaces."
+        return back("hub")
+    try:
+        people = hub_link.clean_people(hub_link.call(base, key, "GET", "/api/people"))
+    except hub_link.HubError as exc:
+        request.session["flash_error"] = f"Not connected: {exc}"
+        return back("hub")
+    with database() as c:
+        if key != hub_saved_key():
+            path = hub_key_file()
+            path.write_text(key + "\n")
+            path.chmod(0o600)
+        set_setting(c, "hub_url", base)
+        set_setting(c, "hub_people", json.dumps(people))
+        set_setting(c, "hub_people_hub", base)
+        for name in ("hub_last_error", "hub_last_trouble"):
+            c.execute("delete from settings where key=?", (name,))
+        slugs = {p["slug"] for p in people}
+        cfg = hub_config(c)
+        if cfg["person"] not in slugs:  # pick him when it's clear who he is: HUB_PERSON, or the only child
+            children = [p["slug"] for p in people if p.get("role") == "child"]
+            pick = cfg["env_person"] if cfg["env_person"] in slugs else (children[0] if len(children) == 1 else "")
+            if pick:
+                set_setting(c, "hub_person", pick)
+            elif get_setting(c, "hub_person", ""):
+                c.execute("delete from settings where key='hub_person'")
+        cfg = hub_config(c)
+        log(c, f"Parent connected Family Hub at {urllib.parse.urlsplit(base).netloc}")
+        if cfg["person"] in slugs:
+            hub_sync(c, wait=1)  # the first sync now, so the page shows what the hub has straight away
+    request.session.pop("hub_typed_url", None)
+    return back("hub", request=request, flash="Connected to Family Hub." + (
+        "" if cfg["person"] in slugs else " Now choose who he is below."))
+
+
+@app.post("/parent/hub/disconnect", dependencies=[Depends(parent_post)])
+def hub_disconnect(request: Request):
+    """Forget the address and key saved here. His screen goes back to Lesson Gate's own dates; the school dates
+    saved here stay. HUB_URL and HUB_KEY in .env, if there, are used again."""
+    hub_key_file().unlink(missing_ok=True)
+    with database() as c:
+        for name in ("hub_url", "hub_people", "hub_people_hub", "hub_last_error", "hub_last_trouble",
+                     "hub_last_ok_at", "hub_last_sync_at", "hub_identity"):
+            c.execute("delete from settings where key=?", (name,))
+        hub_reset(c)
+        log(c, "Parent disconnected Family Hub")
+        still = hub_config(c)["configured"]
+    return back("hub", request=request, flash="Disconnected from Family Hub." + (
+        " HUB_URL and HUB_KEY in .env are still set, so those are used now." if still else ""))
 
 
 @app.post("/parent/hub/person", dependencies=[Depends(parent_post)])

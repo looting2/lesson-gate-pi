@@ -1,6 +1,20 @@
+{% macro hub_connect_form(address, required_key) %}
+        <form action="/parent/hub/connect" method="post" class="hub-connect">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}">
+          <label>Hub address
+            <input type="url" name="url" value="{{ address }}" placeholder="http://10.168.0.223:8085" required autocomplete="off" spellcheck="false" inputmode="url">
+          </label>
+          <p class="hintline">The address you open Family Hub at at home.</p>
+          <label>Lesson Gate key
+            <input type="password" name="key" autocomplete="off" spellcheck="false" maxlength="300" {{ 'required' if required_key }} placeholder="{{ 'Paste the key' if required_key else 'Empty keeps the saved key' }}">
+          </label>
+          <p class="hintline">In Family Hub's settings (Pelican: Startup &rarr; API Keys), the part after <code>lessongate:</code>. It's checked with the hub before anything is saved, and never shown here again.</p>
+          <div class="s-actions"><button>Connect</button></div>
+        </form>
+{% endmacro %}
     <section class="tab stack setup" id="hub" hidden>
-      {# Family Hub: the family's central scheduler (hub_link.py). Off until HUB_URL and HUB_KEY are in .env. The key is
-         never on this page: only whether it is set. Everything from the hub is escaped like any other text. #}
+      {# Family Hub: the family's central scheduler (hub_link.py). Off until it's connected here (or HUB_URL and HUB_KEY
+         are in .env). The key is never on this page: only whether it is saved. Everything from the hub is escaped like any other text. #}
       {# the badge for the last sync's first problem: no answer at all, the key turned down, or something else #}
       {% set trouble_label %}{% if hub.trouble_kind == 'reach' %}Can't reach{% elif hub.trouble_kind == 'key' %}Key not accepted{% else %}Needs attention{% endif %}{% endset %}
       <p class="status-strip">
@@ -19,27 +33,34 @@
       </p>
 
       {% if not hub.configured %}
-      <article class="card" id="hub-setup" data-anchor="hub-setup" data-cmd="Connect Family Hub" data-keywords="family hub set up env hub url key person wall calendar">
+      <article class="card" id="hub-setup" data-anchor="hub-setup" data-cmd="Connect Family Hub" data-keywords="family hub set up connect key address url person wall calendar">
         <div class="s-head"><h2>Connect Family Hub</h2></div>
-        <p>Family Hub is the family's calendar and wall screen. Connected, it shows his day on the wall, and its no-screen days keep his rewards closed.</p>
+        <p>Family Hub is the family's calendar and wall screen. Connected, it shows his day on the wall, its no-screen days keep his rewards closed, and it keeps the school dates.</p>
         {% if hub.problem %}<p class="s-warn"><svg class="icon"><use href="#i-alert"/></svg><span>{{ hub.problem }}</span></p>
-        {% elif hub.url_set and not hub.key_set %}<p class="s-warn"><svg class="icon"><use href="#i-alert"/></svg><span>HUB_URL is set, but HUB_KEY is missing.</span></p>
-        {% elif hub.key_set and not hub.url_set %}<p class="s-warn"><svg class="icon"><use href="#i-alert"/></svg><span>HUB_KEY is set, but HUB_URL is missing.</span></p>{% endif %}
-        <p>Add these three lines to Lesson Gate's <code>.env</code> file, with your own values, then restart Lesson Gate:</p>
-        <pre class="env-lines"><code>HUB_URL=http://192.168.1.20:8089
-HUB_KEY=your-lessongate-key
-HUB_PERSON=tyler</code></pre>
-        <p class="hintline">The key is in Family Hub's <code>.env</code>, in <code>HUB_API_KEYS</code>: use the <b>lessongate</b> one. HUB_PERSON is his name as the hub's links show it; you can change it here once connected.</p>
+        {% elif hub.url_set and not hub.key_set %}<p class="s-warn"><svg class="icon"><use href="#i-alert"/></svg><span>HUB_URL is in .env, but HUB_KEY is missing. Connect below instead, or add it there.</span></p>
+        {% elif hub.key_set and not hub.url_set %}<p class="s-warn"><svg class="icon"><use href="#i-alert"/></svg><span>HUB_KEY is in .env, but HUB_URL is missing. Connect below instead, or add it there.</span></p>{% endif %}
+        {{ hub_connect_form(hub_typed_url, true) }}
+        <p class="hintline">You can also put HUB_URL, HUB_KEY and HUB_PERSON in Lesson Gate's <code>.env</code>; what you save here wins.</p>
       </article>
       {% else %}
       <article class="card" id="hub-connection" data-anchor="hub-connection" data-cmd="Family Hub connection" data-keywords="family hub sync status address key wall last synced error">
         <div class="s-head"><h2>Connection</h2>
           {% if hub.status == 'ok' %}<span class="chip ok">Connected</span>{% elif hub.status == 'error' %}<span class="chip danger">{{ trouble_label }}</span>{% else %}<span class="chip">Not synced yet</span>{% endif %}</div>
         {% if hub.error %}<p class="s-warn"><svg class="icon"><use href="#i-alert"/></svg><span>{{ hub.error }}</span></p>{% endif %}
-        <p class="s-status">Hub: <b>{{ hub.url }}</b> · key set{% if hub.last_sync %} · last synced {{ hub.last_sync }}{% endif %}{% if hub.status == 'error' and hub.last_ok %} · last worked {{ hub.last_ok }}{% endif %}</p>
+        <p class="s-status">Hub: <b>{{ hub.url }}</b>{% if hub.url_from == '.env' %} (from .env){% endif %} · key saved{% if hub.key_from == '.env' %} (from .env){% endif %}{% if hub.last_sync %} · last synced {{ hub.last_sync }}{% endif %}{% if hub.status == 'error' and hub.last_ok %} · last worked {{ hub.last_ok }}{% endif %}</p>
         {% if hub.skipped %}<p class="hintline" data-hub-skipped>Skipped {{ hub.skipped }} event{{ '' if hub.skipped == 1 else 's' }} from Family Hub that didn't look right, so they aren't shown here. The rest synced as usual.</p>{% endif %}
         <p class="hintline">Lesson Gate syncs every 5 minutes, and soon after his missions or rewards change. If the hub is down, he isn't locked out: only today's answer from the hub counts.</p>
-        <form action="/parent/hub/sync" method="post" class="s-actions"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button data-cmd-action="Sync with Family Hub now" data-keywords="family hub refresh">Sync now</button></form>
+        <div class="s-actions">
+          <form action="/parent/hub/sync" method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button data-cmd-action="Sync with Family Hub now" data-keywords="family hub refresh">Sync now</button></form>
+          {% if hub.url_from == 'page' or hub.key_from == 'page' %}
+          <form action="/parent/hub/disconnect" method="post" data-confirm="Disconnect Family Hub? His screen goes back to Lesson Gate's own dates. Your school dates stay here."><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger">Disconnect</button></form>
+          {% endif %}
+        </div>
+        <details class="hub-change"{{ ' open' if hub_typed_url }}>
+          <summary>Change the address or key</summary>
+          <p class="hintline">A new address needs the key again.</p>
+          {{ hub_connect_form(hub_typed_url or hub.url, false) }}
+        </details>
       </article>
 
       <article class="card" id="hub-person" data-anchor="hub-person" data-cmd="Who he is on Family Hub" data-keywords="family hub person name child slug">

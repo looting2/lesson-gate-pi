@@ -204,12 +204,12 @@ def test_without_the_hub_nothing_changes_and_nothing_is_sent(parent):
     page, section = hub_page(parent)
     assert 'data-tab="hub"' in page and "Family Hub" in page
     assert "Not set up" in section and 'id="hub-setup"' in section
-    assert "HUB_URL=" in section and "HUB_KEY=" in section and "HUB_PERSON=" in section
-    assert "HUB_API_KEYS" in section and "lessongate" in section
+    assert 'action="/parent/hub/connect"' in section and 'type="password" name="key"' in section
+    assert "lessongate:" in section and "HUB_URL" in section  # where the key is; .env still works
     assert 'action="/parent/hub/sync"' not in section and "Family Hub: no screen" not in page
     r = parent.post("/parent/hub/sync", data={"csrf_token": csrf(parent)})
     assert r.headers["location"] == "/parent#hub"
-    assert toast(parent)[1] == "Family Hub isn't set up yet: add HUB_URL and HUB_KEY to .env."
+    assert toast(parent)[1] == "Family Hub isn't connected yet: enter its address and key above."
 
 
 def test_half_set_up_or_a_bad_address_says_what_to_fix(parent, monkeypatch):
@@ -1568,3 +1568,128 @@ def test_first_link_hub_down_changes_nothing(hub, parent):
     assert "reach" in setting("hub_last_error")
     with lesson_app.database() as c:
         assert lesson_app.gate(c)["hub_closed"] is False and lesson_app.gate(c)["unlocked"] is True
+
+
+# ---- connecting from the Family Hub page (instead of .env) ------------------------------------------------------
+@pytest.fixture
+def page_hub(data_dir, monkeypatch):
+    """A FakeHub with nothing in .env: the parent connects it on the Family Hub page."""
+    for name in ("HUB_URL", "HUB_KEY", "HUB_PERSON"):
+        monkeypatch.delenv(name, raising=False)
+    fake = FakeHub()
+    fake.people = [p for p in fake.people if p["slug"] != "sam"]  # one child: he's picked by himself
+    monkeypatch.setattr(hub_link, "transport", fake)
+    return fake
+
+
+def connect(client, url=BASE, key=KEY):
+    return client.post("/parent/hub/connect", data={"csrf_token": csrf(client), "url": url, "key": key})
+
+
+def everything_saved():
+    """Every setting, log line and the rest of the database, as one string (to look for the key in)."""
+    with lesson_app.database() as c:
+        return "\n".join(c.iterdump())
+
+
+def test_connect_on_the_page_saves_checks_and_picks_him(page_hub, parent):
+    r = connect(parent, url=BASE + "/")
+    assert r.status_code == 303 and r.headers["location"] == "/parent#hub"
+    assert toast(parent) == ("Connected to Family Hub.", None)
+    assert page_hub.calls[0][:2] == ("GET", "/api/people")  # checked with the hub before saving
+    assert setting("hub_url") == BASE and setting("hub_person") == "tyler"  # the only child on the hub
+    path = lesson_app.hub_key_file()
+    assert path.read_text().strip() == KEY and (path.stat().st_mode & 0o777) == 0o600
+    assert path.parent == lesson_app.data_dir() and "static" not in path.parts
+    assert KEY not in everything_saved()  # never in the settings table, the log or anything else in the database
+    page, section = hub_page(parent)
+    assert KEY not in page and "key saved" in section and "(from .env)" not in section
+    assert 'action="/parent/hub/disconnect"' in section and "Change the address or key" in section
+    assert any("connected Family Hub at hub.test:8089" in line for line in recent_log())
+    assert page_hub.status[("tyler", "lessongate")]  # connecting synced at once
+    assert setting("hub_last_ok_at") and sync()["ok"]
+    lesson_app._hub_kick.clear()
+    parent.post("/parent/time/add", data={"csrf_token": csrf(parent), "minutes": 15})
+    assert lesson_app._hub_kick.is_set()  # changes sync soon, as with .env
+
+
+def recent_log():
+    with lesson_app.database() as c:
+        table = next(r[0] for r in c.execute("select name from sqlite_master where type='table' and name in ('log','activity','history')"))
+        return [" ".join(str(v) for v in row) for row in c.execute(f"select * from {table} order by rowid desc limit 5")]
+
+
+def test_two_children_on_the_hub_means_the_parent_picks(page_hub, parent):
+    page_hub.people.append({"slug": "sam", "name": "Sam", "color": "#22c55e", "role": "child"})
+    connect(parent)
+    assert toast(parent)[0] == "Connected to Family Hub. Now choose who he is below."
+    assert setting("hub_person") == "" and "Choose who he is" in hub_page(parent)[1]
+
+
+def test_a_wrong_key_or_no_hub_saves_nothing(page_hub, parent):
+    connect(parent, key="wrong-key-0123456789")
+    page, section = hub_page(parent)  # one page load: the toast and the form it comes with
+    bad = html_lib.unescape(re.search(r'role="alert"><span>(.*?)</span>', page, re.S).group(1))
+    assert bad.startswith("Not connected:") and "key" in bad
+    assert f'value="{BASE}"' in section and "wrong-key-0123456789" not in page  # the address stays, never the key
+    assert setting("hub_url") == "" and not lesson_app.hub_key_file().exists()
+    page_hub.down = True
+    connect(parent)
+    assert "Can't reach" in toast(parent)[1] and setting("hub_url") == "" and not lesson_app.hub_key_file().exists()
+
+
+def test_bad_addresses_and_keys_are_refused_before_calling(page_hub, parent):
+    for url, key in (("ftp://hub.test", KEY), ("http://me:pw@hub.test:8089", KEY), (BASE, "has a space"),
+                     (BASE, "short"), (BASE, "")):
+        connect(parent, url=url, key=key)
+        assert toast(parent)[1] and setting("hub_url") == ""
+    assert page_hub.calls == []
+
+
+def test_a_new_address_needs_the_key_again(page_hub, parent):
+    connect(parent)
+    page_hub.calls.clear()
+    connect(parent, url="http://elsewhere.test:8089", key="")
+    assert "Paste the Lesson Gate key" in toast(parent)[1] and page_hub.calls == []  # the saved key went nowhere
+    assert setting("hub_url") == BASE
+    connect(parent, url=BASE, key="")  # the same address: checked again with the key already saved
+    assert toast(parent)[0].startswith("Connected") and page_hub.calls[-1][3]["Authorization"] == f"Bearer {KEY}"
+
+
+def test_disconnect_forgets_it_and_env_still_works(page_hub, parent, monkeypatch):
+    page_hub.add_event("Soccer practice", lesson_app.today(), people=["tyler"])
+    connect(parent)
+    sync()
+    assert cached_count() == 1
+    parent.post("/parent/hub/disconnect", data={"csrf_token": csrf(parent)})
+    assert toast(parent)[0] == "Disconnected from Family Hub."
+    assert setting("hub_url") == "" and not lesson_app.hub_key_file().exists() and cached_count() == 0
+    with lesson_app.database() as c:
+        assert lesson_app.hub_config(c)["configured"] is False
+    assert 'id="hub-setup"' in hub_page(parent)[1]
+    # .env as the fallback, and what's saved on the page wins over it
+    monkeypatch.setenv("HUB_URL", "http://hub.test:8089")
+    monkeypatch.setenv("HUB_KEY", "env-key-0123456789")
+    with lesson_app.database() as c:
+        cfg = lesson_app.hub_config(c)
+    assert cfg["configured"] and cfg["url_from"] == ".env" and cfg["key_from"] == ".env"
+    assert "(from .env)" in hub_page(parent)[1]
+    assert 'action="/parent/hub/disconnect"' not in hub_page(parent)[1]  # nothing saved here to disconnect
+    connect(parent)
+    with lesson_app.database() as c:
+        cfg = lesson_app.hub_config(c)
+    assert cfg["key"] == KEY and cfg["url_from"] == "page" and cfg["key_from"] == "page"
+    parent.post("/parent/hub/disconnect", data={"csrf_token": csrf(parent)})
+    assert "still set" in toast(parent)[0]
+
+
+def cached_count():
+    with lesson_app.database() as c:
+        return c.execute("select count(*) from hub_events").fetchone()[0]
+
+
+def test_connect_needs_the_csrf_token(page_hub, parent):
+    r = parent.post("/parent/hub/connect", data={"url": BASE, "key": KEY})
+    assert r.status_code in (400, 403) and setting("hub_url") == "" and page_hub.calls == []
+    r = parent.post("/parent/hub/disconnect", data={})
+    assert r.status_code in (400, 403)
