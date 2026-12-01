@@ -46,6 +46,19 @@ def _proxy_ports() -> set:
 
 
 @pytest.fixture(autouse=True)
+def midday(monkeypatch):
+    """Every test runs at midday (on today's date, the clock still ticking), so his morning (06:00-08:00) and
+    evening (20:00-21:00) checklists and night mode never take over his screen just because of when the
+    tests run. Tests that need a time of day use the `clock` fixture, which replaces this."""
+    import time as _time
+    from datetime import datetime as _datetime
+    import app as lesson_app
+    noon = _datetime.now().replace(hour=12, minute=0, second=0, microsecond=0).timestamp()
+    shift = noon - _time.time()
+    monkeypatch.setattr(lesson_app, "now_ts", lambda: _time.time() + shift)
+
+
+@pytest.fixture(autouse=True)
 def emoji_font_present(monkeypatch):
     """Tests see a machine with an emoji font, whatever this one has; the emoji-font test checks both cases."""
     import app as lesson_app

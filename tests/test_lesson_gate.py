@@ -6149,7 +6149,8 @@ def test_a_stopped_updater_never_leaves_the_card_stuck(parent, updates):
     request = updates["folder"] / "update-request"
     request.write_text("update")
     assert parent.get("/parent/update/status").json()["busy"] is True
-    old = lesson_app.now_ts() - 300
+    import time as _time
+    old = _time.time() - 300
     _os.utime(request, (old, old))
     assert parent.get("/parent/update/status").json()["busy"] is False
     assert "The updater didn't start" in parent.get("/parent").text

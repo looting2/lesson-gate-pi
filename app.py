@@ -3280,7 +3280,7 @@ def update_status(c=None) -> dict:
             asked = request.stat().st_mtime if waiting else 0.0
         except OSError:
             asked, waiting = 0.0, False
-        if waiting and alive is False and now_ts() - asked > UPDATE_START_GRACE:
+        if waiting and alive is False and time.time() - asked > UPDATE_START_GRACE:  # a file's age: real time
             stuck = "start"     # the request sat there and the updater never picked it up
             waiting = False
         if running and alive is False and now_ts() - float(last.get("at") or 0) > 20:
