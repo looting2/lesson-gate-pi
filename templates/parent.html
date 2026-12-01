@@ -79,6 +79,9 @@
       <button type="button" class="dock-btn" id="open-dock" aria-controls="claude-dock" aria-expanded="false" title="Ask Claude (Ctrl J)"><svg class="icon"><use href="#i-claude"/></svg><span class="dock-label">Ask Claude</span></button>
       <button type="button" class="search-btn" id="open-search" aria-haspopup="dialog"><svg class="icon"><use href="#i-search"/></svg><span class="search-label">Search or jump to…</span><kbd>Ctrl K</kbd></button>
     </header>
+    {% if emoji_missing %}
+      <p class="notice banner" role="alert"><svg class="icon"><use href="#i-alert"/></svg><span>Emoji show as empty boxes on his screen because the Pi has no emoji font. Fix it once over SSH: <code>sudo apt install -y fonts-noto-color-emoji</code>, then Restart the Pi (Kiosk &amp; Pi).</span></p>
+    {% endif %}
     {% if default_credentials %}
       <p class="notice banner" role="alert"><svg class="icon"><use href="#i-alert"/></svg><span>The default parent password or PIN is still in use. Change PARENT_PASSWORD and PARENT_PIN in .env and restart the service.</span></p>
     {% endif %}

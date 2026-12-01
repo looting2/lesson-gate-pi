@@ -6012,3 +6012,27 @@ def test_palette_only_shows_grounded_mode_and_questions_need_a_known_subject(par
     # an unknown subject in the address (#questions/zzz) isn't used or remembered; only the chips' subjects count
     assert "[...questions.querySelectorAll('[data-subject-filter]')].some((b) => b.dataset.subjectFilter === s)" in js
     assert "filterQuestions(subject, !odd)" in js
+
+
+REAL_EMOJI_CHECK = lesson_app.emoji_font_missing  # conftest swaps in a stand-in for every test
+
+
+def test_a_pi_without_an_emoji_font_is_told_how_to_fix_it(parent, monkeypatch):
+    """Raspberry Pi OS has no colour emoji font, so 📚 shows as an empty box on his screen until it's installed."""
+    import subprocess as sp
+    monkeypatch.setattr(lesson_app, "emoji_font_missing", REAL_EMOJI_CHECK)
+    monkeypatch.setattr(lesson_app.shutil, "which", lambda name: "/usr/bin/fc-list" if name == "fc-list" else None)
+    answers = {"out": ""}
+    monkeypatch.setattr(lesson_app.subprocess, "run",
+                        lambda cmd, **kw: sp.CompletedProcess(cmd, 0, stdout=answers["out"], stderr=""))
+    monkeypatch.setitem(lesson_app._emoji_font, "at", 0.0)
+    assert lesson_app.emoji_font_missing() is True
+    assert "fonts-noto-color-emoji" in parent.get("/parent").text
+    answers["out"] = "Noto Color Emoji\n"
+    assert lesson_app.emoji_font_missing() is True  # remembered for a few minutes
+    lesson_app._emoji_font["at"] = 0.0
+    assert lesson_app.emoji_font_missing() is False
+    assert "fonts-noto-color-emoji" not in parent.get("/parent").text
+    monkeypatch.setattr(lesson_app.shutil, "which", lambda name: None)  # not a Linux desktop: nothing to say
+    lesson_app._emoji_font["at"] = 0.0
+    assert lesson_app.emoji_font_missing() is False

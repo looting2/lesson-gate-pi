@@ -552,6 +552,29 @@ def pin_ok(given: str) -> bool:
     return hmac.compare_digest(given.encode(), os.getenv("PARENT_PIN", "2468").encode())
 
 
+EMOJI_CHECK_SECONDS = 600
+_emoji_font = {"at": 0.0, "missing": False}
+
+
+def emoji_font_missing() -> bool:
+    """True when this machine (the Pi) can't draw emoji, so 📚 shows as an empty box on his screen. Raspberry Pi OS
+    has no colour emoji font until fonts-noto-color-emoji is installed. Checked with fc-list, at most every 10
+    minutes; where fc-list isn't there (not a Linux desktop), nothing is said."""
+    now = time.monotonic()
+    if _emoji_font["at"] and now - _emoji_font["at"] < EMOJI_CHECK_SECONDS:
+        return _emoji_font["missing"]
+    missing = False
+    fc_list = shutil.which("fc-list")
+    if fc_list:
+        try:
+            found = subprocess.run([fc_list, ":charset=1f4da", "family"], capture_output=True, text=True, timeout=5)
+            missing = found.returncode == 0 and not found.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            missing = False
+    _emoji_font.update(at=now, missing=missing)
+    return missing
+
+
 def using_default_credentials() -> bool:
     plain_default = not os.getenv("PARENT_PASSWORD_HASH") and os.getenv("PARENT_PASSWORD", "change-me-now") == "change-me-now"
     return plain_default or os.getenv("PARENT_PIN", "2468") == "2468"
@@ -2573,6 +2596,7 @@ def parent(request: Request):
             "voice": voice_summary(c),
             "scroll_review": request.session.pop("scroll_review", False),
             "default_credentials": using_default_credentials(),
+            "emoji_missing": emoji_font_missing(),
             "ai_enabled": bool(anthropic_key()),
             "claude": claude_settings_summary(c),
             "hub": hub_summary(c),

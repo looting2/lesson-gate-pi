@@ -46,6 +46,13 @@ def _proxy_ports() -> set:
 
 
 @pytest.fixture(autouse=True)
+def emoji_font_present(monkeypatch):
+    """Tests see a machine with an emoji font, whatever this one has; the emoji-font test checks both cases."""
+    import app as lesson_app
+    monkeypatch.setattr(lesson_app, "emoji_font_missing", lambda: False)
+
+
+@pytest.fixture(autouse=True)
 def network_guard(monkeypatch):
     """No test reaches the internet. A test may talk to a server it started on this machine (127.0.0.1), but any
     other address, a name lookup for one, or the web proxy fails the test, even when the code swallows the error."""
