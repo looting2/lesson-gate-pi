@@ -29,6 +29,9 @@
     .cheer.show { display: grid; }
     .cheer small { display: block; font-size: 24px; font-weight: 600; margin-top: 12px; }
     #status { display: none; }
+    .school-today { width: min(640px, 100%); box-sizing: border-box; margin: 0 0 2.5vh; padding: 14px 18px;
+                    border-radius: 16px; background: rgba(255, 255, 255, .85); color: #172554; font-size: 22px; }
+    .school-today span { display: block; margin-top: 6px; }
   </style>
 </head>
 <body class="routine {{ routine.name }}" data-state="{{ state_key }}" data-unlocked="0"
@@ -36,6 +39,7 @@
   <div class="sky" aria-hidden="true">{{ '&#9728;&#65039;'|safe if routine.name == 'morning' else '&#127769;'|safe }}</div>
   <h1>{{ 'Good morning' if routine.name == 'morning' else 'Good evening' }}, {{ child_name }}!</h1>
   <p class="lead">Your {{ routine.title|lower }}. Tap each one when it's done.</p>
+  {% if school_today %}<div class="school-today" role="note"><b>Today at school:</b>{% for s in school_today %} <span>{{ s.emoji }} {{ s.child_text or s.title }}</span>{% endfor %}</div>{% endif %}
   <ul class="tasks" id="tasks">
     {% for item in routine["items"] %}
       <li><button type="button" class="task{{ ' done' if item in routine.done }}" data-item="{{ item }}"

@@ -104,3 +104,24 @@ code.token{font-size:16px;word-break:break-all;background:#fff;padding:4px 8px;b
 .goal-rows{list-style:none;padding:0;display:grid;gap:8px}
 .goal-rows li{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 button.small{padding:4px 10px;font-size:13px}
+
+.school-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:16px}
+.event-list{list-style:none;margin:0;padding:0;display:grid;gap:8px}
+.event-list li{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:8px 10px;border-radius:10px;background:#f8fafc}
+.event-list .date{min-width:120px;font-weight:700;color:#334155;font-size:14px}
+.event-list .what{flex:1}
+.event-list li.done .what{text-decoration:line-through;opacity:.6}
+.tick{width:30px;height:30px;padding:0;border-radius:8px;background:#fff;border:2px solid #94a3b8;color:#16a34a;font-weight:800}
+.check-list{list-style:none;padding:0;display:grid;gap:8px}
+.review-table td{vertical-align:top}
+.review-table input:not([type=checkbox]){min-width:220px}
+nav.tabs .badge{background:#f59e0b;color:#fff;margin-left:4px}
+
+@media(max-width:700px){
+  .review-table,.review-table tbody,.review-table tr,.review-table td{display:block;width:100%}
+  .review-table thead{display:none}
+  .review-table tr{margin:0 0 12px;padding:10px 12px;border-radius:12px;background:#f8fafc;border:1px solid #e2e8f0}
+  .review-table td{padding:4px 0;border:0}
+  .review-table td::before{content:attr(data-label);display:block;font-size:12px;font-weight:700;color:#64748b}
+  .review-table input:not([type=checkbox]),.review-table select{min-width:0;width:100%}
+}

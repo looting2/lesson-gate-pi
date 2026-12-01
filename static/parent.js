@@ -52,6 +52,8 @@
       history.replaceState(null, '', '#' + id);
     }
     window.scrollTo(0, 0);
+    // growing text boxes on the tab just shown can be measured now
+    document.querySelectorAll('textarea[data-grow]').forEach((b) => b.dispatchEvent(new Event('input')));
   }
 
   document.querySelectorAll('[data-tab]').forEach((b) => b.addEventListener('click', () => open(b.dataset.tab)));
@@ -78,7 +80,7 @@
     async function ask(text) {
       if (!text.trim()) return;
       add('user', text);
-      box.value = '';
+      box.value = ''; box.dispatchEvent(new Event('input'));  // shrink back
       send.disabled = true;
       const waiting = add('assistant pending', 'Thinking…');
       try {
@@ -275,3 +277,17 @@
     } catch (e) { /* Lesson Gate is restarting */ }
   }, 4000);
 })();
+
+// Text boxes marked data-grow get taller as you type or paste (up to most of the window), so a whole
+// newsletter stays readable.
+// A box on a hidden tab can't be measured, so it is left at its normal size until it is shown or used.
+document.querySelectorAll('textarea[data-grow]').forEach((box) => {
+  const fit = () => {
+    if (!box.offsetParent) return;
+    box.style.height = 'auto';  // its rows size, so it never gets smaller than that
+    box.style.height = Math.min(box.scrollHeight + 2, Math.round(window.innerHeight * 0.6)) + 'px';
+  };
+  box.addEventListener('input', fit);
+  box.addEventListener('focus', fit);
+  fit();
+});

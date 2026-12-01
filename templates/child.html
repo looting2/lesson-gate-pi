@@ -39,6 +39,15 @@
       {% if state.unlocked %}
         <a class="mission-btn{{ '' if practicing else ' selected' }}" {% if not practicing %}aria-current="page" {% endif %}href="/">Rewards</a>
       {% endif %}
+      {% if coming_up %}
+      <section class="coming-card" aria-label="Coming up">
+        <p class="word-label">Coming up</p>
+        <ul>{% for e in coming_up %}<li><span class="when">{{ e.when }}</span> {{ e.emoji }} {{ e.child_text or e.title }}</li>{% endfor %}</ul>
+        <a class="goal-change" href="/?m=calendar">&#128197; My calendar</a>
+      </section>
+      {% else %}
+      <section class="coming-card"><a class="goal-change" href="/?m=calendar">&#128197; My calendar</a></section>
+      {% endif %}
       {% if goal or goals %}
       <section class="goal-card" aria-label="My star goal">
         {% if goal %}
@@ -94,6 +103,16 @@
             <button type="button" class="switch-btn" data-switch-minutes="{{ minutes }}">{% if minutes_left is not none and minutes == minutes_left %}All {{ minutes }} min{% else %}{{ minutes }} min{% endif %}</button>
           {% endfor %}
         </div>
+        <p class="lead"><a href="/">Back</a></p>
+      {% elif calendar %}
+        <h2>{{ calendar.title }}</h2>
+        <div class="row cal-nav"><a href="/?m=calendar&amp;month={{ calendar.prev }}">&larr; Before</a><a href="/?m=calendar">This month</a><a href="/?m=calendar&amp;month={{ calendar.next }}">Next &rarr;</a></div>
+        <table class="kid-calendar">
+          <thead><tr>{% for d in ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'] %}<th>{{ d }}</th>{% endfor %}</tr></thead>
+          <tbody>{% for week in calendar.weeks %}<tr>{% for d in week %}
+            <td class="{{ 'other' if not d.in_month }}{{ ' today' if d.today }}"><span class="num">{{ d.day }}</span>{% for it in d['items'] %}<span class="cal-item">{{ it.emoji }} {{ it.text }}</span>{% endfor %}</td>
+          {% endfor %}</tr>{% endfor %}</tbody>
+        </table>
         <p class="lead"><a href="/">Back</a></p>
       {% elif show_goals %}
         <h2>Pick a Star Goal</h2>

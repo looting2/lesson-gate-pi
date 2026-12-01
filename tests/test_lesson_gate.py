@@ -4994,3 +4994,279 @@ def test_home_claude_needs_a_parent_and_its_tools_are_strict(client):
     for tool in lesson_app.home_tools():
         schema = tool["input_schema"]
         assert set(schema["required"]) == set(schema["properties"]) and schema["additionalProperties"] is False
+
+
+# ---- School: class newsletters, his calendar, reminders ----------------------------------------
+import school  # noqa: E402
+from datetime import date, datetime  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+SMORE_PAGE = (Path(__file__).parent / "fixtures" / "smore_newsletter.html").read_text()
+SMORE_URL = "https://app.smore.com/n/abc12"
+
+
+def test_smore_page_reader():
+    page = school.newsletter_page(SMORE_PAGE, SMORE_URL)
+    assert page["title"] == "Ms. Rivera's Newsletter"
+    assert page["pictures"] == ["https://cdn.smore.com/u/thumbs/b5d9/thumb-flyer.png"]  # not the logo or backgrounds
+    text = page["text"]
+    assert "Week of November 30, 2026" in text and "December 7th: Pajama Day" in text and "Field Trip.pdf" in text
+    assert "ms.rivera@example.org" not in text and "314-555-0142" not in text and "[email]" in text
+    for chrome in ("window.app", "color:red", "accessibility_new", "remove_red_eye", "zoom_out_map", "286.4 KB",
+                   "using Smore", "Create a newsletter"):
+        assert chrome not in text
+    for good in ("https://app.smore.com/n/abc12", "https://secure.smore.com/n/x", "https://www.smore.com/x", "https://smore.com/x"):
+        assert school.is_smore_link(good)
+    for bad in ("http://app.smore.com/n/x", "https://smore.com.evil.example/n/x", "https://evil.example/smore.com",
+                "https://user@app.smore.com/n/x", "javascript:alert(1)", ""):
+        assert not school.is_smore_link(bad)
+    today = date(2026, 11, 30)
+    assert school.checked_date("2026-12-07", today) == "2026-12-07"
+    assert school.checked_date("2019-12-07", today) == "" and school.checked_date("December 7", today) == ""
+    assert [school.when_words(d, today) for d in ("2026-11-30", "2026-12-01", "2026-12-04", "2026-12-18")] == \
+        ["Today!", "Tomorrow", "Friday", "in 18 days"]
+
+
+FOUND = {
+    "week_of": "2026-11-30", "summary": "A busy December: party, pajama day and winter break.",
+    "events": [
+        {"date": "2026-12-01", "end_date": "", "time": "", "title": "Library Day", "details": "Return books",
+         "kind": "special", "for_child": True, "child_text": "Library day! Bring your books back.", "emoji": "📚"},
+        {"date": "2026-12-07", "end_date": "", "time": "", "title": "Pajama Day", "details": "",
+         "kind": "spirit_day", "for_child": True, "child_text": "Pajama Day!", "emoji": "🛌"},
+        {"date": "2026-12-08", "end_date": "", "time": "6:30 pm", "title": "PTO Meeting", "details": "",
+         "kind": "event", "for_child": False, "child_text": "", "emoji": "🏫"},
+        {"date": "2026-12-23", "end_date": "2027-01-05", "time": "", "title": "Winter Break", "details": "",
+         "kind": "no_school", "for_child": True, "child_text": "Winter break! No school.", "emoji": "❄️"},
+        {"date": "1999-01-01", "end_date": "", "time": "", "title": "Old", "details": "", "kind": "event",
+         "for_child": True, "child_text": "x", "emoji": ""},
+    ],
+    "todos": [{"title": "RSVP for the class party", "details": "One form per adult", "due_date": "2026-12-10"},
+              {"title": "Read 20 minutes each night", "details": "", "due_date": ""}],
+    "topics": [{"subject": "math", "about": "Multiplication strategies: the distributive property."},
+               {"subject": "art", "about": "not a subject here"}],
+    "spelling_words": ["Clap", "clap", "black", "can't", "ice cream", "x"],
+    "vocabulary": [{"word": "kindness", "meaning": "being nice and caring to others",
+                    "sentence": "Sharing your snack is an act of kindness."}],
+}
+
+
+@pytest.fixture
+def smore(monkeypatch):
+    seen = {"claude": [], "fetched": []}
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    monkeypatch.setattr(lesson_app, "today", lambda: "2026-11-30")
+
+    def fetch(url, limit, timeout=15):
+        seen["fetched"].append(url)
+        if url.startswith("https://cdn.smore.com/"):
+            return PNG, url
+        return SMORE_PAGE.encode(), seen.get("final", url)
+
+    def claude(text, pictures):
+        seen["claude"].append((text, pictures))
+        return json.loads(json.dumps(FOUND))
+
+    drafted = []
+    monkeypatch.setattr(lesson_app, "fetch_limited", fetch)
+    monkeypatch.setattr(lesson_app, "call_claude_newsletter", claude)
+    monkeypatch.setattr(lesson_app, "call_claude_batch", lambda subject, notes, images, count: drafted.append(
+        (subject, notes)) or [{**NEW_Q, "prompt": f"{subject} 6 x 7 = ?", "answer": "42"}])
+    monkeypatch.setattr(lesson_app.threading, "Thread",
+                        lambda target, args=(), daemon=None, **kw: NS(start=lambda: target(*args)))
+    seen["drafted"] = drafted
+    return seen
+
+
+def read_newsletter(client):
+    return client.post("/parent/school/newsletter", data={"csrf_token": csrf(client), "url": SMORE_URL})
+
+
+def test_newsletter_is_read_and_waits_for_review(parent, smore):
+    r = read_newsletter(parent)
+    assert r.status_code == 303 and r.headers["location"].endswith("#school")
+    text, pictures = smore["claude"][0]
+    assert "Pajama Day" in text and "ms.rivera@example.org" not in text and len(pictures) == 1
+    page = parent.get("/parent").text
+    assert "Check: Ms. Rivera&#39;s Newsletter" in page or "Check: Ms. Rivera's Newsletter" in page
+    assert "Library Day" in page and "RSVP for the class party" in page and "1999-01-01" not in page
+    with lesson_app.database() as c:
+        found = json.loads(c.execute("select extracted from newsletters").fetchone()[0])
+    assert [e["title"] for e in found["events"]] == ["Library Day", "Pajama Day", "PTO Meeting", "Winter Break"]
+    assert [t["subject"] for t in found["topics"]] == ["math"] and found["spelling_words"] == ["clap", "black"]
+    assert found["spelling_skipped"] == ["can't", "ice cream", "x"] and found["dates_dropped"] == 1  # 1999 is left out
+    assert "Not added (not single words): can&#39;t, ice cream" in page or "Not added (not single words): can't" in page
+    assert "Pajama Day" not in parent.get("/").text  # nothing on his screen before the parent saves
+
+
+def test_saving_a_newsletter_fills_his_calendar_and_my_lists(parent, smore, clock, phone):
+    read_newsletter(parent)
+    with lesson_app.database() as c:
+        nid = c.execute("select id from newsletters").fetchone()[0]
+    form = {"csrf_token": csrf(parent), "event0": "both", "event0_text": "Bring your library books!",
+            "event0_remind": "1", "event1": "both", "event1_text": "Pajama Day!", "event2": "mine",
+            "event3": "both", "event3_text": "Winter break! No school.", "todo0": "1", "topic0": "1",
+            "count": "4", "spelling": "1", "retire_old": "1", "vocabulary": "1"}
+    r = parent.post(f"/parent/school/newsletter/{nid}/save", data=form)
+    assert r.status_code == 303
+    assert smore["drafted"] and smore["drafted"][0][0] == "math" and "distributive" in smore["drafted"][0][1]
+    with lesson_app.database() as c:
+        items = {r["title"]: dict(r) for r in c.execute("select * from school_items")}
+        assert c.execute("select count(*) from questions where subject='math' and status='draft' and source='newsletter'").fetchone()[0] == 1
+        assert {r["word"] for r in (json.loads(q["payload"]) for q in c.execute(
+            "select payload from questions where subject='spelling' and source='newsletter' and status='approved'"))} == {"clap", "black"}
+        assert lesson_app.word_of_day(c, "2026-11-30")["word"] == words_bank.word_for("2026-11-30")["word"]  # today's stays
+        assert lesson_app.word_of_day(c, "2026-12-01")["word"] == "kindness"  # from the next school day
+    assert set(items) == {"Library Day", "Pajama Day", "PTO Meeting", "Winter Break", "RSVP for the class party"}
+    assert items["PTO Meeting"]["for_child"] == 0 and items["Library Day"]["child_text"] == "Bring your library books!"
+    assert items["RSVP for the class party"]["kind"] == "todo" and items["RSVP for the class party"]["day"] == "2026-12-10"
+    assert parent.post(f"/parent/school/newsletter/{nid}/save", data=form).status_code == 404  # saved once
+    # his screen: coming up, calendar, morning checklist; never the parent-only things
+    child = parent.get("/").text
+    assert "Coming up" in child and "Bring your library books!" in child and "Tomorrow" in child
+    assert "PTO" not in child and "RSVP" not in child
+    cal = parent.get("/?m=calendar&month=2026-12").text
+    assert "PTO" not in cal
+    assert "December 2026" in cal and "Pajama Day!" in cal and cal.count("Winter break! No school.") == 12  # Dec 23-31 and Jan 1-3 (greyed, same week)
+    assert "January 2027" in parent.get("/?m=calendar&month=2027-01").text
+    # the parent's School tab
+    tab = parent.get("/parent").text
+    assert "Coming up" in tab and "PTO Meeting" in tab and "RSVP for the class party" in tab
+    assert "This week in class" in tab and "distributive property" in tab
+    # reminders: from 6 pm the evening before, once
+    alerts_on(parent, kinds=("school",))
+    with lesson_app.database() as c:
+        assert lesson_app.school_reminders(c, datetime(2026, 11, 30, 17, 0)) == 0
+        assert lesson_app.school_reminders(c, datetime(2026, 11, 30, 18, 5)) == 1
+        assert lesson_app.school_reminders(c, datetime(2026, 11, 30, 21, 0)) == 0
+    assert [s[1] for s in phone] == ["Tomorrow at school"] and "Library Day" in phone[0][2]
+
+
+def test_morning_checklist_shows_todays_school_things(parent, smore, clock):
+    with lesson_app.database() as c:
+        c.execute("insert into school_items(kind, day, title, for_child, child_text, emoji) values"
+                  "('spirit_day', '2026-11-30', 'Pajama Day', 1, 'Pajama Day! Wear your PJs.', '🛌'),"
+                  "('event', '2026-11-30', 'PTO Meeting', 0, '', '')")
+    at(clock, 6, 30)
+    page = parent.get("/").text
+    assert "Good morning" in page and "Today at school" in page and "Wear your PJs" in page and "PTO" not in page
+
+
+def test_newsletter_links_are_checked(parent, smore):
+    r = parent.post("/parent/school/newsletter", data={"csrf_token": csrf(parent), "url": "https://evil.example/n/x"})
+    assert r.status_code == 400 and "Smore link" in r.text
+    smore["final"] = "https://evil.example/landing"
+    r = read_newsletter(parent)
+    assert r.status_code == 400 and "led away from Smore" in r.text
+    assert smore["claude"] == []
+
+
+def test_school_items_by_hand_and_to_dos(parent, smore):
+    parent.post("/parent/school/items", data={"csrf_token": csrf(parent), "kind": "event", "day": "2026-12-04",
+                                              "title": "Picture day", "emoji": "📸", "for_child": "1",
+                                              "child_text": "Smile for picture day!", "remind": "1"})
+    parent.post("/parent/school/items", data={"csrf_token": csrf(parent), "kind": "todo", "day": "",
+                                              "title": "Buy a new backpack"})
+    assert parent.post("/parent/school/items", data={"csrf_token": csrf(parent), "kind": "event", "day": "2020-01-01",
+                                                     "title": "Old"}).status_code == 400
+    assert "Smile for picture day!" in parent.get("/").text
+    with lesson_app.database() as c:
+        todo = c.execute("select id from school_items where kind='todo'").fetchone()[0]
+        picture = c.execute("select id from school_items where kind='event'").fetchone()[0]
+    parent.post(f"/parent/school/items/{todo}/done", data={"csrf_token": csrf(parent)})
+    with lesson_app.database() as c:
+        assert c.execute("select done_at from school_items where id=?", (todo,)).fetchone()[0]
+    parent.post(f"/parent/school/items/{picture}/delete", data={"csrf_token": csrf(parent)})
+    assert "Smile for picture day!" not in parent.get("/").text
+
+
+def test_home_claude_reads_a_newsletter_link(parent, smore):
+    reply = json.loads(lesson_app.run_home_tool("home", "read_newsletter_link", {"url": SMORE_URL}, []))
+    assert reply["found"]["events"][0]["title"] == "Library Day" and "School tab" in reply["note"]
+    assert "error" in json.loads(lesson_app.run_home_tool("home", "read_newsletter_link", {"url": "https://x.example"}, []))
+    names = {t["name"] for t in lesson_app.home_tools()}
+    assert "read_newsletter_link" in names
+
+
+def saved_newsletter(parent, form_extra=None):
+    read_newsletter(parent)
+    with lesson_app.database() as c:
+        nid = c.execute("select id from newsletters where status='review' order by id desc").fetchone()[0]
+    form = {"csrf_token": csrf(parent), "event0": "both", "event3": "both", "todo0": "1", "spelling": "1",
+            **(form_extra or {})}
+    return nid, parent.post(f"/parent/school/newsletter/{nid}/save", data=form)
+
+
+def test_a_second_newsletter_does_not_repeat_dates_or_words(parent, smore):
+    saved_newsletter(parent)
+    read_newsletter(parent)
+    assert len(smore["claude"]) == 2
+    page = parent.get("/parent").text
+    assert "already saved" in page  # the repeats are marked, and default to Skip
+    _, r = saved_newsletter(parent)  # saved again anyway: nothing is doubled
+    assert r.status_code == 303
+    with lesson_app.database() as c:
+        titles = [r["title"] for r in c.execute("select title from school_items order by id")]
+        words = [json.loads(r["payload"])["word"] for r in c.execute(
+            "select payload from questions where subject='spelling' and source='newsletter'")]
+    assert sorted(titles) == ["Library Day", "RSVP for the class party", "Winter Break"]
+    assert sorted(words) == ["black", "clap"]
+    read_newsletter(parent)
+    read_newsletter(parent)  # the same link twice while it waits: one review card, one Claude call
+    with lesson_app.database() as c:
+        assert c.execute("select count(*) from newsletters where status='review'").fetchone()[0] == 1
+    assert len(smore["claude"]) == 3
+
+
+def test_dismiss_thin_pages_and_claude_trouble(parent, smore, monkeypatch):
+    read_newsletter(parent)
+    with lesson_app.database() as c:
+        nid = c.execute("select id from newsletters").fetchone()[0]
+    parent.post(f"/parent/school/newsletter/{nid}/dismiss", data={"csrf_token": csrf(parent)})
+    assert "Check:" not in parent.get("/parent").text
+    assert parent.post(f"/parent/school/newsletter/{nid}/save", data={"csrf_token": csrf(parent)}).status_code == 404
+    monkeypatch.setattr(lesson_app, "fetch_limited", lambda url, limit, timeout=15: (b"<html><p>Sign in</p></html>", url))
+    r = read_newsletter(parent)
+    assert r.status_code == 400 and "almost no text" in r.text
+
+    monkeypatch.setattr(lesson_app, "fetch_limited", lambda url, limit, timeout=15: (SMORE_PAGE.encode(), url))
+    for problem, words in ((lesson_app.ClaudeCapReached(), "cap"), (ValueError("Expecting value: line 1"), "incomplete")):
+        def fail(text, pictures, problem=problem):
+            raise problem
+        monkeypatch.setattr(lesson_app, "call_claude_newsletter", fail)
+        r = read_newsletter(parent)
+        assert r.status_code == 400 and words in r.text and "Expecting value" not in r.text
+    with lesson_app.database() as c:
+        assert c.execute("select count(*) from newsletters where status='review'").fetchone()[0] == 0
+
+
+def test_reminders_wait_until_they_can_be_sent(parent, smore, phone):
+    with lesson_app.database() as c:
+        c.execute("insert into school_items(kind, day, title, remind) values('event', '2026-12-01', 'Library Day', 1)")
+    alerts_on(parent, kinds=("done",))  # alerts on, but not School reminders
+    with lesson_app.database() as c:
+        assert lesson_app.school_view(c)["reminders_on"] is False
+        assert lesson_app.school_reminders(c, datetime(2026, 11, 30, 19, 0)) == 0
+        assert c.execute("select reminded_at from school_items").fetchone()[0] is None  # still waiting
+    alerts_on(parent, kinds=("school",))
+    with lesson_app.database() as c:
+        assert lesson_app.school_reminders(c, datetime(2026, 11, 30, 19, 0)) == 1
+    assert phone[-1][1] == "Tomorrow at school"
+
+
+def test_missed_evening_reminder_comes_in_the_morning(parent, smore, phone, monkeypatch):
+    alerts_on(parent, kinds=("school",))
+    with lesson_app.database() as c:
+        c.execute("insert into school_items(kind, day, title, remind) values('todo', '2026-11-30', 'Permission slip', 1)")
+        assert lesson_app.school_reminders(c, datetime(2026, 11, 30, 12, 0)) == 0  # midday: nothing
+        assert lesson_app.school_reminders(c, datetime(2026, 11, 30, 7, 0)) == 1
+    assert phone[-1][1] == "Today at school" and "To do: Permission slip" in phone[-1][2]
+
+
+def test_overdue_to_dos_and_calendar_edges(parent, smore):
+    with lesson_app.database() as c:
+        c.execute("insert into school_items(kind, day, title) values('todo', '2026-11-25', 'Return the form')")
+    tab = parent.get("/parent").text
+    assert "overdue, was due Wed Nov 25" in tab
+    assert parent.get("/?m=calendar&month=99999-01").status_code == 200  # nonsense months fall back to now
+    assert "November 2026" in parent.get("/?m=calendar&month=1800-01").text

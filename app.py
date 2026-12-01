@@ -35,6 +35,7 @@ from starlette.middleware.sessions import SessionMiddleware
 import questions as qlib
 import sources
 import facts_bank
+import school
 import words_bank
 import measurement_bank
 import switch_control
@@ -160,6 +161,16 @@ def init_schema(c: sqlite3.Connection) -> None:
         create table if not exists star_goals(
             id integer primary key, name text not null, cost integer not null, status text default 'open',
             again integer default 0, created_at text, asked_at text, given_at text);
+        create table if not exists newsletters(
+            id integer primary key, url text, title text, week_of text, status text default 'review',
+            extracted text, created_at text, saved_at text);
+        create table if not exists school_items(
+            id integer primary key, newsletter_id integer, kind text, day text, end_day text default '',
+            time_text text default '', title text, details text default '', for_child integer default 0,
+            for_parent integer default 1, child_text text default '', emoji text default '', remind integer default 0,
+            done_at text, reminded_at text, created_at text);
+        create table if not exists word_queue(
+            day text primary key, word text, meaning text, sentence text, newsletter_id integer);
         create table if not exists mission_config(
             kind text primary key, title text, active integer default 1,
             required integer default 1, prompt text, answer text,
@@ -1409,13 +1420,19 @@ def week_start(day: str) -> str:
     return (d - timedelta(days=d.weekday())).isoformat()
 
 
+def word_of_day(c, day: str) -> dict:
+    """A word from the class newsletter when one was chosen for that day, else the built-in list's."""
+    row = c.execute("select word, meaning, sentence from word_queue where day=?", (day,)).fetchone()
+    return {**dict(row), "index": -1} if row else words_bank.word_for(day)
+
+
 def quiz_words(c) -> list:
     """This week's Monday-Thursday words, on Friday to Sunday (empty on other days)."""
     d = date.fromisoformat(today())
     if d.weekday() not in QUIZ_DAYS:
         return []
     monday = d - timedelta(days=d.weekday())
-    return [words_bank.word_for((monday + timedelta(days=k)).isoformat()) for k in range(4)]
+    return [word_of_day(c, (monday + timedelta(days=k)).isoformat()) for k in range(4)]
 
 
 def word_quiz_state(c) -> dict:
@@ -1434,7 +1451,7 @@ def word_card(c):
     if not words_on(c):
         return None
     quiz = word_quiz_state(c)
-    return {**words_bank.word_for(today()), "quiz_left": len(quiz["left"]), "quiz_total": len(quiz["words"]),
+    return {**word_of_day(c, today()), "quiz_left": len(quiz["left"]), "quiz_total": len(quiz["words"]),
             "quiz_right": quiz["right"]}
 
 
@@ -1454,7 +1471,7 @@ def word_speak():
     with database() as c:
         if not words_on(c):
             raise HTTPException(404)
-        w = words_bank.word_for(today())
+        w = word_of_day(c, today())
     if not speech_available():
         raise HTTPException(404)
     return speech_response(f"{w['word']}. {w['word']} means {w['meaning']}. {w['sentence']}", slow=False)
@@ -1501,7 +1518,7 @@ async def word_quiz_answer(request: Request):
 # Child routes
 # --------------------------------------------------------------------------
 @app.get("/", response_class=HTMLResponse)
-def child(request: Request, m: str = "", practice: str = ""):
+def child(request: Request, m: str = "", practice: str = "", month: str = ""):
     with database() as c:
         session = open_session(c)
         if session and session["service"] != "games" and is_local(request):
@@ -1513,12 +1530,13 @@ def child(request: Request, m: str = "", practice: str = ""):
         routine = active_routine(c)
         if routine or state["night"]:
             state_key = child_state_key(c)
+        school_today = todays_school(c) if routine and routine["name"] == "morning" else []
         if state["night"]:
             night = night_settings(c)
             video_on = night_video_on(c)
     if routine:  # his morning or evening checklist comes first (before the night screen)
         response = templates.TemplateResponse(request, "routine.html", {
-            "child_name": name, "routine": routine, "state_key": state_key})
+            "child_name": name, "routine": routine, "state_key": state_key, "school_today": school_today})
         response.headers["Cache-Control"] = "no-store"
         return response
     if state["night"]:
@@ -1532,7 +1550,7 @@ def child(request: Request, m: str = "", practice: str = ""):
     selected = None
     if practice == "1":  # a finished mission, again just for practice (it changes nothing about today)
         selected = next((x for x in missions if x["kind"] == m and x["status"] == "complete"), None)
-    if not selected and not state["unlocked"] and pending and m not in ("words", "goals"):
+    if not selected and not state["unlocked"] and pending and m not in ("words", "goals", "calendar"):
         selected = next((x for x in pending if x["kind"] == m), pending[0])
     practicing = bool(selected and selected["status"] == "complete")
     games, sites = [], []
@@ -1559,6 +1577,8 @@ def child(request: Request, m: str = "", practice: str = ""):
         goal = goal_state(c, progress)
         bank = time_bank(c)
         goals = star_goals(c)
+        coming_up = child_coming_up(c)
+        calendar = child_calendar(c, month) if m == "calendar" else None
     response = templates.TemplateResponse(
         request,
         "child.html",
@@ -1568,6 +1588,7 @@ def child(request: Request, m: str = "", practice: str = ""):
          "show_switch": switch_on and m == "switch", "switch_options": switch_options,
          "facts": facts, "word": word, "show_words": bool(word and m == "words" and word["quiz_total"]),
          "goal": goal, "goals": goals, "show_goals": m == "goals" and bool(goals), "bank": bank,
+         "coming_up": coming_up, "calendar": calendar,
          "games_on": games_on, "youtube_on": youtube_on, "time_up": time_up,
          "minutes_left": None if remaining is None else int((remaining + 59) // 60), "state_key": state_key},
     )
@@ -2357,6 +2378,7 @@ def parent(request: Request):
                 "select role, display from manager_messages where subject=? and conversation=? and display != '' "
                 "order by id", (HOME, manager_conversation(c, HOME)))],
             "home_cards": home_suggestions(c),
+            "school": school_view(c),
             "draft_total": sum(1 for q in drafts),
             "browser": {
                 "installed": policy_installed(),
@@ -2374,7 +2396,7 @@ def parent(request: Request):
             "routines": [routine_status(c, name) for name in ROUTINES],
             "progress": progress_summary(c),
             "goals": star_goals(c), "goal": goal_state(c),
-            "time_bank": time_bank(c), "word_of_day": words_on(c), "word_today": words_bank.word_for(today()),
+            "time_bank": time_bank(c), "word_of_day": words_on(c), "word_today": word_of_day(c, today()),
             "skills": skills_map(c),
             "facts": facts_grid(c),
             "alerts": alert_settings(c), "alert_kinds": ALERT_KINDS, "time_request": time_request(c),
@@ -3143,7 +3165,8 @@ def add_time(minutes: int = Form(15)):
 # --------------------------------------------------------------------------
 ALERT_KINDS = {"done": "All missions done", "time_up": "Reward time used up", "routine": "Routine finished",
                "stuck": "He's stuck on a mission", "request": "He asks for more time",
-               "switch": "He moves time to his Switch", "goal": "He reaches a star goal"}
+               "switch": "He moves time to his Switch", "goal": "He reaches a star goal",
+               "school": "School reminders (the evening before)"}
 MORE_TIME = 15            # minutes he can ask for
 REQUEST_GAP = 30 * 60     # seconds between his requests
 
@@ -3738,7 +3761,7 @@ def call_claude_week_topics(text: str, subjects: list) -> dict:
 def school_week(request: Request, text: str = Form(...), count: int = Form(5)):
     """Paste the class newsletter: Claude drafts this week's questions for each of his active subjects it
     mentions. Every set is a draft for review."""
-    text = (text or "").strip()[:4000]
+    text = (text or "").strip()[:CHAT_LIMIT]
     if len(text) < 20:
         raise HTTPException(400, "Paste the newsletter or a few lines about this week at school")
     if not 3 <= count <= 8:
@@ -4570,6 +4593,7 @@ def save_passage_domains(science_domains: str = Form(""), public_domain_domains:
 # It never publishes anything to the child; drafts and suggestions wait for the parent.
 # --------------------------------------------------------------------------
 MANAGER_MAX_STEPS = 8
+CHAT_LIMIT = 20000  # characters per message: room for a whole pasted newsletter
 MANAGER_SYSTEM = """You manage the {subject} questions in Lesson Gate, a learning app for a 3rd grade student \
 (about 8 years old). You are talking with the student's parent.
 
@@ -4822,7 +4846,7 @@ async def manager_message(subject: str, request: Request):
     if subject not in KINDS and subject != HOME:
         raise HTTPException(404)
     try:
-        text = clean(str((await request.json())["message"]), 2000)
+        text = clean(str((await request.json())["message"]), CHAT_LIMIT)
     except (ValueError, KeyError, TypeError):
         raise HTTPException(400, "Type a message")
     if not text:
@@ -4898,7 +4922,9 @@ and PROPOSE changes to a mission (on/off, required, days, questions per round, r
 reward minutes, and the night-time schedule. A proposal is only a card the parent applies or dismisses: you \
 cannot change anything yourself, so never say that you did; say you've put it up for them to approve.
 
-When the parent pastes a class newsletter or teacher's note, pick out what the class is doing in each subject, \
+When the parent gives a Smore newsletter link, use read_newsletter_link: it puts the dates, to-dos and topics \
+on the School tab for them to check, so tell them to look there (and don't draft questions for those topics \
+yourself: the School tab offers that). When the parent pastes a newsletter's text instead, pick out what the class is doing in each subject, \
 draft a few practice questions per subject on exactly those topics (spelling words: 'letters' questions with a \
 clue that never contains the word), and say what you drafted where. Leave out names and personal details.
 
@@ -4962,6 +4988,12 @@ def home_tools() -> list:
              "reason": {"type": "string"}},
              "required": ["mission", "active", "required", "days", "round_size", "round_pass", "reason"],
              "additionalProperties": False}},
+        {"name": "read_newsletter_link", "strict": True,
+         "description": "Read a class newsletter from its Smore link (https://app.smore.com/n/...). The Pi fetches "
+                        "the page and pulls out dates, to-dos, topics, spelling words and vocabulary; they wait on the "
+                        "School tab for the parent to check and save. Returns what was found.",
+         "input_schema": {"type": "object", "properties": {"url": {"type": "string"}},
+                          "required": ["url"], "additionalProperties": False}},
         {"name": "propose_reward_minutes", "strict": True,
          "description": "Propose a new daily reward time in minutes (0-600; 0 means no limit).",
          "input_schema": {"type": "object", "properties": {"minutes": {"type": "integer"}, "reason": {"type": "string"}},
@@ -5129,6 +5161,17 @@ def run_home_tool(_subject: str, name: str, args: dict, activity: list) -> str:
                   "days": None if days is None else [str(DAY_NAMES.index(d)) for d in days if d in DAY_NAMES],
                   "round_size": args.get("round_size"), "round_pass": args.get("round_pass")}
         return propose(change, str(args.get("reason", "")), activity)
+    if name == "read_newsletter_link":
+        try:
+            newsletter_id = import_newsletter(str(args.get("url", "")))
+        except ValueError as error:
+            return json.dumps({"error": str(error)})
+        with database() as c:
+            found = json.loads(c.execute("select extracted from newsletters where id=?",
+                                         (newsletter_id,)).fetchone()[0])
+        activity.append("Read the newsletter: it's waiting on the School tab for you to check")
+        return json.dumps({"found": found, "note": "Saved for review on the School tab; nothing reaches his screen "
+                                                   "until the parent presses Save there."})
     if name == "propose_reward_minutes":
         return propose({"type": "reward_minutes", "minutes": args.get("minutes")}, str(args.get("reason", "")),
                        activity)
@@ -5152,6 +5195,496 @@ def home_suggestions(c) -> list:
                 f"select prompt from questions where id in ({','.join('?' * len(ids))})", ids)]
         cards.append(card)
     return cards
+
+
+# --------------------------------------------------------------------------
+# School: the class newsletter (a Smore link) read by Claude into dates, to-dos and this week's topics. The
+# parent reviews everything before it reaches his screen. His calendar shows the dates meant for him; the
+# parent's School tab shows all of it, and a phone alert goes out the evening before.
+# --------------------------------------------------------------------------
+EVENT_KINDS = ("event", "no_school", "early_release", "spirit_day", "test", "party", "trip", "special", "other")
+SCHOOL_REMIND_HOUR = 18  # reminders for tomorrow go out from 6 pm
+NEWSLETTER_LIMIT = 30000  # characters of newsletter text sent to Claude
+NEWSLETTER_PICTURE_BYTES = 3_750_000  # under Claude's 5 MB per picture once base64-encoded
+NEWSLETTER_PICTURES_TOTAL = 15_000_000
+NEWSLETTER_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "week_of": {"type": "string", "description": "ISO date the newsletter is for, or empty"},
+        "summary": {"type": "string"},
+        "events": {"type": "array", "items": {"type": "object", "properties": {
+            "date": {"type": "string"}, "end_date": {"type": "string"}, "time": {"type": "string"},
+            "title": {"type": "string"}, "details": {"type": "string"},
+            "kind": {"type": "string", "enum": list(EVENT_KINDS)},
+            "for_child": {"type": "boolean"}, "child_text": {"type": "string"}, "emoji": {"type": "string"}},
+            "required": ["date", "end_date", "time", "title", "details", "kind", "for_child", "child_text", "emoji"],
+            "additionalProperties": False}},
+        "todos": {"type": "array", "items": {"type": "object", "properties": {
+            "title": {"type": "string"}, "details": {"type": "string"}, "due_date": {"type": "string"}},
+            "required": ["title", "details", "due_date"], "additionalProperties": False}},
+        "topics": {"type": "array", "items": {"type": "object", "properties": {
+            "subject": {"type": "string", "enum": list(KINDS)}, "about": {"type": "string"}},
+            "required": ["subject", "about"], "additionalProperties": False}},
+        "spelling_words": {"type": "array", "items": {"type": "string"}},
+        "vocabulary": {"type": "array", "items": {"type": "object", "properties": {
+            "word": {"type": "string"}, "meaning": {"type": "string"}, "sentence": {"type": "string"}},
+            "required": ["word", "meaning", "sentence"], "additionalProperties": False}},
+    },
+    "required": ["week_of", "summary", "events", "todos", "topics", "spelling_words", "vocabulary"],
+    "additionalProperties": False,
+}
+
+
+def call_claude_newsletter(text: str, pictures: list) -> dict:
+    """Read a class newsletter (text plus the teacher's uploaded pictures) into structured items."""
+    now = date.fromisoformat(today())
+    content = [{"type": "image", "source": {"type": "base64", "media_type": media,
+                                            "data": base64.b64encode(raw).decode()}} for raw, media in pictures]
+    content.append({"type": "text", "text": (
+        f"Today is {now.strftime('%A')} {now.isoformat()}. Below is a 3rd grade class newsletter from the "
+        "child's teacher" + (" (the attached pictures are from it: flyers often carry dates)" if pictures else "")
+        + ". Read it for the child's parent and return:\n"
+        "- events: every dated event. Use ISO dates (YYYY-MM-DD), working out the year from today's date; a range "
+        "like 'December 23rd-January 5th' is date + end_date; an event on several dates ('December 2nd, 9th & "
+        "16th') is one event per date. time only if given. for_child is true for things an 8-year-old should know "
+        "or look forward to (no school, early release, spirit/dress-up days, parties, field trips, tests, library "
+        "day, assemblies, specials) and false for adult-only things (PTO meeting, fundraisers, deadlines). "
+        "child_text: one short, cheerful sentence an 8-year-old reads, e.g. 'Pajama Day! Wear your PJs to "
+        "school.' (empty when for_child is false). emoji: one fitting emoji.\n"
+        "- todos: things the PARENT has to do (forms, RSVPs, payments, sign-ups, things to send or bring, "
+        "nightly homework routines) with due_date as an ISO date when one is given, else empty.\n"
+        "- topics: for each subject the class is working on now, one or two sentences on the skills, only for "
+        f"these subjects: {', '.join(KINDS)} ('measurement' is time, measuring, graphs, area, perimeter, money; "
+        "'facts' is multiplication facts; reading includes read-alouds and reading skills).\n"
+        "- spelling_words: this week's spelling words if the newsletter lists them, else empty.\n"
+        "- vocabulary: up to 5 words from it worth learning (a word of the month, read-aloud vocabulary), each "
+        "with a meaning and an example sentence an 8-year-old understands.\n"
+        "- summary: two or three sentences for the parent. week_of: the week the newsletter is for (ISO) or "
+        "empty.\nNever include anyone's contact details. Return only the requested schema.\n\n"
+        f"<newsletter>\n{text[:NEWSLETTER_LIMIT]}\n</newsletter>")})
+    message = claude_create("newsletter", max_tokens=16000,
+                            output_config={"format": {"type": "json_schema", "schema": NEWSLETTER_SCHEMA}},
+                            messages=[{"role": "user", "content": content}])
+    if message.stop_reason == "max_tokens":
+        raise ValueError("That newsletter was too long for Claude to finish reading. Try again.")
+    return response_json(message)
+
+
+def fetch_newsletter(url: str) -> dict:
+    """The newsletter page (title, text, pictures as (bytes, type)). Raises ValueError with a reason to show."""
+    url = url.strip()
+    if not school.is_smore_link(url):
+        raise ValueError("Paste the newsletter's Smore link (it starts with https://app.smore.com/ or "
+                         "https://www.smore.com/). For other newsletters, paste the text into Claude on the Today tab.")
+    try:
+        raw, final = fetch_limited(url, 4_000_000, timeout=25)
+    except (OSError, ValueError, http.client.HTTPException) as error:
+        raise ValueError(f"The Pi couldn't open that link ({error}). Check the link and try again.") from error
+    if not school.is_smore_link(final):
+        raise ValueError("That link led away from Smore, so it wasn't read.")
+    page = school.newsletter_page(raw.decode("utf-8", errors="replace"), final)
+    if len(page["text"]) < 200:
+        raise ValueError("That page has almost no text. Is it the newsletter itself (not a sign-in page)?")
+    pictures, total = [], 0
+    for picture in page["pictures"]:
+        try:
+            data, where = fetch_limited(picture, NEWSLETTER_PICTURE_BYTES, timeout=15)
+        except (OSError, ValueError, http.client.HTTPException):
+            continue  # a picture that won't load (or is too big) is skipped; the text still counts
+        kind = image_type(data)
+        if kind and school.is_picture_link(where) and total + len(data) <= NEWSLETTER_PICTURES_TOTAL:
+            pictures.append((data, kind))
+            total += len(data)
+    return {**page, "url": final, "pictures": pictures}
+
+
+def clean_newsletter(found: dict) -> dict:
+    """Claude's reading of a newsletter, checked: real dates near now, short texts, known subjects."""
+    now = date.fromisoformat(today())
+    events, dropped = [], 0
+    for e in found.get("events") or []:
+        day = school.checked_date(e.get("date"), now, ahead=400)
+        if not str(e.get("title", "")).strip():
+            continue
+        if not day:
+            dropped += 1
+            continue
+        end = school.checked_date(e.get("end_date"), now, ahead=400)
+        events.append({"date": day, "end_date": end if end and end > day else "", "time": clean(str(e.get("time", "")), 40),
+                       "title": clean(str(e["title"]), 120), "details": clean(str(e.get("details", "")), 400),
+                       "kind": e.get("kind") if e.get("kind") in EVENT_KINDS else "other",
+                       "for_child": bool(e.get("for_child")), "child_text": clean(str(e.get("child_text", "")), 160),
+                       "emoji": clean(str(e.get("emoji", "")), 8)})
+    events.sort(key=lambda e: e["date"])
+    todos = [{"title": clean(str(x.get("title", "")), 160), "details": clean(str(x.get("details", "")), 400),
+              "due_date": school.checked_date(x.get("due_date"), now, ahead=400)}
+             for x in found.get("todos") or [] if str(x.get("title", "")).strip()]
+    by_subject = {}  # one topic (and one Claude call) per subject
+    for x in found.get("topics") or []:
+        if x.get("subject") in KINDS and str(x.get("about", "")).strip():
+            by_subject.setdefault(x["subject"], []).append(str(x["about"]).strip())
+    topics = [{"subject": s, "about": clean(" ".join(about), 400)} for s, about in by_subject.items()]
+    spelling, skipped, seen = [], [], set()
+    for raw in found.get("spelling_words") or []:  # only plain words, as written: never 'can't' -> 'cant'
+        word = str(raw).strip().lower()
+        if re.fullmatch(r"[a-z]{2,15}", word):
+            if word not in seen:
+                seen.add(word)
+                spelling.append(word)
+        elif word:
+            skipped.append(clean(str(raw), 30))
+    vocab = [{"word": clean(str(v.get("word", "")), 30), "meaning": clean(str(v.get("meaning", "")), 160),
+              "sentence": clean(str(v.get("sentence", "")), 200)}
+             for v in found.get("vocabulary") or [] if str(v.get("word", "")).strip() and str(v.get("meaning", "")).strip()][:5]
+    return {"week_of": school.checked_date(found.get("week_of"), now), "summary": clean(str(found.get("summary", "")), 800),
+            "events": events, "todos": todos[:20], "topics": topics, "spelling_words": spelling[:25],
+            "spelling_skipped": skipped[:10], "vocabulary": vocab, "dates_dropped": dropped}
+
+
+def import_newsletter(url: str) -> int:
+    """Read a newsletter link into a newsletter waiting for the parent's review. Returns its id.
+    Raises ValueError with a reason to show the parent."""
+    page = fetch_newsletter(url)
+    with database() as c:  # the same link already waiting for review: use that one (no second Claude call)
+        waiting = c.execute("select id from newsletters where url=? and status='review' order by id desc limit 1",
+                            (page["url"],)).fetchone()
+        if waiting:
+            return waiting["id"]
+    try:
+        try:
+            found = call_claude_newsletter(page["text"], page["pictures"])
+        except Exception as error:  # noqa: BLE001 - a picture Claude refuses must not block the dates in the text
+            if not page["pictures"] or isinstance(error, (ClaudeCapReached, ValueError)):
+                raise
+            found = call_claude_newsletter(page["text"], [])
+        found = clean_newsletter(found)
+    except ClaudeCapReached:
+        raise ValueError("This month's Claude cap has been reached. You can raise it in Settings > Claude.")
+    except ValueError as error:
+        raise ValueError(str(error) if "too long" in str(error) or "declined" in str(error)
+                         else "Claude's answer came back incomplete. Try again.") from error
+    except Exception as error:  # noqa: BLE001
+        raise ValueError(f"Claude couldn't read the newsletter right now ({type(error).__name__}). Try again.") from error
+    with database() as c:
+        cur = c.execute("insert into newsletters(url, title, week_of, status, extracted, created_at) values(?,?,?,?,?,?)",
+                        (page["url"], page["title"] or "Class newsletter", found["week_of"], "review", json.dumps(found),
+                         datetime.now().isoformat(timespec="seconds")))
+        log(c, f"Newsletter read: {page['title'] or 'class newsletter'} ({len(found['events'])} dates, "
+               f"{len(found['todos'])} to-dos)")
+        return cur.lastrowid
+
+
+@app.post("/parent/school/newsletter", dependencies=[Depends(parent_post)])
+async def school_newsletter(request: Request, url: str = Form(...)):
+    require_claude()
+    try:
+        await run_in_threadpool(import_newsletter, url)
+    except ValueError as error:
+        raise HTTPException(400, str(error))
+    request.session["flash"] = "Newsletter read. Check what Claude found below, then press Save."
+    return back("school")
+
+
+def draft_topic_questions(topics: list, count: int) -> None:
+    """Draft practice questions for this week's topics, in the background (one Claude call per subject)."""
+    for topic in topics:
+        try:
+            raw_questions = call_claude_batch(topic["subject"], f"This week at school the class is working on: "
+                                                                f"{topic['about']}", [], count)
+        except ClaudeCapReached:
+            with database() as c:
+                log(c, f"Couldn't draft {topic['subject']} questions from the newsletter: this month's Claude cap was reached")
+            continue
+        except Exception as error:  # noqa: BLE001 - the others can still be drafted
+            with database() as c:
+                log(c, f"Couldn't draft {topic['subject']} questions from the newsletter ({type(error).__name__})")
+            continue
+        with database() as c:
+            batch_id = c.execute("select coalesce(max(batch_id), 0) + 1 from questions").fetchone()[0]
+            saved = 0
+            for raw in raw_questions[:count]:
+                try:
+                    add_question(c, topic["subject"], raw, "draft", source="newsletter", batch_id=batch_id)
+                    saved += 1
+                except (ValueError, AttributeError, TypeError):
+                    continue
+            if saved:
+                log(c, f"Claude drafted {saved} {topic['subject']} questions from the newsletter")
+            else:
+                log(c, f"Claude's {topic['subject']} questions from the newsletter didn't pass the checks")
+
+
+def already_saved(c, kind: str, day: str, end_day: str, title: str) -> bool:
+    return bool(c.execute("select 1 from school_items where kind=? and coalesce(day,'')=? and coalesce(end_day,'')=? "
+                          "and lower(title)=lower(?)", (kind, day or "", end_day or "", title)).fetchone())
+
+
+def next_school_days(start: date, count: int) -> list:
+    days, day = [], start
+    while len(days) < count:
+        if day.weekday() < 5:
+            days.append(day.isoformat())
+        day += timedelta(days=1)
+    return days
+
+
+@app.post("/parent/school/newsletter/{newsletter_id}/save", dependencies=[Depends(parent_post)])
+async def save_newsletter(request: Request, newsletter_id: int):
+    form = await request.form()
+    with database() as c:
+        row = c.execute("select * from newsletters where id=? and status='review'", (newsletter_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "That newsletter was already saved or dismissed")
+        found = json.loads(row["extracted"] or "{}")
+        now = datetime.now().isoformat(timespec="seconds")
+        added = {"his": 0, "mine": 0, "todos": 0, "repeats": 0}
+        for i, e in enumerate(found.get("events") or []):
+            use = form.get(f"event{i}")
+            if use not in ("both", "mine"):
+                continue
+            if already_saved(c, e["kind"], e["date"], e.get("end_date", ""), e["title"]):
+                added["repeats"] += 1  # the same date from an earlier newsletter
+                continue
+            child_text = clean(str(form.get(f"event{i}_text", e["child_text"])), 160) or e["title"]
+            c.execute("insert into school_items(newsletter_id, kind, day, end_day, time_text, title, details, for_child, "
+                      "for_parent, child_text, emoji, remind, created_at) values(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                      (newsletter_id, e["kind"], e["date"], e.get("end_date", ""), e.get("time", ""), e["title"],
+                       e.get("details", ""), int(use == "both"), 1, child_text if use == "both" else "",
+                       e.get("emoji", ""), int(bool(form.get(f"event{i}_remind"))), now))
+            added["his" if use == "both" else "mine"] += 1
+        for i, todo in enumerate(found.get("todos") or []):
+            if form.get(f"todo{i}"):
+                if already_saved(c, "todo", todo.get("due_date", ""), "", todo["title"]):
+                    added["repeats"] += 1
+                    continue
+                c.execute("insert into school_items(newsletter_id, kind, day, title, details, for_child, for_parent, "
+                          "remind, created_at) values(?,?,?,?,?,0,1,?,?)",
+                          (newsletter_id, "todo", todo.get("due_date", ""), todo["title"], todo.get("details", ""),
+                           int(bool(todo.get("due_date"))), now))
+                added["todos"] += 1
+        topics = [x for i, x in enumerate(found.get("topics") or []) if form.get(f"topic{i}")]
+        claude_ok = bool(anthropic_key()) and not cap_reached(c)
+        spelling = found.get("spelling_words") or []
+        if spelling and form.get("spelling"):
+            tag = f"list-{now}-{secrets.token_hex(3)}"
+            if form.get("retire_old"):
+                retire_old_lists(c, tag)
+            have = {json.loads(r["payload"]).get("word") for r in c.execute(
+                "select payload from questions where subject='spelling' and status='approved'")}
+            for word in (w for w in spelling if w not in have):
+                add_question(c, "spelling", {"qtype": "letters", "prompt": LISTEN_PROMPT, "answer": word},
+                             "approved", source="newsletter", list_tag=tag)
+            reopen_mission(c, "spelling")
+        vocab = found.get("vocabulary") or []
+        if vocab and form.get("vocabulary"):
+            free = [d for d in next_school_days(date.fromisoformat(today()) + timedelta(days=1), 30)
+                    if not c.execute("select 1 from word_queue where day=?", (d,)).fetchone()]
+            for day, v in zip(free, vocab):
+                c.execute("insert into word_queue(day, word, meaning, sentence, newsletter_id) values(?,?,?,?,?)",
+                          (day, v["word"], v["meaning"], v["sentence"], newsletter_id))
+        c.execute("update newsletters set status='saved', saved_at=? where id=?", (now, newsletter_id))
+        log(c, f"Newsletter saved: {added['his']} dates on his calendar, {added['mine']} on yours, "
+               f"{added['todos']} to-dos")
+    try:
+        count = max(3, min(int(form.get("count") or 5), 8))
+    except ValueError:
+        count = 5
+    if topics and claude_ok:
+        threading.Thread(target=draft_topic_questions, args=(topics, count), daemon=True).start()
+    parts = [f"{added['his']} date{'s' if added['his'] != 1 else ''} on his calendar",
+             f"{added['mine'] + added['his']} on yours", f"{added['todos']} to-do{'s' if added['todos'] != 1 else ''}"]
+    if added["repeats"]:
+        parts.append(f"{added['repeats']} already saved from an earlier newsletter (skipped)")
+    if topics and not claude_ok:
+        parts.append("practice questions weren't drafted: add your Claude key or raise this month's cap in Settings > Claude")
+    elif topics:
+        parts.append("Claude is drafting questions for " + ", ".join(x["subject"] for x in topics)
+                     + " (they appear on those Questions pages in a minute or two)")
+    request.session["flash"] = "Saved: " + "; ".join(parts) + "."
+    return back("school")
+
+
+@app.post("/parent/school/newsletter/{newsletter_id}/dismiss", dependencies=[Depends(parent_post)])
+def dismiss_newsletter(newsletter_id: int):
+    with database() as c:
+        c.execute("update newsletters set status='dismissed' where id=? and status='review'", (newsletter_id,))
+    return back("school")
+
+
+@app.post("/parent/school/items", dependencies=[Depends(parent_post)])
+def add_school_item(day: str = Form(...), title: str = Form(...), kind: str = Form("event"),
+                    for_child: str = Form(""), child_text: str = Form(""), remind: str = Form(""),
+                    emoji: str = Form("")):
+    title = clean(title, 120)
+    when = school.checked_date(day, date.fromisoformat(today()), back=0, ahead=400)
+    if kind == "todo" and not day.strip():
+        when = ""
+    elif not when:
+        raise HTTPException(400, "Choose a date from today on")
+    if not title:
+        raise HTTPException(400, "Write what it is")
+    with database() as c:
+        c.execute("insert into school_items(kind, day, title, for_child, for_parent, child_text, emoji, remind, "
+                  "created_at) values(?,?,?,?,1,?,?,?,?)",
+                  ("todo" if kind == "todo" else "event", when, title, int(bool(for_child) and kind != "todo"),
+                   clean(child_text, 160) if for_child else "", clean(emoji, 8), int(bool(remind) and bool(when)),
+                   datetime.now().isoformat(timespec="seconds")))
+    return back("school")
+
+
+@app.post("/parent/school/items/{item_id}/{action}", dependencies=[Depends(parent_post)])
+def school_item_action(item_id: int, action: str):
+    if action not in ("done", "undo", "delete"):
+        raise HTTPException(404)
+    with database() as c:
+        if action == "delete":
+            c.execute("delete from school_items where id=?", (item_id,))
+        else:
+            c.execute("update school_items set done_at=? where id=?",
+                      (datetime.now().isoformat(timespec="seconds") if action == "done" else None, item_id))
+    return back("school")
+
+
+def item_view(row, now: date) -> dict:
+    item = dict(row)
+    item["overdue"] = bool(item["day"]) and item["day"] < now.isoformat() and item.get("kind") == "todo" \
+        and not item.get("done_at")
+    if item["day"]:
+        item["when"] = school.when_words(item["day"], now) if item["day"] >= now.isoformat() else \
+            ("Overdue" if item["overdue"] else "ongoing")
+        item["date_label"] = date.fromisoformat(item["day"]).strftime("%a %b %-d")
+        if item.get("end_day"):
+            item["date_label"] += " – " + date.fromisoformat(item["end_day"]).strftime("%a %b %-d")
+    return item
+
+
+def school_view(c) -> dict:
+    """The parent's School tab: newsletters to review, what's coming up, to-dos and this week in class."""
+    now = date.fromisoformat(today())
+    reviews = []
+    for r in c.execute("select * from newsletters where status='review' order by id"):
+        found = json.loads(r["extracted"] or "{}")
+        for e in found.get("events") or []:
+            e["saved"] = already_saved(c, e["kind"], e["date"], e.get("end_date", ""), e["title"])
+            e["date_label"] = item_view({"day": e["date"], "end_day": e.get("end_date", ""), "kind": e["kind"],
+                                         "done_at": None}, now).get("date_label", e["date"])
+        for todo in found.get("todos") or []:
+            todo["saved"] = already_saved(c, "todo", todo.get("due_date", ""), "", todo["title"])
+        reviews.append({**dict(r), "found": found})
+    upcoming = [item_view(r, now) for r in c.execute(
+        "select * from school_items where kind != 'todo' and (day >= ? or end_day >= ?) order by day, id limit 60",
+        (now.isoformat(), now.isoformat()))]
+    todos = [item_view(r, now) for r in c.execute(
+        "select * from school_items where kind='todo' and (done_at is null or done_at >= ?) "
+        "order by done_at is not null, day = '', day, id", ((now - timedelta(days=3)).isoformat(),))]
+    latest = c.execute("select * from newsletters where status='saved' order by id desc limit 1").fetchone()
+    return {"reviews": reviews, "upcoming": upcoming, "todos": todos, "subjects": KINDS,
+            "reminders_on": reminders_ready(c),
+            "latest": {**dict(latest), "found": json.loads(latest["extracted"] or "{}")} if latest else None}
+
+
+def child_coming_up(c, days: int = 14, limit: int = 5) -> list:
+    """The dates on his calendar in the next two weeks, for the 'Coming up' card on his screen."""
+    now = date.fromisoformat(today())
+    rows = c.execute("""select * from school_items where for_child=1 and kind != 'todo'
+                        and (day >= ? or end_day >= ?) and day <= ? order by day, id limit ?""",
+                     (now.isoformat(), now.isoformat(), (now + timedelta(days=days)).isoformat(), limit))
+    out = []
+    for r in rows:
+        item = item_view(r, now)
+        if item["day"] < now.isoformat():
+            item["when"] = "Now"  # a range that has started (winter break)
+        out.append(item)
+    return out
+
+
+def child_calendar(c, month: str = "") -> dict:
+    """A month grid of the dates on his calendar (Monday first)."""
+    now = date.fromisoformat(today())
+    try:
+        first = date.fromisoformat((month or now.isoformat())[:7] + "-01")
+        if abs(first.year - now.year) > 5:
+            raise ValueError
+    except ValueError:
+        first = now.replace(day=1)
+    following = (first + timedelta(days=32)).replace(day=1)
+    grid_start = first - timedelta(days=first.weekday())
+    last = following - timedelta(days=1)
+    grid_end = last + timedelta(days=6 - last.weekday())
+    items = {}
+    for r in c.execute("""select * from school_items where for_child=1 and kind != 'todo'
+                          and day <= ? and (day >= ? or end_day >= ?) order by day, id""",
+                       (grid_end.isoformat(), grid_start.isoformat(), grid_start.isoformat())):
+        start = date.fromisoformat(r["day"])
+        end = date.fromisoformat(r["end_day"]) if r["end_day"] else start
+        day = max(start, grid_start)
+        while day <= min(end, grid_end):
+            items.setdefault(day.isoformat(), []).append({"emoji": r["emoji"], "text": r["child_text"] or r["title"]})
+            day += timedelta(days=1)
+    weeks, day = [], first - timedelta(days=first.weekday())
+    while day < following or day.weekday() != 0:
+        if day.weekday() == 0:
+            weeks.append([])
+        weeks[-1].append({"day": day.day, "iso": day.isoformat(), "in_month": day.month == first.month,
+                          "today": day == now, "items": items.get(day.isoformat(), [])})
+        day += timedelta(days=1)
+    previous = (first - timedelta(days=1)).replace(day=1)
+    return {"title": first.strftime("%B %Y"), "weeks": weeks, "prev": previous.isoformat()[:7],
+            "next": following.isoformat()[:7]}
+
+
+def todays_school(c) -> list:
+    """His calendar's items for today (shown on his morning checklist)."""
+    now = today()
+    return [dict(r) for r in c.execute(
+        "select emoji, child_text, title from school_items where for_child=1 and kind != 'todo' "
+        "and (day = ? or (day <= ? and end_day >= ?)) order by id", (now, now, now))]
+
+
+def reminders_ready(c) -> bool:
+    """Phone alerts are set up and School reminders are ticked, so a reminder would really go out."""
+    s = alert_settings(c)
+    return s["enabled"] and alerts_ready(s) and "school" in s["kinds"]
+
+
+def school_reminders(c, moment: datetime = None) -> int:
+    """From 6 pm, one phone alert listing tomorrow's dates and to-dos marked 'remind me'; before 9 am, a catch-up
+    for today's when last evening's didn't go out (the Pi was off). Only marked sent when it really goes out.
+    Returns how many."""
+    moment = moment or datetime.fromtimestamp(now_ts())
+    if moment.hour >= SCHOOL_REMIND_HOUR:
+        day, title = (date.fromisoformat(today()) + timedelta(days=1)).isoformat(), "Tomorrow at school"
+    elif moment.hour < 9:
+        day, title = today(), "Today at school"
+    else:
+        return 0
+    if not reminders_ready(c):
+        return 0  # left unmarked, so turning reminders on still covers them
+    rows = c.execute("select * from school_items where remind=1 and reminded_at is null and done_at is null "
+                     "and day=?", (day,)).fetchall()
+    if not rows:
+        return 0
+    lines = [("To do: " if r["kind"] == "todo" else "") + r["title"] + (f" ({r['time_text']})" if r["time_text"] else "")
+             for r in rows]
+    alert(c, "school", title, "; ".join(lines))
+    c.execute(f"update school_items set reminded_at=? where id in ({','.join('?' * len(rows))})",
+              (datetime.now().isoformat(timespec="seconds"), *[r["id"] for r in rows]))
+    return len(rows)
+
+
+def school_reminder_loop() -> None:
+    while True:
+        try:
+            with database() as c:
+                school_reminders(c)
+        except Exception:  # noqa: BLE001 - try again later
+            pass
+        time.sleep(300)
+
+
+@app.on_event("startup")
+def start_school_reminders() -> None:
+    threading.Thread(target=school_reminder_loop, daemon=True, name="school-reminders").start()
 
 
 # --------------------------------------------------------------------------
@@ -5515,7 +6048,7 @@ def speech_available() -> bool:
 def synthesize(text: str, slow: bool = False, voice: str = None, speed: str = None) -> bytes:
     """Speak text into WAV bytes with the best voice available. Raises ValueError if there is none.
     voice/speed override the saved choice (used by the parent's 'Play a sample here')."""
-    text = (text or "").strip()[:4000]
+    text = (text or "").strip()[:CHAT_LIMIT]
     if not text:
         raise ValueError("nothing to say")
     with database() as c:
