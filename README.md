@@ -28,6 +28,13 @@ sudo reboot
 
 Do not forward port 8000 on your router. Keep SSH enabled so you can recover the Pi.
 
+## Family Hub
+Lesson Gate can link to Family Hub, the family scheduler on the home server. Set `HUB_URL`, `HUB_KEY` (the hub's `lessongate` API key) and `HUB_PERSON` (his name on the hub, such as `tyler`) in `.env` and restart. Every 5 minutes Lesson Gate then:
+- tells the hub how many of today's missions are done and whether rewards are open or he's grounded; the wall planner shows it on his column;
+- asks whether today has an event marked **No screen-time rewards** on the hub (a concert night, a trip). If so, rewards stay closed even after his missions, and his screen says why. "Unlock for today" still opens them.
+
+If the hub can't be reached, nothing changes here; the last answer only counts for the day it was given.
+
 ## Parent dashboard
 Sign-in: on your own phone or PC you can tick "Keep me signed in on this device" (30 days; otherwise 8 hours without activity), and "Child screen" only shows his screen; use "Sign out" to sign out. On the Pi itself (which he uses) a sign-in always ends after 15 minutes without activity, and "Child screen" signs you out.
 
