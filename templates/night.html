@@ -51,7 +51,7 @@
 </head>
 <body data-state="{{ state_key }}" data-unlocked="0" data-night="1">
   {% if embed %}
-    <div id="stage" data-src="{{ embed }}" data-on="{{ '1' if video_on else '0' }}"></div>
+    <div id="stage" data-src="{{ embed }}" data-on="{{ '1' if video_on else '0' }}" data-wait="{{ player_wait or 0 }}"></div>
   {% endif %}
   <div class="hello{{ ' over-video' if embed and video_on }}" id="hello">
     <div class="moon" aria-hidden="true">&#127769;</div>
@@ -91,6 +91,29 @@
     let on = stage.dataset.on === '1';
     let hideTimer = null;
 
+    // The player is checked: YouTube's player answers a "listening" message once it has loaded. If the browser
+    // blocked it instead (its rules for the night hadn't arrived yet) nothing answers, so it starts again, a
+    // few times, until it does. Without that, the screen stayed white with a small (i) all night.
+    const YT = 'https://www.youtube-nocookie.com';
+    const MAX_TRIES = 8;
+    let heard = false, tries = 0, watchTimer = null;
+    window.addEventListener('message', (e) => { if (e.origin === YT) heard = true; });
+    function watch(frame) {
+      heard = false;
+      clearInterval(watchTimer);
+      let seconds = 0;
+      watchTimer = setInterval(() => {
+        if (!on || !frame.isConnected || heard) { clearInterval(watchTimer); if (heard) tries = 0; return; }
+        try { frame.contentWindow.postMessage(JSON.stringify({event: 'listening', id: 1, channel: 'widget'}), YT); }
+        catch (e) { /* not loaded yet */ }
+        seconds += 1;
+        if (seconds >= 15) {
+          clearInterval(watchTimer);
+          tries += 1;
+          if (tries < MAX_TRIES) play();
+        }
+      }, 1000);
+    }
     function play() {  // a fresh player, a new random video (the page chose the order)
       const frame = document.createElement('iframe');
       frame.className = 'player';
@@ -102,6 +125,7 @@
       const shield = document.createElement('div');
       shield.className = 'shield';
       stage.replaceChildren(frame, shield);
+      watch(frame);
     }
     function render() {
       if (on) { play(); hello.classList.add('over-video'); }
@@ -192,9 +216,20 @@
       (pickButton || button).focus();
     });
     window.addEventListener('blur', () => setTimeout(() => window.focus(), 0));  // never inside the player
-    render();
+    // Night just started and the browser's rules for the night changed a moment ago: give it a few seconds
+    // to read them before starting the player (the "Good night" screen shows meanwhile).
+    const wait = Math.max(0, Math.min(30, parseFloat(stage.dataset.wait) || 0)) * 1000;
+    if (on && wait) {
+      button.textContent = 'Turn the video off';
+      hello.classList.remove('over-video', 'gone');
+      setTimeout(() => {  // unless he already turned it off or picked a card meanwhile
+        if (on && !stage.querySelector('iframe')) { render(); setTimeout(() => hello.classList.add('gone'), 8000); }
+      }, wait);
+    } else {
+      render();
+      if (on) setTimeout(() => hello.classList.add('gone'), 8000);
+    }
     showButton();
-    if (on) setTimeout(() => hello.classList.add('gone'), 8000);
   })();
   </script>{% endif %}
   <script src="/static/child.js?v={{ v }}"></script>

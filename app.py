@@ -1271,6 +1271,32 @@ def bedtime_warning(c) -> str:
     return "Ten minutes until bedtime."
 
 
+def night_soon(c) -> bool:
+    """Night time starts by the schedule within BEDTIME_WARNING minutes (and tonight isn't switched off): the
+    browser may load the night player a little early, so it's ready the moment night starts."""
+    night = night_settings(c)
+    start = parse_clock_time(night["start"])
+    if not night["enabled"] or not start or in_maintenance(c) or in_night(c) or night_override_mode(c) == "off":
+        return False
+    moment = datetime.fromtimestamp(now_ts())
+    begins = moment.replace(hour=start[0], minute=start[1], second=0, microsecond=0)
+    if begins <= moment:
+        begins += timedelta(days=1)
+    return (begins - moment).total_seconds() <= BEDTIME_WARNING * 60
+
+
+POLICY_SETTLE = 12  # seconds Chromium takes to notice a changed policy file (it waits for the file to settle)
+
+
+def policy_wait(c) -> float:
+    """Seconds until the browser has surely read the last policy change (0 when it has, or there's no policy).
+    The night player waits this long, so it isn't blocked by the day's rules."""
+    if not policy_installed():
+        return 0.0
+    written = float(get_setting(c, "policy_written_at", "0") or 0)
+    return max(0.0, round(written + POLICY_SETTLE - now_ts(), 1))
+
+
 def night_key(c) -> str:
     """Names tonight (by its morning), so his "video off" choice lasts until the morning and no longer."""
     return str(int(next_morning_ts(c, datetime.fromtimestamp(now_ts()))))
@@ -1392,12 +1418,14 @@ def night_embed_url(text: str, first=None) -> str:
     first = first if first in entries else random.choice(entries)  # his pick from the cards, else a random one
     if first[0] == "playlist":
         return (f"https://www.youtube-nocookie.com/embed/videoseries?list={first[1]}"
-                "&autoplay=1&loop=1&rel=0&playsinline=1&controls=0&disablekb=1&fs=0&iv_load_policy=3&modestbranding=1")
+                "&autoplay=1&loop=1&rel=0&playsinline=1&controls=0&disablekb=1&fs=0&iv_load_policy=3&modestbranding=1"
+                "&enablejsapi=1")
     videos = list(dict.fromkeys(vid for kind, vid in entries if kind == "video"))
     random.shuffle(videos)
     order = [first[1]] + [v for v in videos if v != first[1]]
     return (f"https://www.youtube-nocookie.com/embed/{order[0]}?autoplay=1&loop=1&playlist={','.join(order)}"
-            "&rel=0&playsinline=1&controls=0&disablekb=1&fs=0&iv_load_policy=3&modestbranding=1")  # no controls, keyboard or full-screen button: he can't change it
+            "&rel=0&playsinline=1&controls=0&disablekb=1&fs=0&iv_load_policy=3&modestbranding=1"
+            "&enablejsapi=1")  # no controls, keyboard or full-screen button: he can't change it
 
 
 STOP_WORDS = {"grounded": "Grounded Mode is on, so rewards are off for now. You can still do your missions.",
@@ -1544,8 +1572,11 @@ def policy_document(c) -> dict:
     if get_setting(c, "enforce_allowlist", "1") != "1":
         return dict(BROWSER_LOCKDOWN)
     allowed = allowed_patterns(c, rewards_open(c))
-    if in_night(c) and night_embed_url(night_settings(c)["playlist"]):
-        allowed = sorted(set(LESSON_GATE_HOSTS + NIGHT_HOSTS))  # the night player and nothing else
+    if night_embed_url(night_settings(c)["playlist"]):
+        if in_night(c):
+            allowed = sorted(set(LESSON_GATE_HOSTS + NIGHT_HOSTS))  # the night player and nothing else
+        elif night_soon(c):  # the player's sites from a few minutes before, so it isn't blocked at the switch
+            allowed = sorted(set(allowed + NIGHT_HOSTS))
     return {**BROWSER_LOCKDOWN, "URLBlocklist": ["*", "chrome://*"], "URLAllowlist": allowed}
 
 
@@ -1562,6 +1593,7 @@ def sync_url_policy(c) -> None:
     except OSError:
         return
     set_setting(c, "policy_hash", digest)
+    set_setting(c, "policy_written_at", str(now_ts()))  # the night player waits for Chromium to read it
 
 
 # --------------------------------------------------------------------------
@@ -1695,6 +1727,7 @@ def child(request: Request, m: str = "", practice: str = "", month: str = ""):
             video_on = night_video_on(c)
             pick = night_pick(c)
             cards = night_cards(c) if get_setting(c, "night_cards", "1") == "1" else []
+            player_wait = policy_wait(c)  # the day's rules were only just replaced: give Chromium a moment
     if routine:  # his morning or evening checklist comes first (before the night screen)
         response = templates.TemplateResponse(request, "routine.html", {
             "child_name": name, "routine": routine, "state_key": state_key, "school_today": school_today})
@@ -1703,7 +1736,7 @@ def child(request: Request, m: str = "", practice: str = "", month: str = ""):
     if state["night"]:
         response = templates.TemplateResponse(request, "night.html", {
             "child_name": name, "embed": night_embed_url(night["playlist"], pick), "ends": night["end"],
-            "state_key": state_key, "video_on": video_on, "cards": cards,
+            "state_key": state_key, "video_on": video_on, "cards": cards, "player_wait": player_wait,
             "picked": f"{pick[0]}:{pick[1]}" if pick else ""})
         response.headers["Cache-Control"] = "no-store"
         return response

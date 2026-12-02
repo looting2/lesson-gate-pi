@@ -6189,3 +6189,45 @@ def test_the_updater_records_done_before_its_last_step_and_a_stop(tmp_path, monk
     assert status["state"] == "failed" and "stopped part-way" in status["message"]
     _signal.signal(_signal.SIGTERM, _signal.SIG_DFL)
     _signal.signal(_signal.SIGHUP, _signal.SIG_DFL)
+
+
+def test_the_night_player_is_never_blocked_at_the_switch(parent, clock, policy):
+    """Two nights running his screen went white with a small (i) at bedtime: the night screen started YouTube's
+    player before Chromium had read the night's rules, so the day's rules blocked it. Now the player's sites are
+    allowed from 10 minutes before, the player waits when the rules only just changed, and the page checks that
+    the player really loaded (and starts it again if not)."""
+    night_form(parent, start="21:30")  # 21:30 to 07:00 (after his evening checklist)
+    at(clock, 21, 10)
+    with lesson_app.database() as c:
+        day = lesson_app.policy_document(c)["URLAllowlist"]
+    assert "youtube-nocookie.com" not in day  # not yet
+    at(clock, 21, 22)
+    with lesson_app.database() as c:
+        early = lesson_app.policy_document(c)["URLAllowlist"]
+        assert lesson_app.night_soon(c)
+    assert "youtube-nocookie.com" in early and "googlevideo.com" in early
+    assert set(day) <= set(early)  # on top of what he has: nothing he's using closes early
+    # tonight switched off: nothing early either
+    parent.post("/parent/night/now", data={"csrf_token": csrf(parent), "action": "skip"})
+    with lesson_app.database() as c:
+        assert not lesson_app.night_soon(c)
+        assert "youtube-nocookie.com" not in lesson_app.policy_document(c)["URLAllowlist"]
+    parent.post("/parent/night/now", data={"csrf_token": csrf(parent), "action": "schedule"})
+    parent.get("/")  # his screen, a few minutes before: the early rules are written then
+    assert "youtube-nocookie.com" in policy()["URLAllowlist"]
+    # at bedtime Chromium already has them, so the player starts straight away
+    at(clock, 21, 30)
+    page = parent.get("/").text
+    assert 'data-wait="0' in page and "youtube-nocookie.com" in policy()["URLAllowlist"]
+    assert "enablejsapi=1" in page and "event: 'listening'" in page and "MAX_TRIES" in page
+    # "Start night mode now" changes the rules at once: the player waits for them too
+    at(clock, 15, 0, day=2)
+    parent.get("/")  # his screen in the afternoon: the day's rules
+    assert "youtube-nocookie.com" not in policy()["URLAllowlist"]
+    clock.t += 60
+    parent.post("/parent/night/now", data={"csrf_token": csrf(parent), "action": "start"})
+    page = parent.get("/").text
+    wait = float(re.search(r'data-wait="([\d.]+)"', page).group(1))
+    assert 0 < wait <= lesson_app.POLICY_SETTLE
+    clock.t += lesson_app.POLICY_SETTLE + 1  # a reload a little later: no wait
+    assert 'data-wait="0' in parent.get("/").text
