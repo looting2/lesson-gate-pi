@@ -1,0 +1,190 @@
+# Security checks on every push and pull request: secrets, risky code and vulnerable libraries.
+# Only problems the change itself introduces fail the check, so existing issues (tracked in
+# HomelabHub's Code security page) don't turn every build red.
+# Added by the security harness. To turn it off, delete this file.
+name: Security checks
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  security:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install gitleaks, Semgrep and osv-scanner
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$HOME/.local/bin" && cd "$RUNNER_TEMP"
+          gh release download --repo gitleaks/gitleaks --pattern '*_linux_x64.tar.gz' --output gitleaks.tgz
+          tar xzf gitleaks.tgz gitleaks && mv gitleaks "$HOME/.local/bin/"
+          gh release download --repo google/osv-scanner --pattern 'osv-scanner_linux_amd64' --output "$HOME/.local/bin/osv-scanner"
+          chmod +x "$HOME/.local/bin/osv-scanner"
+          pipx install semgrep > /dev/null
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Check this change
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          cat > "$RUNNER_TEMP/security_check.py" <<'PY'
+          """
+          Security checks for one push or pull request: only problems the change itself introduces fail the check.
+
+            secrets    gitleaks on the new commits only                         -> any secret fails
+            code       Semgrep, compared with the base commit (--baseline-commit) -> new ERROR findings fail, WARNINGs are noted
+            libraries  osv-scanner on the new code and on the base commit       -> newly vulnerable libraries fail
+
+          Results go to the run's summary page and as annotations on the changed lines.
+          Env: BASE (commit to compare against; empty or all zeros on a brand-new branch), HEAD, SEMGREP_CONFIG (optional).
+          """
+          import json
+          import os
+          import subprocess
+          import sys
+          import tempfile
+
+          BASE = os.environ.get("BASE", "").strip()
+          HEAD = os.environ.get("HEAD", "").strip() or "HEAD"
+          CONFIG = os.environ.get("SEMGREP_CONFIG", "p/default")
+
+
+          def run(cmd, **kw):
+              return subprocess.run(cmd, capture_output=True, text=True, **kw)
+
+
+          def has_commit(ref):
+              return bool(ref) and set(ref) != {"0"} and run(["git", "cat-file", "-e", f"{ref}^{{commit}}"]).returncode == 0
+
+
+          if not has_commit(BASE):
+              # A brand-new branch (or the first push): compare with the previous commit, if there is one.
+              BASE = run(["git", "rev-parse", "--verify", "--quiet", f"{HEAD}~1"]).stdout.strip()
+
+          problems, notes, broken = [], [], []   # (title, file, line, message)
+
+
+          def secrets():
+              rng = f"{BASE}..{HEAD}" if BASE else HEAD
+              out = os.path.join(tempfile.mkdtemp(), "gl.json")
+              p = run(["gitleaks", "git", "--log-opts", rng, "--redact", "--no-banner", "--exit-code", "0",
+                       "--report-format", "json", "--report-path", out])
+              if p.returncode != 0 or not os.path.exists(out):
+                  broken.append(f"gitleaks didn't run: {(p.stderr or p.stdout).strip()[-300:]}")
+                  return
+              for g in json.load(open(out)) or []:
+                  problems.append(("Secret committed", g.get("File", ""), int(g.get("StartLine") or 0),
+                                   f"{g.get('Description', 'Possible secret')} in commit {g.get('Commit', '')[:7]}. "
+                                   "Revoke and rotate it: removing it in a later commit doesn't remove it from git history."))
+
+
+          def code():
+              cmd = ["semgrep", "scan", "--config", CONFIG, "--json", "--metrics", "off", "--quiet", "--disable-version-check"]
+              if BASE:
+                  cmd += ["--baseline-commit", BASE]
+              p = run(cmd)
+              try:
+                  data = json.loads(p.stdout)
+              except json.JSONDecodeError:
+                  broken.append(f"Semgrep didn't run: {(p.stderr or p.stdout).strip()[-300:]}")
+                  return
+              for r in data.get("results", []):
+                  sev = r.get("extra", {}).get("severity", "INFO")
+                  rule = r.get("check_id", "").split(".")[-1]
+                  msg = " ".join(r.get("extra", {}).get("message", "").split())[:400]
+                  item = (f"Risky code: {rule}", r.get("path", ""), r.get("start", {}).get("line", 0), msg)
+                  (problems if sev == "ERROR" else notes).append(item)
+
+
+          def osv_at(folder):
+              p = run(["osv-scanner", "scan", "source", "-r", "--format", "json", folder])
+              if p.returncode not in (0, 1, 128):   # 1 = vulnerabilities found, 128 = no lockfiles
+                  return None, (p.stderr or p.stdout).strip()[-300:]
+              try:
+                  data = json.loads(p.stdout or "{}")
+              except json.JSONDecodeError:
+                  return ({}, "") if p.returncode == 128 else (None, p.stdout[-300:])
+              found = {}
+              for res in data.get("results") or []:
+                  src = os.path.relpath(res.get("source", {}).get("path", ""), folder)
+                  for pkg in res.get("packages") or []:
+                      info = pkg.get("package", {})
+                      for v in pkg.get("vulnerabilities") or []:
+                          found[(info.get("name"), v.get("id"))] = (src, info.get("version"), v.get("summary") or v.get("id"))
+              return found, ""
+
+
+          def libraries():
+              head, err = osv_at(".")
+              if head is None:
+                  broken.append(f"osv-scanner didn't run: {err}")
+                  return
+              base = {}
+              if BASE:
+                  wt = tempfile.mkdtemp()
+                  if run(["git", "worktree", "add", "--detach", wt, BASE]).returncode == 0:
+                      base, _ = osv_at(wt)
+                      base = base or {}
+                      run(["git", "worktree", "remove", "--force", wt])
+              new = {k: v for k, v in head.items() if (k[0], k[1]) not in base}
+              by_pkg = {}
+              for (name, vid), (src, version, summary) in new.items():
+                  by_pkg.setdefault((name, version, src), []).append(f"{vid}: {summary}")
+              for (name, version, src), vulns in by_pkg.items():
+                  problems.append((f"Vulnerable library: {name} {version}", src, 0,
+                                   f"{len(vulns)} known vulnerabilit{'y' if len(vulns) == 1 else 'ies'}: " + "; ".join(vulns[:3])))
+
+
+          def annotate(kind, title, path, line, msg):
+              esc = lambda s: str(s).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              loc = f"file={esc(path)}" + (f",line={line}" if line else "") + "," if path else ""
+              print(f"::{kind} {loc}title={esc(title).replace(',', '%2C').replace(':', '%3A')}::{esc(msg)}")
+
+
+          secrets()
+          code()
+          libraries()
+
+          for t in problems:
+              annotate("error", *t)
+          for t in notes:
+              annotate("warning", *t)
+          for b in broken:
+              print(f"::warning title=Check didn't run::{b}")
+
+          against = f"`{BASE[:7]}`" if BASE else "nothing (first commit)"
+          lines = ["## Security checks", "", f"Compared with {against}: only problems this change introduces count.", ""]
+          if problems:
+              lines += [f"### ❌ {len(problems)} new problem{'s' if len(problems) != 1 else ''}", "", "| Problem | Where | Details |", "|---|---|---|"]
+              lines += [f"| {t} | `{p}{':' + str(l) if l else ''}` | {m.replace('|', '/')} |" for t, p, l, m in problems]
+          else:
+              lines += ["### ✅ No new secrets, risky code or vulnerable libraries"]
+          if notes:
+              lines += ["", f"<details><summary>{len(notes)} lower-risk note(s)</summary>", "",
+                        *[f"- **{t}** `{p}:{l}`: {m}" for t, p, l, m in notes], "", "</details>"]
+          if broken:
+              lines += ["", "### ⚠️ Some checks couldn't run", *[f"- {b}" for b in broken]]
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary:
+              with open(summary, "a") as f:
+                  f.write("\n".join(lines) + "\n")
+          print("\n".join(lines))
+          sys.exit(1 if problems else 0)
+          PY
+          python3 "$RUNNER_TEMP/security_check.py"
