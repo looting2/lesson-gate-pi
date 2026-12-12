@@ -284,6 +284,7 @@ def seed_question_bank(c) -> None:
 
 def add_column(c, table: str, column: str, decl: str) -> None:
     """Add a column to an existing table if an older database lacks it."""
+    assert re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", table) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", column)
     if column not in {r["name"] for r in c.execute(f"pragma table_info({table})")}:
         c.execute(f"alter table {table} add column {column} {decl}")
 
