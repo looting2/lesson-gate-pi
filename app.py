@@ -284,7 +284,8 @@ def seed_question_bank(c) -> None:
 
 def add_column(c, table: str, column: str, decl: str) -> None:
     """Add a column to an existing table if an older database lacks it."""
-    if column not in {r["name"] for r in c.execute(f"pragma table_info({table})")}:
+    assert table.isidentifier() and column.isidentifier()
+    if column not in {r["name"] for r in c.execute("select name from pragma_table_info(?)", (table,))}:
         c.execute(f"alter table {table} add column {column} {decl}")
 
 
